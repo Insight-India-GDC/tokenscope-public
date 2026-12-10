@@ -23,11 +23,12 @@ jobs:
     timeout-minutes: 60
 
     env:
-      AZURE_RESOURCE_GROUP: rg-westeurope-t1-amd-demo-helios-001
-      EXPECTED_SUBSCRIPTION: a4924ab9-f91e-4235-a611-8b1c3cfb9a7f
-      ACR_NAME: crtokenscopeigdcdemodevweu
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      ACR_NAME: ${{ vars.ACR_NAME }}
       IMAGE_NAME: tokenscope
-      CONTAINER_APP_NAME: ca-tokenscopeigdcdemo-dev-weu
+      CONTAINER_APP_NAME: ${{ vars.CONTAINER_APP_NAME }}
 
     steps:
       - name: Checkout latest synced code from selected branch

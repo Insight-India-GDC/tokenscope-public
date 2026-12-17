@@ -210,6 +210,7 @@ copilot-plugin/
   scripts/...                     shared helpers (mcp-origin, real-home, trusted-git, …)
   skills/tokenscope-setup/SKILL.md   connect + provision
   skills/project/SKILL.md            bind this repo to a project (.tokenscope)
+  skills/tag/SKILL.md                tag what is waiting: accept the suggestions, or one session
   skills/usage/SKILL.md              month-to-date usage
   skills/status/SKILL.md             is this device emitting, landing and attributing?
 ```
@@ -217,9 +218,20 @@ copilot-plugin/
 Most of `scripts/` is vendored verbatim from `plugin/scripts/` by
 `npm run sync:copilot-plugin`; `npm run check:copilot-plugin-sync` fails when a
 copy is stale. The skills reuse the same MCP tools (`provision_emit`,
-`my_usage`, `list_my_projects`, `resolve_repo_project`, `tag_session`) as the
-Claude Code prompts; `tokenscope-setup` passes `tool: 'copilot-cli'` to
-`provision_emit`.
+`my_usage`, `list_my_projects`, `resolve_repo_project`, `tag_session`,
+`list_untagged`, `accept_suggestions`) as the Claude Code prompts, and the `tag`
+skill accepts the suggested projects for everything waiting, as Home does;
+`tokenscope-setup` passes `tool: 'copilot-cli'` to
+`provision_emit`. The plugin's skill files are generated from the same skill
+sources as the server's MCP prompts, so the two never drift apart.
+
+**Skills and forms from the server.** Copilot CLI's support for MCP skills and
+MCP forms has not been checked. Where a client does not declare form support,
+every tool answers in text as before and lists the choices, so tagging and
+project requests work by naming them in the conversation; the
+`how-we-attribute` prompt carries the region's activity types and tagging
+guidance for clients without skills. The same fallback applies to any gateway
+or older client.
 
 ### Enterprise-managed `telemetry` detection
 

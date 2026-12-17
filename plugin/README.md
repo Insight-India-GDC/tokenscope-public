@@ -473,17 +473,23 @@ The plugin a deployment serves has the literal URL written in instead: the Claud
 app's `/mcp` Connect cannot expand the template and refuses to sign in.
 
 Over MCP the server exposes read tools (`list_my_projects`, `list_activity_types`,
-`my_usage`, `resolve_repo_project`) + a tag tool (`tag_session`), and **prompts**
-(`tokenscope-setup`, `tag`, `project`, `usage`) that orchestrate them. This is the
+`my_usage`, `resolve_repo_project`, `list_untagged`), write tools that need the
+tagging permission (`tag_session`, `accept_suggestions`, `request_budget`), and
+**prompts** (`tokenscope-setup`, `tag`, `project`, `usage`) that orchestrate them.
+The `tag` prompt with no session id lists everything waiting for a project, grouped
+by the project TokenScope suggests (the same suggestions as Home), and accepts them
+in one go once you say yes. `request_budget` asks a project's manager for more
+budget, as the request on the project page does. This is the
 reusable spine — every MCP client supports tools/prompts; the device-local
 `/tokenscope:*` scripts (status line, emit probe, backfill) remain the
 Claude-specific surface.
 
 ## What this plugin does NOT do
 
-- Block Claude — TokenScope never enforces. Going over budget raises an item in
-  your TokenScope inbox (in the web app), not a hard stop. TokenScope does not
-  send Teams messages or email.
+- Block Claude — TokenScope never enforces. Going over budget shows on the
+  project and to its managers and Business Unit owners in the web app, not as a
+  hard stop. TokenScope only emails people who turn email on, and only where the
+  deployment can send mail.
 - Send your project name to any AI coach — the project name/code is not
   emitted; the hash is a stable identifier, not a secret.
 - The durable OAuth emit **refresh token** lives in `~/.claude/settings.json` on

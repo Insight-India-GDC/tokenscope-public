@@ -7,6 +7,618 @@ the publish tooling stamps the heading and a pre-PR gate reminds you to add
 the line — see the internal `tools/publish/README.md`, which is not part of
 the public mirror.)
 
+## v1.0.11 — 2026-12-09 (snapshot 6cceef11)
+
+- Fixed: after an upgrade, a browser that had used TokenScope before could
+  show "Something went wrong" on Home until its cache was cleared. Each build
+  now gives its scripts new names, so no cache clear is needed after this or
+  any later upgrade. Returning users download the scripts again once after
+  each upgrade.
+- Region, All regions: the company view now opens with one sentence, like a
+  single region: usage or chargeable so far, the change on last month, how many
+  regions make up most of it, and active people.
+- Business Unit page: "How usage found its project" now counts the unit's
+  people's untagged work under No project, so the chart shows usage that landed
+  nowhere, and its sentence no longer compares against a month whose usage
+  was mostly recorded before the way was.
+- Project page: a budget change on the chart's last day no longer draws a
+  label over the axis; the list under the chart names it.
+- Reports read the coverage check and the figures it governs in one snapshot,
+  so a report can no longer show a figure its own check would have refused.
+- Admin Diagnostics: the Microsoft 365 fold appears only where Microsoft 365
+  Copilot is turned on. The Stop these emails page no longer points to email settings on
+  an install that sends no email.
+- Admins can set the month the financial year starts in (install default
+  `NUXT_FY_START_MONTH`, else January). Quarters and a new Year to date follow
+  it on every date range control; days stay UTC.
+- Ending a pursuit project now asks how it ended (optional, changeable later),
+  and Finance gains a cost of pursuit table by outcome for the financial year
+  to date, by project and never by person, with CSV. A won pursuit that
+  becomes billable keeps its outcome, and only its spend before the day of the
+  change counts as pursuit cost.
+- Rate cards: the new-card form shows what the card would change on the last
+  settled month's usage before you create it. Nothing is written.
+- Recording a reporting snapshot now shows a Ready to record? checklist (days
+  settled, bills arrived, unmatched spend, waiting placements), each linking
+  to where it is fixed. The checks advise and never block.
+- Business Unit page: "Ending in the next 30 days" lists the unit's projects
+  that end soon, the usage they carry a month, the people on them and what
+  follows; "How usage found its project" shows six months of how the unit's
+  usage reached a project, as a chart or a table.
+- Region report opens with a sentence; unit count charts use whole-number axes,
+  and "none recorded" replaces a comparison between zeros.
+- The budget forecast's rate driver now says what an average settled day costs
+  this month and last month, in dollars.
+- Your day on My usage now shows when each session worked, not just when it was
+  open. The "at once" peak counts working sessions, the busiest stretch always
+  has a length, the table gains an Active column, and a click on a chart
+  gridline now opens its day.
+- A project's managers are told 14 days before its last budget day when the
+  project carries on past it and no later budget exists: an alert on the project
+  page and an Inbox item. Renew it in one click at the last budget's monthly rate
+  through the project's end, with the total shown (the alert shows the project's
+  own recent average beside it), set a different budget, or say it is meant to end.
+  A top-up that runs past the budget counts as cover.
+- A new project's page shows its managers a "Getting started" strip for the first
+  14 days: budget set, members sending usage, a repo tagged, first tagged usage.
+- A project's "Budget against time" chart now shows where the budget changed:
+  the line steps up on the day a top-up was approved, a marker says the day and
+  the amount (up or down), and the chart and its table name who asked and who
+  approved. A top-up or an edit made directly says it had no request. A project whose budget did not change looks
+  as before.
+- On a project with agents (while agent run cost is on), "What the money bought"
+  lists the agents' run cost as its own line so the lines add up to the headline,
+  Top models says its share is of people's attributed spend, and the every-agent
+  panel follows the month the page shows.
+- Tag from the terminal: the `tag` prompt in Claude Code, and a new `tag` skill
+  in the Copilot plugin (tokenscope-copilot 0.1.33), list what is waiting for a
+  project grouped by the project TokenScope suggests (the same suggestions as
+  Home), up to 100 at a time and saying when more is waiting, and accept them in
+  one go once you say yes. Two new assistant tools,
+  `list_untagged` and `accept_suggestions`, do the work with the permissions you
+  already granted.
+- Ask for more budget from the terminal: the new `request_budget` assistant tool
+  shows a project's spend against its budget and files the same request as the
+  project page, for members only.
+- My usage: open any day on the daily spend chart to see it session by session,
+  one lane per session across the 24 UTC hours, with the busiest stretch called
+  out and a table view. Only you see it.
+- My projects: the velocity note now compares the last 7 settled days with the
+  weekly average of the 4 weeks before, so a week that has just started no
+  longer reads as a drop.
+- My usage: someone with no assignment and no default project now reads plainly
+  where their untagged usage goes.
+- Faster at scale: a project's own page, the usage reconciliation (one day of
+  a large estate now takes about half the time) and My usage for a person with
+  a very busy day stay quick on slower database hosts.
+- Faster first visit: Home and My usage start loading their figures while the
+  page itself is still arriving, and the app no longer fetches other pages'
+  code in the background on load. Nothing to configure.
+- Faster project suggestions on Home and My usage: settled days are read from
+  the daily session summary instead of every usage record of the last 30 days.
+  The suggestions now count whole UTC days, as the per-tool ones already did.
+- My usage: This quarter and Year to date read settled days from the daily
+  rollup, so they load in a few seconds instead of timing out, and the Your AI
+  panel no longer holds them up. With any range
+  other than one month, the page says "the selected range" rather than
+  "month to date".
+- Business Unit page: the unit cards for This quarter and Year to date read
+  settled days from the daily rollup too.
+- Ready to record? names each source that is still settling and the day it
+  settles, for example "the usage feeds until 5 Jan, the Anthropic bill until
+  31 Dec".
+- Upgrading: migration 0236 adds joint statistics on the daily usage rollup's
+  project and basis and analyses the table once. Nothing to configure.
+- Upgrading: migrations 0237 to 0240 run on deploy. They add the budget-end
+  acknowledgement, a lasting link from each allocation to the event that
+  created it (backfilled where it can be proven), the financial year setting
+  and the pursuit outcome. Optional: set `NUXT_FY_START_MONTH` (1 to 12) for
+  the financial year's default start month (on Azure, the Bicep parameter
+  `fyStartMonth`, which sets it); admins can change it in the app. No browser
+  cache clear is needed after this upgrade.
+
+## v1.0.10 — 2026-12-04 (snapshot 9d17f640)
+
+- Business Unit opening, "Why the unit moved": use per person no longer counts
+  cache reads (context read again from the cache), so more reuse no longer
+  reads as more use. The third part is now "Price per token". Model lines in
+  "Where the usage of the people in this unit moved" use display names.
+- Usage tokens: on a day where telemetry has gaps, the provider's remainder no
+  longer loses tokens to telemetry's cache reads and writes (it compares input
+  and output with input and output). Token totals for such days can rise.
+- Upgrading: migration 0235 adds a cache-read token count to the daily usage
+  rollup. After the upgrade, the usage-rollup worker works the provider
+  remainders of the last 100 days out again, then rebuilds those days of the
+  rollup, by itself. Nothing to configure; "Why the unit moved" stays hidden
+  until that repair is done.
+- Admin, Projects: an Admin of all regions can list every region at once ("All
+  regions", with a Region column). The go-live checklist's budget Fix opens it,
+  so the list holds exactly the projects the line counts.
+- Admin Overview: "Who has started using it" shows the 10 largest Business Units
+  first, with "Show all" for the rest.
+- Wording: the product says "base allowance" for the figure it called the soft
+  cap, including the Business Unit download now named
+  `tokenscope-business-unit-over-base-allowance-*.csv`.
+- Inbox: "Near your base allowance" appears when your usage on no project reaches
+  80% of the base allowance (and is reworded past 100%). It clears when you tag
+  the usage to a project or the month ends.
+- Admin, Thresholds: an Admin of all regions can set the base allowance in the
+  app. A saved value applies at once, with no restart, and is in the audit log;
+  "Back to the default" returns to `NUXT_BASE_ALLOWANCE_USD` (or the built-in
+  $100). Region admins see it read-only. Nothing changes until someone saves.
+- Home: last month's review compares you with the month before on three habits
+  (usage counted on a project, context kept warm, lighter models) and suggests
+  one thing to try. It shows on days 1 to 7 of a UTC month: in full on your
+  first visit, then as one line. Only you see it.
+- My usage: "I'm trying this" on an insight keeps a private before and after, so
+  you can see whether the change worked. The Claude Code plugin's my_usage now
+  returns your insights and what you are trying, in the same words.
+- Insights: long thinking on routine work is flagged, and the playbook is ordered
+  by your own dollars, with a lever for subagents.
+- Home: you can connect another device after your first one is already sending.
+- Projects: creating a project suggests a budget from similar projects when there
+  is enough history. A running project's manager can produce a statement for any
+  dates; it lists cost by model and by member and exports CSV.
+- Project page: the outlook follows the month you are looking at, and the tiles
+  compare the same days on both sides.
+- Business Unit reports: "Why it moved" names the people and models behind a
+  change, and the top of a unit shows its billable share.
+- Finance: a month that changed after it was recorded says what changed.
+- Finance ledger download: a new last column `finance_code` holds the Business
+  Unit's finance code (empty when none is set). Admin can set the code per unit.
+- Admin Overview: a go-live checklist under "Is the data flowing?" says what is
+  done and links to each fix, and "Who has started using it" counts people per
+  Business Unit (counts only, no names).
+- Project Manage drawer: the tabs fit at desktop widths, the budgets note shows
+  only on the budget tabs, and statements show model names. The statement and
+  close-out CSVs end with a `model_id` column.
+- Wording: the product says Business Unit throughout, including download names.
+- Upgrading: migrations 0232 to 0234 run on deploy (trials, recorded-month
+  charges, unit finance codes). Nothing to configure. If you parse the finance
+  ledger CSV by column position, it gained one column at the end.
+- Session drawer: "Against your typical session" says how a session compares
+  with your median and 90th percentile that month, once you have at least 5
+  sessions that month, and links to the cache time limit tip when cache writes
+  dominate.
+- Home: an empty worklist offers "Tag a repo" or "Set a default project" when
+  those steps are still missing.
+- Inbox: a "You were added to a project" notice reaches you when a manager adds
+  you. The project page shows members a "Use in a repo" block while the project
+  is running.
+- Project page: the team table has a sortable "vs last month" column over the
+  same number of settled days on both sides, and one sentence names the largest
+  mover when one member is more than half of a rise of 10% or more. Managers get
+  "Ask them about it" on that row, which puts a notice in that person's inbox.
+- Project page: "Request more budget" opens with the overshoot rounded up to the
+  next $50 and a reason sentence with the figures, when the outlook forecasts an
+  overshoot. The request itself is unchanged.
+- Ended projects open on a close-out: type, WBS, dates, spend against budget over
+  its life, people and sessions, usage on no project inside its dates, and the
+  split by kind of work, model and member. Print gives the close-out alone and Export CSV
+  the same rows. Sessions count Claude Code and Copilot sessions tagged to the project.
+- Reports can split usage by project type (with an "On no project" row and a
+  Projects count) and by kind of work (with a "Not set" row), on the region
+  report, the across-regions report and each Business Unit page. Attributed usage
+  only; never added to the chargeback headline.
+- Every report CSV with project rows now ends with `wbs_code` and `project_type`,
+  blank on rows that are not project rows, and the finance drill shows both.
+  Columns are appended, so anything reading these CSVs by position is unaffected.
+- Business Unit page: "Who stands behind the spend?" names each project with no
+  budget and its manager, with a Send to them button; a project with no manager
+  says so and links to the project page. Asking a project's manager from a
+  Business Unit now needs you to be able to open that project (a member, an owner
+  of the project's Business Unit, or an admin of its region); otherwise it is a
+  404.
+- The Reporting menu entry shows exactly when the report has at least one tab for
+  you. Developers in a region now see their own region report; developers with no
+  region and no other tab no longer get an entry.
+- The daily or weekly summary email opens with your own figures: your usage this
+  month and its change on last month, untagged dollars waiting, and for project
+  managers one line per project they run. Nothing changes for installs with mail
+  off.
+- Help answers "Why is my number not the provider's?" with sections on estimated
+  figures, figures not settled yet and UTC days, and the info dots that name those
+  ideas link to them.
+- Removed the unused ForecastBanner component (no screen changes).
+- Installers: a project's budget status, pace and month-end forecast are no
+  longer shown when the Microsoft 365 Copilot credits of any month in the
+  project's window have no monthly price. The outlook says "no budget status or
+  forecast is shown" with the unpriced note, as Summary and the budget-alert
+  worker already did. Installs with no Microsoft 365 data are unchanged.
+- Claude Code resource attributes set in a repo's own settings (the way a tagged
+  repo carries its project) were re-checked on Claude Code 2.1.332 and still
+  reach the wire; the telemetry contract says so and names the session tag as
+  the fallback if a later release stops honouring them.
+- Development: the volume gate now explains every read, including a read whose
+  SQL starts with a comment. No change for installers.
+- Business Unit page: the "Needs you" card for work on no project now says that
+  untagged work counts in no Business Unit until it is tagged, and the usage split
+  shows "in no Business Unit until it is tagged" instead of a $0.00 that read as none.
+- Budget alerts no longer claim "the last hourly check" while checks skip a project
+  whose month total is incomplete; the alert line says later checks could not judge it.
+- The Business Unit cards' Microsoft 365 "incomplete" warning now follows the people
+  who moved unit, as their dollars already did.
+- Optional: see what your Foundry AI agents cost to run, per project, from a daily Azure
+  Cost Management export you create in Azure. It is off until you set
+  `NUXT_AGENT_COST_EXPORT_CONTAINER_URL` (Bicep: `agentCostExportContainerUrl`, with
+  `agentCostExportContainerId` to grant the read role); the deploy guide has the steps.
+  Verified against recorded export files; your first live install confirms it.
+- Your AI tool can now tag a session with a form instead of a typed id, where the
+  tool supports MCP forms (Claude Code does): pick one of your budgets or ask for
+  a new one, and moving a session off a budget, including by choosing "Not on a
+  project" in the form, shows how much moves from each place and where it goes
+  before anything changes (a direct tag naming no project is applied without a
+  question). Tools without forms
+  answer in text as before.
+- TokenScope serves its instructions as MCP skills, including a new "how we
+  attribute here" skill and prompt with your region's activity types and the
+  tagging guidance admins can now write on the Activity tags page.
+- Claude plugin 0.1.58 and Copilot plugin 0.1.32: the setup, project and usage
+  instructions are now generated from the same source as the ones TokenScope
+  serves over MCP, so the plugin and server copies can no longer drift apart.
+  Update the plugins to get them.
+- The separate practice page is retired: an old `/practice/<id>` link now opens
+  the Region report drilled to that unit, which applies report permissions and
+  audit.
+- Claude plugin 0.1.57: `/tokenscope:backfill` finds sessions in your account's
+  own home folder, as the rest of the plugin does, even when `HOME` points
+  somewhere else. Update the plugin to get it.
+- The request rate limit now counts signed-in people on their own session or token
+  instead of one shared address, so an office behind one address no longer shares
+  150 requests per 5 minutes. Each sign-in (one browser session or one token) gets
+  1,200 requests per 5 minutes, about 60 page views, under the shared per-address
+  ceiling. When a request is refused, the page says so in plain words and how long
+  to wait, instead of showing empty figures. Anonymous routes keep the per-address limit, and the
+  limits are set with `RATE_LIMIT_*` (see Configuration). Without Front Door the
+  address is the `X-Forwarded-For` entry your proxy appends (`TRUSTED_PROXY_HOPS`,
+  default 1, which fits the shipped Azure templates). If nothing sits in front of
+  the app, set it to 0, or a caller can choose their own address. OAuth
+  endpoints and client registration now reject over-long fields, and
+  registration is limited per address from the first request.
+- With Front Door, the WAF's per-address limit now defaults to 6,000 requests per
+  5 minutes instead of 100, which blocked one person after about five page views.
+  It still stops a flood from one address (about 20 requests a second), and it
+  now covers IPv6 callers too, which skipped it before. Per-person limits stay
+  with the app. To get it, re-run your infra apply; if you set
+  `frontDoorRateLimitPerIpPer5Min` yourself, your value is kept. Raise it if
+  many people reach TokenScope from one office address (see Deploy on Azure).
+  If you relied on the old 100 (a small install, say), set
+  `frontDoorRateLimitPerIpPer5Min` to the value you want before you apply. We
+  checked the change by building the template, not with a live what-if, so
+  read your own what-if: it should change only the rate-limit rule.
+- Strict-Transport-Security is now one year, with subdomains.
+- Outside local and sandbox installs, TokenScope now sends the Anthropic and
+  Anthropic Enterprise admin keys only to an https endpoint, and posts ops
+  alerts only to an https ntfy URL; an http one is refused.
+- People who never signed in, hold nothing and have had no use for the whole
+  retention window can now lose their name, email and directory details. It is
+  off until `PERSONAL_FIELD_REMOVAL_ENABLED=true`, and the admin Workers page
+  shows how many people the next run would affect and why each other person is
+  kept. Their record stays, so totals do not change, and a person who returns
+  with the same email or directory identity gets the same record back. If their
+  email changed, the signing key was rotated or lost, or they return only as a
+  GitHub login, they get a new record.
+- Disconnecting Microsoft 365 now removes Microsoft 365 Copilot credits from every total and report, including My usage and the Business Unit and Region figures, until you reconnect. Stored figures are kept. Run-out alerts for prepaid credits now fire at 14 and 7 days, and the admin Diagnostics page shows the daily and funding reports added up.
+- Upgrading builds one new index on the usage ledger, concurrently on each
+  existing month, so usage keeps recording while it builds; the final step
+  that joins them holds new usage writes briefly. It speeds up the check that decides whether a
+  rollup is current. There is nothing to configure.
+- Installations that switched the app to its own database role
+  (`useAppRoleAtRuntime`) start again after upgrading. They were refused at
+  startup because newer tables had row-level security switched on. The next
+  boot with `runRlsCutoverSweep` on switches it off on those tables; if you
+  turned that flag off after your cutover, set it on for one deploy.
+- The admin sidebar is now 17 entries in five groups (People, Organisation,
+  Data, Settings, Operations), and related pages are tabs of one entry. Every
+  old admin address still opens the page it always did. A region admin sees
+  only what they could open before.
+- The admin Overview says what needs you (the same counts that badge the
+  sidebar), whether data is flowing (usage last seen, each provider's last good
+  read) and how many people use AI, with "Nothing needs you" when that is true.
+  Database reachability and audit volume moved to System.
+- The session drawer prices token lanes from the rate card when every model has
+  lane rates, shows the credits line for Copilot only, and gives each harness
+  row one plain label.
+- "It is still right" on a budget assignment shows only from the confirmation
+  date, or when the person who assigned it has left.
+- Practice numbers change: Top models and the 14-week trend now read the same
+  lane as the headline figure, with an always-shown "Model not reported" row,
+  and a week that is still filling is drawn as partial. Expect different
+  figures on the Practice pages after upgrade; nothing to configure.
+- "Show N more" on people lists names the real remaining count, the stale
+  screen-reader message is cleared, and an empty group shows one message.
+- The reconciliation gap threshold, epsilon and lag buffer are company-wide
+  only: a region value is refused and the editor offers the company scope.
+- The usage rollup and the live read now treat a blank activity as no
+  activity, so the two agree.
+- A test that revokes a bearer token now revokes it clearly after issue, with
+  the same assertion. No change for users.
+- The delivery docs no longer mention a per-region unit word that was never
+  built.
+- The Copilot seat roster is kept for an organisation whose seat list came
+  back empty without GitHub confirming zero seats; the monthly bill step no
+  longer deletes those rows.
+- Every background worker has a plain name and one line saying what it does,
+  and schedules read in words; the code name stays, smaller.
+- Worker run records show labelled, grouped fields, fold zero counters into one
+  line and keep a "Show field names" switch for the raw keys.
+- Diagnostics reads as Health: what is open now in plain sentences, what was
+  resolved this week, healthy areas folded to one line each, and engineer
+  checks under "For support".
+- A Providers tab that reads in plain words: the coverage banner says what is
+  wrong and has its own "Recheck now", and the Enterprises and Orgs tables fit
+  at 1440 px with their actions in one menu.
+- The Audit log shows one sentence per entry, with a People's actions or
+  Automatic switch, area and person filters, a preset time range, and a side
+  panel with before and after values. Secret-looking values are hidden.
+- The System page is split into About this installation, Settings (each says
+  what it does and what happens when unset) and a For support fold holding
+  environment names, ids and hashes.
+- Teammates rows are read only. Click a row to edit role, Business Unit and
+  region with one Save; tick people to move them to a Business Unit or, for a
+  platform admin, to a region, with each refusal reported. The list pages at 25
+  and shows last used.
+- Placement is one place with four tabs (Decisions, Rules, Check, Exclusions).
+  The order in which a person is placed is written once at the top and proved
+  against the resolver, and a directory read older than 48 hours shows a
+  warning with Read now.
+- Regions, projects, devices and activity tags show names instead of codes,
+  regions have a readable address (`/admin/regions/<code>`; the old id address
+  still works), and empty values show blank or None, never a dash.
+- Detection thresholds are typed as percentages, hours and people in words,
+  one row per setting with the value in force and where it comes from, one Save
+  with a list of changes, and "Use the company default" to remove a region
+  value. Project lifecycle follows the same pattern. Stored values are not
+  changed.
+- Rate cards, provider governance, client connection, report access, directory
+  exclusions and the roles page are reworded in plain language (dates, "No end
+  date", numbered setup steps, who is affected by a switch).
+- The undecided list can suggest a project for a session from your own earlier
+  tags (at least 3 tagged sessions on the same device in 30 days, at least 70%
+  on one project you belong to), accepted with one click or all at once.
+  Nothing is tagged without a click.
+- Spend by manager and job function. The Region report, a Business Unit's page
+  (both lenses) and My usage (for managers, Usage lens) gain a card that groups spend by
+  manager, each person's whole chain, opened one level at a time, or by job
+  function. Groups always add up to the report's total, with No manager, No job
+  function and, in the billed lens, Not tied to a person. Spend is grouped by
+  today's reporting lines. A platform admin can choose which directory field is
+  the job function (job title unless changed). Upgrade: migration 0213 runs on
+  deploy and adds job title and division to the directory read, so the next
+  directory refresh starts from the first page; job functions fill after it.
+  Nothing to configure.
+- Project cost feed. A timesheet or project system can now pull AI cost per
+  project per day, by tool and kind of work, from a read-only interface. A
+  platform admin creates its credential under Admin, System access: it is shown
+  once, scoped to named regions or projects, rate limited, audited and revoked
+  with one click (the next call is refused). Attributed and billed figures are
+  kept apart, and billed charges with no project come as one separate amount.
+  No people, hours or rates are in it. "Support and operations" is a new
+  standard kind of work. Upgrade: migration 0211 runs on deploy; nothing to
+  configure. See `docs/wiki/Project-Cost-Feed.md` and `examples/project-cost-feed`.
+- Provider data can be kept for 13 months, then retired (off by default). A new
+  monthly worker (`archive-provider-lane`) checks each month past the window and the
+  admin Workers page shows, per month, "Ready" or why not (which report, Business
+  Unit, day and amount differ). A month is ready only when every report that reads
+  the per-person provider rows (`provider_usage_fact`) returns the same figures
+  without them, to the cent. With `PROVIDER_LANE_ARCHIVE_ENABLED=true` it removes
+  ready months, oldest first; nothing else is removed: the rollup rows, the
+  per-unit tables, the bill rows, the original provider payloads
+  (`actual_spend.raw_payload`), audit records and seat rosters stay, and no person's
+  name or email is touched. Totals by Business Unit, region and provider do not
+  change. The billed Top drivers by model or person and the model tier card stop at
+  13 months and say so. Archived months follow a person who moves Business Unit.
+  Provider data that arrives for a retired day is logged and shown to admins as
+  "arrived after archive", never applied. Upgrade: migration 0214 runs on deploy;
+  the worker is scheduled by the infrastructure template, so re-apply it.
+  `PROVIDER_LANE_RETENTION_MONTHS` (default 13, minimum 12) sets the window.
+
+- One AI budget (preview, on the same `ai-budget` switch as Count everyone,
+  off until an admin turns it on under Policies, Preview features, which now
+  names both). Reporting gains an AI budget tab: budgets for the company, each
+  tool and each Business Unit, a forecast with fixed rules, billed against
+  usage, unused seats, and budget alerts to admins and finance readers (a unit
+  owner sees their own unit). My usage gains a card per tool. Microsoft 365
+  Copilot appears in it only while `m365-copilot` is also on. Upgrade:
+  migrations 0207 to 0210 run on deploy. The billed figures fill on the first
+  usage rollup runs after deploy (every month is marked to rebuild), so the tab
+  can be thin for a short while. Nothing to configure.
+
+- Plugins 0.1.56 (Claude Code) and 0.1.31 (Copilot CLI): code comments trimmed
+  to the reasons that matter. Nothing changes for users, and there is nothing
+  to do.
+
+- Plugins 0.1.55 (Claude Code) and 0.1.30 (Copilot CLI): an internal tidy of
+  how the plugins check for control characters. Nothing changes for users, and
+  there is nothing to do.
+
+- Microsoft 365 Copilot per person (preview, off unless your deployment
+  offers `m365-copilot` and an admin switches it on). People see their own
+  Copilot credits, the days, their biggest sessions to tag to a project, and
+  their limit with Microsoft's own figure. Tagged sessions count against
+  project budgets at your credit price. Business Unit and Region usage gain a
+  Microsoft 365 Copilot lane, and a Business Unit page counts its people at
+  their limit. Chargeback totals do not change. Before you switch it on, ask
+  IT to grant four more Microsoft Graph application permissions
+  (`CopilotCostManagement-UserData.Read.All`,
+  `CopilotCostManagement-Policy.Read.All`,
+  `CopilotCostManagement-Assignment.Read.All`, `GroupMember.Read.All`). Then
+  set the ramp on Admin, Reconciliation: it starts at 1,000 new people a day.
+
+- Report pages and the home page's list answer faster on a large estate. The
+  app now asks PostgreSQL not to compile its query plans to machine code (the
+  `jit` setting, off for the app's own connections only): for these reads the
+  compiling took longer than the reading, up to 14 seconds on one report at
+  14,000 people. Nothing to do on upgrade, and no server setting changes.
+- More groundwork for preview features, and their screens, behind the same
+  switch that is off and not offered by default. Nothing changes in a
+  deployment that does not offer them: no page, menu entry, column or figure
+  is added or altered. The daily directory read now also notes each person's licences;
+  no new permission. Nothing to do on upgrade: tables are added. The
+  infrastructure template gains one scheduled job (`usage-assignments`); it
+  arrives with your next infrastructure apply and does nothing while the
+  preview is off.
+- Tagging: choosing "No budget" for a session is now remembered as your answer
+  for that session, and adding only an activity no longer also says "No
+  budget". A provider-recorded day that is on a budget which has ended can no
+  longer be moved to another budget, as was already the rule for sessions; the
+  message says which budget and why. Nothing to do on upgrade.
+- Admin pages and lists of alerts no longer load with a page mismatch in the
+  browser: what is still loading looks the same as the server drew it. The
+  inbox now says what it holds: things about your own usage, devices and
+  requests. A Reporting count opens the Business Units view where its list
+  is. A device that is falling behind is named with its owner and links to it
+  on Admin, Devices. Providers no longer repeats the "Needs attention" panel in
+  a banner; each line there opens the Coverage column. Nothing to do on upgrade.
+- Placing people in Business Units no longer asks the directory about one
+  person at a time. The placement workers read the whole directory once a day
+  and work from that: everyone new in a provider report is placed in one run,
+  and someone whose manager or department changes is re-homed inside a day.
+  Placements are decided by the same rules as before. No new permission. A
+  large directory that does not fit in one run is read over several, each run
+  continuing where the last stopped. If your directory refuses the bulk read,
+  the workers carry on one person at a time, as they did. Nothing to do on
+  upgrade: three small tables are added when the app starts.
+- The "TokenScope has stopped reading the usage devices send" alert no longer
+  fires when devices are sending only other events (hooks, tools, prompts)
+  and nothing that could be token usage is waiting to be read. It still fires
+  when usage is waiting, when storage holds clearly fewer rows than the source
+  received, when the pipeline recorded a drop, and when the check itself
+  cannot be read. Nothing to do on upgrade.
+- Background work now does only what changed. The provider readers, the usage
+  reconciliation and the usage rollup no longer rewrite rows that came back
+  the same, and the rollup rebuilds only the tool and day that changed instead
+  of the whole day for everyone. The usage reconciliation looks at the full 35
+  days once a day and at changed days in between. Figures are the same, and
+  so are the "how fresh is the provider data" readings, which now follow when
+  each source was last read instead of when a row last changed. The workers do
+  far less on a quiet run. Nothing to do on upgrade: three small tables are
+  added by themselves when the app starts.
+- Times in admin, budgets and the inbox (such as an alert's "Created") are
+  written the same way by the server and your browser, so a page no longer
+  loads with mismatched times; they switch to your own time zone once the
+  page is open.
+- New over-budget alerts show the amount in dollars and cents in their title,
+  so a project a few cents over no longer reads "$0 over". Alerts raised
+  before the upgrade keep their title.
+- A database index made redundant by the faster device list is removed, so
+  saving usage does one less index write. Nothing to do: it is dropped by
+  itself when the app starts after upgrading.
+- Usage from a device enrolled by the company, before its person signs in,
+  is no longer counted twice in estate, region and Business Unit totals on
+  days the provider already reported that person's usage. Devices confirmed
+  before the upgrade are corrected by themselves after it.
+- Groundwork for preview features, shipped behind a switch that is off and
+  not offered by default. Nothing changes in a deployment that does not
+  offer them.
+- People who have never signed in no longer cost anything per person. Their
+  Claude Code and Copilot usage is read straight from the provider's report:
+  it stops being "untagged" (nobody could tag it) and shows in their Business
+  Unit as "Not broken down yet", with the number of people it comes from.
+  Company and region totals stay the same for every day that was already
+  counted; a provider day of theirs that was missing from usage until now (an
+  older day the reconciliation never reached) is now counted. A Business
+  Unit's burn rises by the moved amount, because it now includes everyone the
+  provider reports. When such a person signs in for the first time, their past
+  days become theirs to tag. They get no inbox items until then.
+- "Not on a project" now means only chat and agent usage that can never be put
+  on a project. "Untagged" means only usage a signed-in person could tag and
+  has not.
+- Admin people lists show who uses TokenScope and who has not signed in, and
+  can list either. The people picker for project members lists only people
+  who have signed in, as its text always said.
+- Faster with many people and many company-enrolled devices: the usage
+  reconciliation and the reports' daily rollup no longer slow down with people
+  who never sign in or with devices nobody has confirmed.
+- Upgrading: the first start after the upgrade rebuilds the reports' daily
+  rollup once (about a minute for a few hundred people; longer for more).
+  Reports wait while it runs. Nothing to do.
+
+## v1.0.9 — 2026-11-13 (snapshot 2edd6abb)
+
+- Inbox alerts about a month or week close by themselves, with a note, once
+  that period is over and the alert is at least a week old. Budget alerts follow a raised budget: a top-up closes the
+  over-budget alert it answers, and a second overrun raises a new one. A
+  closed alert no longer suggests what to do.
+- Project budgets: one readable line per project, dates in words, and earlier
+  budgets folded away. The budget editor shows the project's real status and
+  its region's name, in plain words, with top-ups by period.
+- One date and money style across admin, budgets and reporting
+  ("12 Nov 2026, 19:05"), and "Sep" everywhere. Plainer words on the project
+  page, the playbook and alert titles.
+- Admin: the Business Unit picker groups units by region, Teammates rows fit
+  the screen, and the reference pages lose their placeholders and internal
+  wording.
+- Activity on Home and My usage, and the device list on Home, load faster.
+  The admin overview's Audit events tile no longer stays busy.
+
+## v1.0.8 — 2026-11-11 (snapshot 60dbc8e2)
+
+- Every inbox alert now says what happened, what it means and what to do,
+  with one button to the fix. Select inbox items and mark them read, resolve
+  or dismiss them in one go, or mark every unread item that matches a filter
+  as read. Project managers get a warning at 80% of a budget, with the
+  projected month-end.
+- Name your devices on My account; the name shows wherever the device
+  appears. Worklist sessions show when they ran and on which device. Filter
+  Activity by project and dates. Home shows whether each tool is connected
+  and sending, with Connect only where needed. My account is grouped into
+  Devices, Connect and Tagging, and a read that fails says so with Retry.
+- Admin Projects and Devices search and page through every row. Reports
+  print cleanly: title, period and scope at the top, no navigation, no split
+  cards. Personal charts can show their numbers as a table. Report hints only
+  point at tabs you can open.
+- Printed charts now fit the width of the page, with the last bar and axis
+  labels readable, and section headings stay with their first chart. Settling
+  dates read "1 Dec 2026".
+- Devices you no longer use fold away on My account, with Revoke all, and a
+  warning now means a real fault. Activity on Home and My usage loads faster.
+- My projects: This month or Last month, and ended projects fold away. The
+  worklist folds earlier months and can select them in one go. Activity rows
+  lead with when a session ran.
+- One model name and one date style across the product, plainer wording on My
+  usage, and a new How TokenScope works guide for everyone.
+- Upgrading: the sign-in library is updated, so you may be asked to sign in
+  again once after upgrading.
+
+## v1.0.7 — 2026-11-10 (snapshot 02bbfe51)
+
+- Sign-in takes you back to the page you opened, not the home page. The sign-in
+  page no longer says "Pilot", and the theme button that did nothing is gone.
+- Admin actions that are hard to undo now ask first: changing a teammate's
+  role, moving them to another region, activating governance, recording a
+  month and removing a directory exclusion. Cancel leaves everything as it
+  was. Results are written in plain words and announced to screen readers.
+- The Provider governance page explains in plain words what activation,
+  monthly snapshots and rate plans do, including that activation re-checks
+  the billing settings and can change reported charges: some spend (such as
+  spend we could not match to an account) may be counted differently, and a
+  background job re-checks spend already recorded. Each rate plan says
+  whether it is in effect this month, starts in a later month, has ended, is
+  retired, or is never billed because its dates hold no 1st of a month.
+- The inbox opens on Open items. It filters by six groups (Budgets, Requests,
+  Projects, Data health, Copilot billing, Other) with counts. Every item has a
+  readable label, and a line tells you when more items match than the 50
+  shown.
+- The Optimisation playbook and the project budget page say when something
+  failed to load and offer Retry, instead of an empty answer or $0.00. A
+  budget page tells "not found", "no access" and "didn't load" apart, and its
+  spend card says when the figure is loading or was refused (with the
+  server's reason).
+- Accessibility: every table header tells screen readers its column, the
+  Account and Teammates fields have names, and the inbox filter buttons say
+  which one is selected.
+- Housekeeping: two scratch files are removed from the published tree.
+
+## v1.0.6 — 2026-11-10 (snapshot 4543ad09)
+
+- Security: `@azure/identity` is updated to 4.14.1, which brings
+  `@azure/msal-node` 7.1.2, outside the affected range of
+  GHSA-xcx6-jx8p-x3h5 (high). The advisory is in MSAL's authorization code
+  flow, which TokenScope does not use: it reaches Azure only through managed
+  identity and the default Azure credential. Nothing changes in how you deploy
+  or use TokenScope.
+
 ## v1.0.5 — 2026-11-03 (snapshot b497e515)
 
 - Security: node-forge is updated to 1.4.1, which is outside the affected

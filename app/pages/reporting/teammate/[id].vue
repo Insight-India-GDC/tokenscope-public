@@ -1,27 +1,5 @@
 <script setup lang="ts">
-/*
- * /reporting/teammate/{id} — the E3 CONTRIBUTION view of one named individual
- * (developer pages build D31; prototype `#p=teammate`).
- *
- * REPORTS DEPTH ONLY. It sits under `/reporting` because that is where
- * "who may see a named person" is answered and enforcement-tested
- * (00-brief.md:39-49). Three states, and each is a real page rather than an
- * error banner:
- *
- *   SELF     → a redirect card to `/usage`. Nothing on this page is addressed
- *              to the subject; their own depth has the models, the insights,
- *              the quota and the worklist this one deliberately lacks.
- *   NO GRANT → the 403 card, which also explains WHY they never saw a link to
- *              it: on their surfaces teammate names render as plain text.
- *   STALE    → the refusal card. Past the threshold this page withholds rather
- *              than caveats — on a governance surface about a named individual
- *              that is the difference between a finding and a defamation.
- *
- * ABSENT, not `.gap`-ed (prototype `:848`): model donut, cache economics,
- * insights, quota, peer stats. They are unpopulatable for arms-2/3 subjects and
- * behavioural rather than contributional — the manager-facing question is
- * contribution against budgets, and nothing else.
- */
+import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed } from 'vue'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../../composables/useReportState'
 import ReportSkeleton from '../../../components/reporting/ReportSkeleton.vue'
@@ -81,8 +59,6 @@ interface TeammateReport {
   }
 }
 
-// The page owns the WINDOW keys and the drill FRAME — never `?scope=`, which is
-// the reporting shell's tab selector and means nothing here.
 provideReportStateKeys(WINDOW_STATE_KEYS)
 const rs = useReportState()
 const route = useRoute()
@@ -93,12 +69,7 @@ await ensure()
 
 const isSelf = computed(() => session.value?.teammateId === subjectId.value)
 
-/*
- * `?src=` is REQUIRED (D33). Without it the request would be a bare
- * `teammate_id` — the thing C14 forbids — so the page does not fetch at all and
- * says why. Landing here from a pasted URL with no frame is a real situation and
- * it gets a real answer, not a 400 banner.
- */
+// why(security): a bare teammate_id is forbidden, so the page does not fetch without ?src=
 const src = computed(() => rs.src.value)
 
 const query = computed(() => ({
@@ -113,18 +84,11 @@ const { data, error, pending, refresh } = await useFetch<TeammateReport>(
   {
     query,
     lazy: true,
-    // Never fetch for the subject themselves (they get the redirect card) and
-    // never without a frame.
     immediate: !isSelf.value && Boolean(src.value),
   },
 )
 
 const forbidden = computed(() => (error.value as { statusCode?: number } | null)?.statusCode === 403)
-/*
- * Every OTHER error used to leave a blank body. Refused (a 4xx with a reason,
- * e.g. a malformed window) says the server's reason; anything else (no answer,
- * a 5xx) says the view failed and nothing is known about this person's figures.
- */
 const loadError = computed<'refused' | 'failed' | null>(() => {
   if (!error.value || forbidden.value) return null
   return isConfirmedRejection(error.value) ? 'refused' : 'failed'
@@ -140,7 +104,6 @@ const frame = computed(() => ({
 const backRoute = computed(() => entryReportRoute(frame.value))
 const drillGrants = useDrillGrants()
 
-/** A TokenSheet project name is a link by the SAME rule as everywhere else. */
 function projectTarget(code: string) {
   return projectDrillTarget(drillGrants.value, code, frame.value)
 }
@@ -149,12 +112,11 @@ const windowWord = computed(() => {
   const w = data.value?.window
   if (!w) return ''
   if (!w.is_month) return `${w.from} → ${w.to}`
-  return new Intl.DateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
+  return dateTimeFormat('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(
     new Date(Date.parse(`${w.month}-01T00:00:00Z`)),
   )
 })
 
-/** Whole days elapsed in the window — the "active N of M" denominator. */
 const windowDays = computed(() => {
   const w = data.value?.window
   if (!w) return 0
@@ -176,8 +138,6 @@ const exportParams = computed(() => ({
 
 <template>
   <div class="max-w-[1100px] mx-auto px-10 py-8 pb-20">
-    <!-- SELF — the subject's own depth is /usage, and it is a better page for
-         them than this one could be (prototype `:773-778`). -->
     <template v-if="isSelf">
       <UiCard data-testid="teammate-self-redirect">
         <div class="text-sm font-semibold text-carbon-1">You are the subject here</div>
@@ -195,7 +155,6 @@ const exportParams = computed(() => ({
       </UiCard>
     </template>
 
-    <!-- NO FRAME — a drill with no entry scope is a bare id (C14). Say so. -->
     <UiCard v-else-if="!src" data-testid="teammate-no-frame">
       <div class="text-sm font-semibold text-carbon-1">Open this view from a report</div>
       <p class="text-[13px] text-carbon-2 mt-1">
@@ -210,7 +169,6 @@ const exportParams = computed(() => ({
       </NuxtLink>
     </UiCard>
 
-    <!-- NO GRANT — and an explanation of why no link to here was ever shown. -->
     <UiCard v-else-if="forbidden" data-testid="teammate-forbidden">
       <div class="text-sm font-semibold text-rag-red">You don't have access to this view</div>
       <p class="text-[13px] text-carbon-2 mt-1">
@@ -222,7 +180,6 @@ const exportParams = computed(() => ({
       </p>
     </UiCard>
 
-    <!-- REFUSED for another reason — say the server's reason, never a blank body. -->
     <UiCard v-else-if="loadError === 'refused'" data-testid="teammate-refused">
       <div class="text-sm font-semibold text-rag-red">The server refused this view</div>
       <p class="text-[13px] text-carbon-2 mt-1">Reason given: {{ refusedDetail }}.</p>
@@ -231,7 +188,6 @@ const exportParams = computed(() => ({
       </NuxtLink>
     </UiCard>
 
-    <!-- FAILED — no answer, or a server error. Nothing is known, so nothing is shown. -->
     <UiCard v-else-if="loadError === 'failed'" data-testid="teammate-failed">
       <div class="text-sm font-semibold text-rag-red">This view didn't load</div>
       <p class="text-[13px] text-carbon-2 mt-1">
@@ -243,7 +199,6 @@ const exportParams = computed(() => ({
     </UiCard>
 
     <template v-else>
-      <!-- BREADCRUMB — reconstructed from the carried state, never history.back() -->
       <nav class="text-[12px] text-carbon-3 mb-2 flex items-center gap-1.5" data-testid="teammate-crumb">
         <NuxtLink :to="backRoute" class="hover:text-brand-harmony hover:underline">Reports</NuxtLink>
         <span aria-hidden="true">›</span>
@@ -266,7 +221,6 @@ const exportParams = computed(() => ({
       <ReportSkeleton v-if="pending && !data" :kpis="0" :rows="6" />
 
       <template v-else-if="data">
-        <!-- IDENTITY + the disclosure pill (D35.3) -->
         <UiCard data-testid="teammate-identity">
           <div class="flex items-baseline justify-between gap-3 flex-wrap">
             <div>
@@ -292,7 +246,6 @@ const exportParams = computed(() => ({
           </div>
         </UiCard>
 
-        <!-- REFUSAL — figures withheld, not caveated (D36) -->
         <UiCard v-if="data.refusal" class="mt-4 border-rag-red/40" data-testid="teammate-refusal">
           <div class="text-sm font-semibold text-rag-red">Headline withheld — coverage is stale</div>
           <p class="text-[13px] text-carbon-2 mt-1">
@@ -311,7 +264,6 @@ const exportParams = computed(() => ({
         </UiCard>
 
         <template v-else>
-          <!-- The chip row — the SAME component and operands the me pages use -->
           <CcHeaderNotes
             v-if="data.meta"
             class="mt-4"
@@ -321,7 +273,6 @@ const exportParams = computed(() => ({
             lane="usage"
           />
 
-          <!-- The SCOPE LINE — what this view is, and what it honestly is not -->
           <p class="mt-4 text-[12px] text-carbon-2 bg-calm-1/60 rounded-md px-3 py-2" data-testid="teammate-scope-line">
             <b>Scope:</b> rows homed to {{ data.scope.label }} · {{ windowWord }} — not necessarily this
             person's whole window: rows homed elsewhere before a move are outside this view.
@@ -333,7 +284,6 @@ const exportParams = computed(() => ({
             <span class="text-[12px] text-carbon-3">attributed usage · in your scope</span>
           </section>
 
-          <!-- TOKENSHEET — two operands per row (r1-H3) -->
           <UiCard class="mt-4" data-testid="teammate-tokensheet">
             <div class="flex items-baseline justify-between gap-3 flex-wrap">
               <div class="text-sm font-semibold text-carbon-1">TokenSheet by project</div>
@@ -352,10 +302,10 @@ const exportParams = computed(() => ({
             <table class="w-full text-sm mt-3">
               <thead>
                 <tr class="text-[11px] uppercase tracking-wide text-carbon-3 border-b border-calm-2">
-                  <th class="text-left font-semibold py-2">Project</th>
-                  <th class="text-right font-semibold py-2">Their contribution</th>
-                  <th class="text-right font-semibold py-2">Share of project</th>
-                  <th class="text-right font-semibold py-2 w-[160px]">Project budget state</th>
+                  <th scope="col" class="text-left font-semibold py-2">Project</th>
+                  <th scope="col" class="text-right font-semibold py-2">Their contribution</th>
+                  <th scope="col" class="text-right font-semibold py-2">Share of project</th>
+                  <th scope="col" class="text-right font-semibold py-2 w-[160px]">Project budget state</th>
                 </tr>
               </thead>
               <tbody>
@@ -372,8 +322,6 @@ const exportParams = computed(() => ({
                   <td class="py-2.5 text-right tabular-nums text-carbon-2">
                     {{ r.share_pct == null ? '—' : fmtPct(r.share_pct) }}
                   </td>
-                  <!-- The PROJECT's state, on the WHOLE-project window total —
-                       the same figure its PM and the reports project axis see. -->
                   <td class="py-2.5 text-right">
                     <BudgetStateCell
                       :usd="Number(r.project_window_usd)"
@@ -390,7 +338,6 @@ const exportParams = computed(() => ({
             </table>
           </UiCard>
 
-          <!-- THE TWO DIMENSIONS EVERY ARM CARRIES (annex :910-916) -->
           <UiCard class="mt-4" data-testid="teammate-mixes">
             <div class="text-sm font-semibold text-carbon-1">How it reached us</div>
             <p class="text-[11px] text-carbon-3 mt-0.5">The two dimensions every arm of the usage lane carries</p>
@@ -422,7 +369,6 @@ v-for="mix in [
             </div>
           </UiCard>
 
-          <!-- WORKLIST PRESSURE — informational here, actionable only by them -->
           <UiCard v-if="data.worklistPressure" class="mt-4" data-testid="teammate-worklist">
             <div class="text-sm font-semibold text-carbon-1">
               Spend with no project
@@ -436,9 +382,6 @@ v-for="mix in [
               <b>{{ data.worklistPressure.untagged_days }}</b>
               day{{ data.worklistPressure.untagged_days === 1 ? '' : 's' }} in your scope
             </p>
-            <!-- The OTHER no-project states, each on its own line and never
-                 folded into the figure above (r3-M5). Zero states are elided:
-                 a $0 row is a state the subject is not in. -->
             <p
               v-if="Number(data.worklistPressure.activity_tagged_usd) > 0 || Number(data.worklistPressure.untaggable_usd) > 0"
               class="text-[12px] text-carbon-2 mt-1 flex items-center gap-3 flex-wrap"

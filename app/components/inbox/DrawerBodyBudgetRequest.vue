@@ -1,11 +1,6 @@
 <script setup lang="ts">
-/*
- * A budget request (quota_request, spec §5): either a member asking the
- * project's managers for more budget ('quota-request'), or the requester being
- * told the decision ('quota-request-decided'). The inbox only notifies (A10):
- * deciding happens in the project page's Manage drawer (Budget requests), which this links to.
- */
 import { computed } from 'vue'
+import { fmtUsd } from '../../composables/useFormat'
 
 const props = defineProps<{
   category: string
@@ -17,7 +12,7 @@ function text(key: string): string | null {
   return typeof value === 'string' && value !== '' ? value : null
 }
 
-const usd = (v: string | null) => (v === null ? '—' : `$${Number(v).toFixed(2)}`)
+const usd = (v: string | null) => (v === null ? '—' : fmtUsd(v))
 const isDecision = computed(() => props.category === 'quota-request-decided')
 const projectCode = computed(() => text('project_code'))
 const projectName = computed(() => text('project_name') ?? projectCode.value ?? 'the project')
@@ -27,7 +22,6 @@ const approvedAmount = computed(() => text('approved_amount_usd'))
 const reason = computed(() => text('reason'))
 const decision = computed(() => text('decision'))
 const note = computed(() => text('note'))
-// The dispatcher stamps routing_scope only when it fell back to the region's admins.
 const toAdmins = computed(() => text('routing_scope') !== null)
 const projectHref = computed(() =>
   projectCode.value ? `/projects/${encodeURIComponent(projectCode.value)}#manage` : null,

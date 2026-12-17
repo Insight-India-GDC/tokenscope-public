@@ -1,76 +1,27 @@
 <script setup lang="ts">
-/*
- * ModelSplitPanel — the body of BOTH Top-models cards (region and whole-company).
- *
- * docs/design/reporting-consolidation/07-model-axis-subtraction-build.md D6
- * (owner ruling 2026-08-04): the Top models card RANKS MODELS ONLY, and
- * non-model money is a one-line coverage FOOTER, not a category row and not a
- * labelled group band.
- *
- * ── WHAT THIS REPLACES ───────────────────────────────────────────────────────
- *
- * The previous shape kept the NULL-model rows out of the ranking (right) but
- * rendered them as two labelled group bands under it ('structural' /
- * 'not-carried', each with its own rows, dollars and shares). After mig 0124
- * the view fans those buckets out into NAMED models plus small reason-typed
- * remainders — so the bands would price crumbs under two headings and a badge.
- * The acceptance gate says neither "Not split by model" nor "Model not
- * captured for this surface" appears AS A CATEGORY ROW; the remainder money
- * moves to the footer, priced, with its reason's wording.
- *
- * ── THE CLASSIFICATION IS THE SHARED MODULE'S, AND IT IS DEFAULT-SAFE ────────
- *
- * `modelBucketKind` (shared/reports/model-attribution.ts) answers 'model' |
- * 'remainder' from the key alone; the footer WORDING keys off each row's
- * `gap_reason`. Any NULL-model row with an unrecognised or absent reason folds
- * into the generic remainder segment — a new reason value can never re-open a
- * category row here (D6, tests 20/21). The billed lane's BILLED_NO_MODEL_KEY
- * row carries no reason and gets the same generic-segment treatment.
- *
- * ── EVERY FIGURE HERE IS ONE LANE'S (prototype note `lane`) ──────────────────
- *
- * `denominatorUsd` is the RESPONSE's own `headlineUsd` for this axis, in the
- * lane the response declares. The bars and the footer's percentage divide by
- * that one number, so the panel cannot mix a numerator from one lane with a
- * denominator from the other. Sum-back is SERVER-SIDE and untouched: the
- * endpoint still returns the remainder rows; this panel renders them as the
- * footer instead of as categories.
- *
- * NOTHING HERE SUBTRACTS ONE LANE FROM THE OTHER. "Attributed minus billed" is
- * not the self-billed amount — the billed-lane note below states that the two
- * totals legitimately differ rather than naming a difference we cannot
- * decompose.
- */
 import { computed } from 'vue'
 import ChartRankedBar from './charts/ChartRankedBar.client.vue'
+import { mergeByModelLabel } from '../../composables/useModelDisplay'
 import { fmtUsd, fmtPct } from '../../composables/useFormat'
 import { modelBucketKind, modelBucketNote } from '#shared/reports/model-attribution'
 import type { BilledLaneMeta, DriverRow, MeasureLane } from '#shared/reports/types'
 
 const props = withDefaults(
   defineProps<{
-    /** The model-axis driver rows, or null while the request is in flight. */
     rows: DriverRow[] | null
-    /**
-     * The response's OWN `headlineUsd` for this axis — the denominator every
-     * figure in this panel divides by. Never the page headline: on the billed
-     * lane those are different lanes' totals.
-     */
     denominatorUsd?: number | null
-    /** The lane the rows were MEASURED on (`measureLanes.rows`), not `?lane=`. */
     lane?: MeasureLane
-    /** Billed-lane completeness, so an empty panel can say WHY it is empty. */
     billedLane?: BilledLaneMeta
-    /** Ranked-bar top-N before the tail folds into "Other". */
     topN?: number
+    // why(invariant): a caller whose page total also holds money no model explains (agent run cost) names the narrower base here, so the share never reads as a share of the whole page.
+    denominatorWord?: string
   }>(),
-  { denominatorUsd: null, lane: 'attributed', billedLane: undefined, topN: 10 },
+  { denominatorUsd: null, lane: 'attributed', billedLane: undefined, topN: 10, denominatorWord: undefined },
 )
 
 const isBilled = computed(() => props.lane === 'billed')
 const laneWord = computed(() => (isBilled.value ? 'billed' : 'attributed'))
 
-/** One pass, two lists — a row is a model bar or a footer operand, by key. */
 const split = computed(() => {
   const model: DriverRow[] = []
   const remainder: DriverRow[] = []
@@ -81,17 +32,15 @@ const split = computed(() => {
 })
 
 const known = computed(() => split.value.model)
-const knownBars = computed(() => known.value.map((r) => ({ label: r.label, value: r.usd })))
+const knownBars = computed(() =>
+  mergeByModelLabel(known.value, (r) => r.key, (r) => r.usd).map((m) => ({
+    label: m.label,
+    value: m.value,
+    meta: m.rawIds,
+  })),
+)
+const knownRawIds = computed(() => knownBars.value.flatMap((b) => b.meta).join(', '))
 
-/*
- * The coverage footer's segments (D6). Reason folding:
- *   'provider-day-grain'                                   → Copilot day-grain money
- *   'awaiting-provider-detail' | 'provider-revision-drift' → awaiting detail
- *   everything else (unknown / absent / billed no-model)   → generic remainder
- * Tooltips carry the full sentence from `modelBucketNote`, keyed off a
- * representative row of each segment so the sentence and the money can never
- * come from different buckets.
- */
 const coverage = computed(() => {
   const rows = props.rows ?? []
   if (rows.length === 0) return null
@@ -108,7 +57,6 @@ const coverage = computed(() => {
       dayGrainKey ??= r.key
     } else if (r.gap_reason === 'awaiting-provider-detail' || r.gap_reason === 'provider-revision-drift') {
       awaitingUsd += r.usd
-      // Prefer the plain awaiting key for the tooltip — drift FOLDS into its wording.
       if (awaitingKey === null || r.gap_reason === 'awaiting-provider-detail') awaitingKey = r.key
     } else {
       remainderUsd += r.usd
@@ -128,13 +76,8 @@ const coverage = computed(() => {
   }
 })
 
-/*
- * A $0 model axis has three meanings and merging them is a defect in itself:
- * the billed transform has not run for this window (`no-data-yet`), it ran and
- * this scope has none of it (`none-in-scope`), or the rows exist but none of
- * them carries a model. Only the last one is about models.
- */
 const emptyCopy = computed(() => {
+  if (props.billedLane?.detailNote && props.billedLane.availability !== 'present') return props.billedLane.detailNote
   if (props.rows?.length) return 'No spend in this period carries a model name — the coverage line below prices it.'
   switch (props.billedLane?.availability) {
     case 'no-data-yet':
@@ -149,22 +92,31 @@ const emptyCopy = computed(() => {
 
 <template>
   <div data-testid="model-split">
+    <p
+      v-if="billedLane?.detailNote"
+      class="text-[11px] text-carbon-3 italic mb-2"
+      data-testid="model-split-detail-note"
+    >
+      {{ billedLane.detailNote }}
+    </p>
+    <p v-if="billedLane?.detailFrom" class="text-[11px] text-carbon-3 italic mb-2" data-testid="model-split-detail-from">
+      <template v-if="billedLane.detailRetired">Everything in this period is older than the detail kept (before {{ billedLane.detailFrom }}), so no breakdown is shown.</template>
+      <template v-else>Showing {{ billedLane.detailFrom }} onward.</template>
+    </p>
     <p v-if="rows === null" class="text-xs text-carbon-3 italic py-8 text-center">Loading models…</p>
 
     <template v-else-if="known.length">
-      <ChartRankedBar :rows="knownBars" :top-n="topN" :value-format="(v: number) => fmtUsd(v)" />
+      <div :title="knownRawIds" data-testid="model-split-raw-ids">
+        <ClientOnly>
+          <ChartRankedBar :rows="knownBars" :top-n="topN" :value-format="(v: number) => fmtUsd(v)" />
+        </ClientOnly>
+      </div>
     </template>
 
     <p v-else class="text-xs text-carbon-3 italic py-8 text-center" data-testid="model-split-empty">
       {{ emptyCopy }}
     </p>
 
-    <!--
-      THE COVERAGE FOOTER (D6) — one line, derived from the reason-typed rows.
-      "Models named for $X · N%" plus a priced segment per remainder kind. The
-      segments ARE the remainder rows the response still returns (sum-back is
-      server-side and untouched); no category rows, no group bands, ever.
-    -->
     <p
       v-if="coverage"
       class="mt-4 pt-3 border-t border-calm-2 text-[11px] leading-snug text-carbon-3"
@@ -172,7 +124,7 @@ const emptyCopy = computed(() => {
     >
       <span data-testid="model-split-footer-named">
         Models named for <b class="text-carbon-2">{{ fmtUsd(coverage.namedUsd) }}</b>
-        · {{ fmtPct(coverage.namedShare) }} of {{ laneWord }} spend</span
+        · {{ fmtPct(coverage.namedShare) }} of {{ denominatorWord ?? `${laneWord} spend` }}</span
       ><span
         v-if="coverage.dayGrainUsd > 0"
         data-testid="model-split-footer-day-grain"
@@ -195,13 +147,6 @@ const emptyCopy = computed(() => {
       >
     </p>
 
-    <!--
-      BILLED LANE ONLY, and one line. A reader comparing this card's Σ (the
-      provider's bill) with the attributed headline above it reads an error
-      without it. GATED ON ROWS, not just on a non-null total: with nothing
-      measured, "Σ billed $0.00" reads as a measured zero, which is the reading
-      `emptyCopy` exists to deny.
-    -->
     <p
       v-if="isBilled && rows?.length && denominatorUsd != null"
       class="mt-2 text-[11px] leading-snug text-carbon-3"

@@ -1,20 +1,4 @@
 // @vitest-environment node
-/*
- * Instance visibility + spot-and-block (ADR-0005 decision 3 / E2 follow-on).
- * Real DB via testcontainers + the actual handlers called directly (the
- * region-lifecycle.test.ts pattern: ev() builds an h3-shaped event with an
- * injected session + same-origin headers so assertSameOrigin passes, then
- * handler(ev(...)) runs against withRequestRls).
- *
- * The STRIDE-critical scoping invariants under test (RLS is inert under the
- * owner DB connection, so the app-level predicates ARE the live gate):
- *   1. me/instances — owner-scoping: a dev sees ONLY their own instances,
- *      never a peer's.
- *   2. me revoke — owner-scoping: 404 (NOT 403, no existence leak) on a peer's
- *      instance; 200 on own; 409 if already ended.
- *   3. admin/instances — region-scoping: an admin in region A passing
- *      ?region=B gets the requireRegionScope 403.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { sql } from 'drizzle-orm'
 import { randomUUID } from 'node:crypto'
@@ -33,11 +17,8 @@ let regionAId: string
 let regionBId: string
 let ouAId: string
 let ouBId: string
-// Two devs in region A (owner-scoping foils) + one admin per region.
 let devAId: string
 let devA2Id: string
-// Instances: one owned by devA (revocable), one owned by devA2 (peer foil),
-// one already-ended owned by devA (409 foil).
 let instDevA: string
 let instDevA2: string
 let instDevAEnded: string
@@ -64,7 +45,6 @@ beforeAll(async () => {
     .returning()
   ouBId = ob!.id
 
-  // Two devs in region A.
   const [da] = await t.db
     .insert(schema.teammate)
     .values({ entraOid: 'inst-oid-dev-a', email: 'dev-a@example.com', displayName: 'Dev A', role: 'developer', regionId: regionAId, orgUnitId: ouAId })
@@ -76,18 +56,14 @@ beforeAll(async () => {
     .returning()
   devA2Id = da2!.id
 
-  // Admins (caller sessions need a matching teammate row for audit FKs).
   await t.db.insert(schema.teammate).values([
     { id: '00000000-0000-4000-8000-0000000000a1', entraOid: 'inst-oid-admin-a', email: 'admin-a@example.com', displayName: 'Admin A', role: 'admin', regionId: regionAId, orgUnitId: ouAId },
     { id: '00000000-0000-4000-8000-0000000000b1', entraOid: 'inst-oid-admin-b', email: 'admin-b@example.com', displayName: 'Admin B', role: 'admin', regionId: regionBId, orgUnitId: ouBId },
   ])
 
-  // Instances.
   instDevA = randomUUID()
   instDevA2 = randomUUID()
   instDevAEnded = randomUUID()
-  // attestation_state='unassigned' → may carry a NULL project (the
-  // attested_has_project check requires a project only for 'attested').
   await t.db.insert(schema.instanceAttestation).values([
     { instanceId: instDevA, principalOid: 'inst-oid-dev-a', teammateId: devAId, tool: 'claude-code', sessionTokenHash: 'h-dev-a', regionId: regionAId, orgUnitId: ouAId, attestationState: 'unassigned' },
     { instanceId: instDevA2, principalOid: 'inst-oid-dev-a2', teammateId: devA2Id, tool: 'claude-code', sessionTokenHash: 'h-dev-a2', regionId: regionAId, orgUnitId: ouAId, attestationState: 'unassigned' },
@@ -152,13 +128,25 @@ describe('1. me/instances — owner-scoping', () => {
       ev({ session: devA() }),
     )
     const ids = out.instances.map((i) => i.instance_id)
-    // Owns the live + the already-ended; must NOT see dev A2's.
     expect(ids).toContain(instDevA)
     expect(ids).toContain(instDevAEnded)
     expect(ids).not.toContain(instDevA2)
-    // The ended one is flagged revoked.
     expect(out.instances.find((i) => i.instance_id === instDevAEnded)?.revoked).toBe(true)
     expect(out.instances.find((i) => i.instance_id === instDevA)?.revoked).toBe(false)
+  })
+
+  it('spend=none leaves out only the month\'s spend: same devices, same states', async () => {
+    type Row = { instance_id: string; state: string; last_emission: string | null; spend_usd_mtd: string | null }
+    const full = await call<{ instances: Row[] }>(meInstances, ev({ session: devA() }))
+    const lean = await call<{ instances: Row[] }>(meInstances, ev({ session: devA(), query: { spend: 'none' } }))
+    expect(full.instances.every((i) => typeof i.spend_usd_mtd === 'string')).toBe(true)
+    expect(lean.instances.every((i) => i.spend_usd_mtd === null)).toBe(true)
+    const strip = (rows: Row[]) => rows.map(({ instance_id, state, last_emission }) => ({ instance_id, state, last_emission }))
+    expect(strip(lean.instances)).toEqual(strip(full.instances))
+  })
+
+  it('an unknown spend value is a 400, not a silent default', async () => {
+    await expect(call(meInstances, ev({ session: devA(), query: { spend: 'all' } }))).rejects.toMatchObject({ statusCode: 400 })
   })
 
   it('dev A2 sees only their own instance', async () => {
@@ -173,7 +161,6 @@ describe('2. me revoke — owner-scoping + lifecycle', () => {
     await expect(
       call(meRevoke, ev({ params: { instanceId: instDevA2 }, session: devA() })),
     ).rejects.toMatchObject({ statusCode: 404 })
-    // And it must NOT have been ended.
     const rows = await t.db.execute<{ ts_actual_end: string | null }>(sql`
       SELECT ts_actual_end FROM instance_attestation WHERE instance_id = ${instDevA2}::uuid
     `)
@@ -218,7 +205,6 @@ describe('3. admin/instances — region-scoping', () => {
       ev({ session: adminA() }),
     )
     expect(out.region).toBe(regionAId)
-    // Sees both devs' instances in region A; carries teammate email.
     const ids = out.instances.map((i) => i.instance_id)
     expect(ids).toContain(instDevA2)
     expect(out.instances.every((i) => typeof i.teammate_email === 'string')).toBe(true)
@@ -295,4 +281,57 @@ describe('5. both the list and force-end follow the region the teammate sits in 
       SELECT ts_actual_end IS NOT NULL AS ended FROM instance_attestation WHERE instance_id = ${inst}::uuid`)
     expect([...rows][0]!.ended).toBe(true)
   })
+})
+
+describe('6. last_emission is the latest row, whichever window holds it (#619)', () => {
+  const DAY = 24 * 60 * 60_000
+  async function land(instanceId: string, tsEvent: Date): Promise<void> {
+    await t.client.unsafe(`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type,
+         tokens, cost_usd, fidelity_tier, cost_basis, ts_event)
+      VALUES ('${instanceId}','${devAId}','${regionAId}','${ouAId}','claude-code','opus-5','input',
+              100, 1.25, 'exact', 'rate_card', '${tsEvent.toISOString()}')`)
+  }
+  let oldOnly: string
+  let oldAndRecent: string
+  let never: string
+  const oldest = new Date(Date.now() - 120 * DAY)
+  const old = new Date(Date.now() - 90 * DAY)
+  const recent = new Date(Date.now() - 2 * DAY)
+
+  beforeAll(async () => {
+    oldOnly = randomUUID()
+    oldAndRecent = randomUUID()
+    never = randomUUID()
+    const longAgo = new Date(Date.now() - 200 * DAY)
+    await t.db.insert(schema.instanceAttestation).values(
+      [oldOnly, oldAndRecent, never].map((id, i) => ({
+        instanceId: id, principalOid: 'inst-oid-dev-a', teammateId: devAId, tool: 'claude-code',
+        sessionTokenHash: `h-619-${i}`, regionId: regionAId, orgUnitId: ouAId, attestationState: 'unassigned' as const, tsStart: longAgo,
+      })),
+    )
+    await land(oldOnly, oldest)
+    await land(oldOnly, old)
+    await land(oldAndRecent, old)
+    await land(oldAndRecent, recent)
+  })
+
+  type Row = { instance_id: string; last_emission: string | null; state: string }
+  const byId = (rows: Row[], id: string) => rows.find((r) => r.instance_id === id)!
+
+  for (const [route, handler, session] of [
+    ['me/instances', meInstances, devA],
+    ['admin/instances', adminInstances, adminA],
+  ] as const) {
+    it(`${route}: old usage only, old and recent, and none`, async () => {
+      const out = await call<{ instances: Row[] }>(handler, ev({ session: session(), query: { limit: '500' } }))
+      expect(Date.parse(byId(out.instances, oldOnly).last_emission!)).toBe(old.getTime())
+      expect(byId(out.instances, oldOnly).state).toBe('not-in-use')
+      expect(Date.parse(byId(out.instances, oldAndRecent).last_emission!)).toBe(recent.getTime())
+      expect(byId(out.instances, oldAndRecent).state).toBe('idle')
+      expect(byId(out.instances, never).last_emission).toBeNull()
+      expect(byId(out.instances, never).state).toBe('not-in-use')
+    })
+  }
 })

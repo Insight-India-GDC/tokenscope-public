@@ -1,10 +1,4 @@
 <script setup lang="ts">
-/*
- * ChartsDonutChart — composition donut with centre label (SVG). Slices in
- * caller order (cost-share desc by convention); palette via shared scale. A
- * slice may pin its own `color` (fixed identity colours, e.g. vendor lanes —
- * a missing slice must not repaint the others); otherwise the indexed palette.
- */
 import { computed } from 'vue'
 import { seriesColor } from '../../composables/useChartScale'
 
@@ -14,7 +8,6 @@ const props = withDefaults(
     centerLabel?: string
     centerSub?: string
     size?: number
-    /** Accessible name for the chart (role=img needs one — WCAG A). */
     ariaLabel?: string
   }>(),
   { centerLabel: undefined, centerSub: undefined, size: 132, ariaLabel: 'Composition chart' },
@@ -56,7 +49,7 @@ const arcs = computed(() => {
         :stroke-dasharray="a.dash" :stroke-dashoffset="a.offset"
         transform="rotate(-90 80 80)"
       >
-        <title>{{ a.title ?? `${a.label} — ${Math.round(a.frac * 100)}%` }}</title>
+        <title>{{ a.title ?? `${a.label}: ${Math.round(a.frac * 100)}%` }}</title>
       </circle>
       <text x="80" y="78" text-anchor="middle" class="fill-carbon" font-size="16" font-weight="700">
         {{ centerLabel }}

@@ -1,19 +1,8 @@
 // @vitest-environment happy-dom
-/*
- * The lens plumbing the personal surfaces sit on (ADR 0012):
- *
- *   - `parseSpendLens` — one validator for an untrusted lane, in the URL and in
- *     the request query alike;
- *   - `usePersonalLens` — the personal surfaces' owner of `?lane=`, which must
- *     NOT be `useReportState` (that composable writes the whole reporting query
- *     and would stamp `scope=region` onto a dashboard URL);
- *   - `useRefreshOnVisible` — the month-boundary staleness fix, extracted from
- *     UiBuildStamp so there is one mechanism rather than two.
- */
 import { describe, it, expect, vi } from 'vitest'
 import { defineComponent, ref, h, nextTick } from 'vue'
 import { mount } from '@vue/test-utils'
-import { parseSpendLens, SPEND_LENSES, PERSONAL_LENS_COPY } from '../../../shared/usage/lens'
+import { parseSpendLens, SPEND_LENSES, PERSONAL_LENS_COPY, personalLensCopy } from '../../../shared/usage/lens'
 import { usePersonalLens } from '../../../app/composables/usePersonalLens'
 import { useRefreshOnVisible } from '../../../app/composables/useRefreshOnVisible'
 
@@ -46,13 +35,11 @@ describe('parseSpendLens', () => {
       const copy = PERSONAL_LENS_COPY[lens]
       expect(copy.basis.length).toBeGreaterThan(0)
       expect(copy.caption.length).toBeGreaterThan(0)
-      // The basis clause under the figure says which quantity it is.
       expect(copy.basis).toContain(lens === 'usage' ? 'attributed usage' : 'chargeback')
     }
   })
 })
 
-/** Mounts a component that reads the lens, with a stubbed router/route. */
 function mountWithLens(initialQuery: Record<string, string> = {}) {
   const query = ref<Record<string, string>>({ ...initialQuery })
   const replace = vi.fn((to: { query: Record<string, string> }) => {
@@ -93,11 +80,6 @@ describe('usePersonalLens — owns ?lane= and nothing else', () => {
   })
 
   it('never writes a report scope onto a personal URL', () => {
-    /*
-     * The reason this is not useReportState: that composable's patch() always
-     * writes `scope`, which defaults to 'across'. Flipping the lens on the
-     * dashboard must not leave `?scope=region` behind.
-     */
     const { lens, replace } = mountWithLens()
     lens().value = 'chargeback'
     const written = replace.mock.calls[0]![0].query
@@ -132,12 +114,6 @@ describe('useRefreshOnVisible — the month-boundary staleness fix', () => {
   }
 
   it('re-reads when the tab becomes visible again', async () => {
-    /*
-     * The bug: both personal screens showed "July 2026 · day 31 of 31" at 06:27
-     * on 1 August. The month is resolved from the SERVER clock at fetch time
-     * and useFetch then caches, so a tab left open across the boundary keeps a
-     * month that has ended — and every figure under it.
-     */
     const { refresh } = mountWatcher()
     expect(refresh).not.toHaveBeenCalled()
     setVisibility('visible')
@@ -158,5 +134,20 @@ describe('useRefreshOnVisible — the month-boundary staleness fix', () => {
     setVisibility('visible')
     await nextTick()
     expect(refresh).not.toHaveBeenCalled()
+  })
+})
+
+describe('personalLensCopy', () => {
+  it('keeps the month copy for a month window', () => {
+    for (const lens of SPEND_LENSES) expect(personalLensCopy(lens, true)).toEqual(PERSONAL_LENS_COPY[lens])
+  })
+
+  it('never says month to date or this month for a longer window, and keeps the label', () => {
+    for (const lens of SPEND_LENSES) {
+      const copy = personalLensCopy(lens, false)
+      expect(copy.label).toBe(PERSONAL_LENS_COPY[lens].label)
+      expect(copy.basis).toMatch(/the selected range$/)
+      expect(`${copy.basis} ${copy.caption}`).not.toMatch(/month to date|this month/)
+    }
   })
 })

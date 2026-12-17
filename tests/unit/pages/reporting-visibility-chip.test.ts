@@ -1,20 +1,8 @@
 // @vitest-environment happy-dom
-/*
- * The elevated-access chip on /reporting (app/pages/reporting/index.vue) —
- * shown for EVERY viewer holding ≥1 active report-access grant (mig 0129),
- * worded ONLY from the shared REPORT_ACCESS_PERMISSION_LABELS vocabulary
- * (#shared/auth/report-visibility) so this chip and the admin grant pane
- * (ReportAccessSection.vue) can never name the same permission two different
- * ways — the retired local VISIBILITY_MODE_LABEL map was exactly that
- * duplication, and it is a recorded defect.
- *
- * Harness lifted from reporting-shell.test.ts: the page uses Nuxt
- * auto-imports (`useFetch`, `useReportState`) as unqualified globals, so we
- * stub them + wrap in <Suspense> for the page's top-level `await useFetch`.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises } from '@vue/test-utils'
+import { stubServerClock } from '../../helpers/server-clock'
 import ReportingIndex from '../../../app/pages/reporting/index.vue'
 
 interface Meta {
@@ -45,6 +33,7 @@ const SCOPE_STUBS = {
 
 async function mountShell(meta: Meta) {
   vi.stubGlobal('useFetch', () => ({ data: ref(meta), error: ref(null) }))
+  stubServerClock()
   vi.stubGlobal('useReportState', (init: { scope?: string } = {}) => ({
     scope: ref(init.scope ?? 'region'),
     month: ref<string | null>(null),

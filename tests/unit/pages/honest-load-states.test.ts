@@ -1,18 +1,4 @@
 // @vitest-environment happy-dom
-/*
- * Issue 488 — a page that was refused or failed must not say "nothing here".
- *
- * `/allocations`, `/inbox` and the teammate drill each read through `useFetch`
- * with an empty `default`, so a refused or failed read used to render the same
- * confident empty state as a genuinely empty one (or, on the drill, a blank
- * body). Each page now tells three answers apart: EMPTY (the server answered
- * with nothing), REFUSED (a 4xx with a reason: `isConfirmedRejection`) and
- * FAILED (no answer or a 5xx: the contents are unknown).
- *
- * Also here: the unknown-route page (`app/error.vue`), the admin-only "Fix org
- * homing →", the inbox drawer's "Open project →" and the Project budgets scope
- * note. And issue 486: no copy on these pages promises Teams or email.
- */
 import { describe, it, expect, vi, afterEach } from 'vitest'
 import { defineComponent, ref } from 'vue'
 import { mount, flushPromises, enableAutoUnmount } from '@vue/test-utils'
@@ -28,7 +14,6 @@ import type { InboxItem } from '../../../app/components/inbox/types'
 const REGION = '9a1e0000-0000-4000-8000-0000000000a1'
 const SUBJECT = '9a1e0000-0000-4000-8000-0000000000b1'
 
-/** What `useFetch` hands a page for each server answer. */
 const FORBIDDEN = { statusCode: 403, data: { statusMessage: 'Forbidden' }, message: '[GET] 403 Forbidden' }
 const BAD_REQUEST = { statusCode: 400, data: { data: { detail: 'The window is not a real month.' } } }
 const SERVER_ERROR = { statusCode: 500, data: null, message: '[GET] 500 Internal Server Error' }
@@ -72,7 +57,7 @@ function stubFetch(answer: { data?: unknown; error?: unknown }) {
 
 async function mountPage(page: unknown) {
   const Parent = defineComponent({ components: { Page: page as never }, template: '<Suspense><Page /></Suspense>' })
-  const w = mount(Parent, { global: { stubs: STUBS, mocks: { fmtUsd: (v: string) => `$${v}` } } })
+  const w = mount(Parent, { global: { stubs: STUBS, mocks: { fmtUsd: (v: string) => `$${v}`, fmtTimeAgo: () => 'just now' } } })
   await flushPromises()
   return w
 }
@@ -83,8 +68,6 @@ afterEach(() => {
 })
 
 const NO_TEAMS_OR_EMAIL = /\bteams\b|e-?mail|off-channel/i
-
-// ── /allocations ────────────────────────────────────────────────────────────
 
 describe('/allocations: empty, refused and failed are three answers', () => {
   it('a 403 says the reader has no access, never "no allocations"', async () => {
@@ -129,10 +112,9 @@ describe('/allocations: empty, refused and failed are three answers', () => {
   })
 
   it.each([
-    ['platform-admin', 'Showing projects across all regions (org-wide).'],
-    // C20: a Region admin is clamped to their own region (allocation-scope.ts).
-    ['admin', 'Showing every project in your region.'],
-    ['manager', 'Showing the projects in your part of the org.'],
+    ['platform-admin', 'Projects across all regions.'],
+    ['admin', 'Every project in your region.'],
+    ['manager', 'The projects in your part of the org.'],
   ])('the scope note for %s matches the server\'s scope', async (role, note) => {
     stubSession(role)
     stubFetch({ data: { allocations: [] } })
@@ -140,8 +122,6 @@ describe('/allocations: empty, refused and failed are three answers', () => {
     expect(w.find('[data-testid="page-sub"]').text()).toContain(note)
   })
 })
-
-// ── /inbox ──────────────────────────────────────────────────────────────────
 
 describe('/inbox: empty, refused and failed are three answers', () => {
   function stubInboxGlobals() {
@@ -156,7 +136,7 @@ describe('/inbox: empty, refused and failed are three answers', () => {
     const refused = w.find('[data-testid="inbox-refused"]')
     expect(refused.text()).toContain('The server refused to list your inbox.')
     expect(refused.text()).toContain('Reason given: The window is not a real month.')
-    expect(w.text()).not.toContain('Nothing to see here.')
+    expect(w.text()).not.toMatch(/Nothing to see here\.|Nothing open\./)
   })
 
   it.each([
@@ -169,25 +149,63 @@ describe('/inbox: empty, refused and failed are three answers', () => {
     const failed = w.find('[data-testid="inbox-failed"]')
     expect(failed.text()).toContain("Your inbox didn't load.")
     expect(failed.text()).toContain("can't tell whether anything is waiting for you")
-    expect(w.text()).not.toContain('Nothing to see here.')
+    expect(w.text()).not.toMatch(/Nothing to see here\.|Nothing open\./)
     await w.find('[data-testid="inbox-retry"]').trigger('click')
     expect(refresh).toHaveBeenCalled()
   })
 
-  it('an answered empty inbox is empty, and promises no Teams or email (issue 486)', async () => {
+  it('opens on Open: the first read asks for open items only (#546)', async () => {
+    stubInboxGlobals()
+    let firstUrl = ''
+    vi.stubGlobal('useFetch', (url: unknown, opts?: { default?: () => unknown }) => {
+      const u = typeof url === 'string' ? url : (url as { value: string }).value
+      if (u !== '/api/v1/reports/meta' && !firstUrl) firstUrl = u
+      return { data: ref(opts?.default ? opts.default() : null), error: ref(null), pending: ref(false), refresh: vi.fn() }
+    })
+    await mountPage(InboxPage)
+    expect(firstUrl).toBe('/api/v1/me/inbox?ack_state=open')
+  })
+
+  it('says when more items match than the page shows, and stays quiet when all are shown', async () => {
+    stubInboxGlobals()
+    const item = (n: number): InboxItem => ({
+      id: `9a1e0000-0000-4000-8000-${String(n).padStart(12, '0')}`,
+      category: 'velocity-warning',
+      severity: 'attention',
+      subject: `Item ${n}`,
+      body: {},
+      related_entity_kind: null,
+      related_entity_id: null,
+      ack_state: 'unread',
+      ack_at: null,
+      created_at: '2026-11-10T00:00:00Z',
+      target_allocation_id: null,
+      target_project_code: null,
+    } as InboxItem)
+    stubFetch({ data: { items: [item(1), item(2)], total: 73, next_cursor: '2026-11-10T00:00:00.000000Z_9a1e0000-0000-4000-8000-000000000002' } })
+    const w = await mountPage(InboxPage)
+    expect(w.find('[data-testid="inbox-truncated"]').text()).toBe('Showing the newest 2 of 73 matching items.')
+    expect(w.find('[data-testid="inbox-load-more"]').text()).toBe('Load 50 more')
+
+    stubFetch({ data: { items: [item(1), item(2)], total: 2 } })
+    const all = await mountPage(InboxPage)
+    expect(all.find('[data-testid="inbox-list"]').exists()).toBe(true)
+    expect(all.find('[data-testid="inbox-truncated"]').exists()).toBe(false)
+  })
+
+  it('an answered empty inbox is empty, promises no Teams or email, and says it is about you (issues 486, 720)', async () => {
     stubInboxGlobals()
     stubFetch({ data: { items: [], total: 0 } })
     const w = await mountPage(InboxPage)
-    expect(w.find('[data-testid="inbox-empty"]').text()).toContain('Nothing to see here.')
+    expect(w.find('[data-testid="inbox-empty"]').text()).toContain('Nothing open.')
+    expect(w.find('[data-testid="inbox-empty"]').text()).toContain('under Closed')
     expect(w.find('[data-testid="inbox-empty"]').text()).not.toMatch(NO_TEAMS_OR_EMAIL)
-    // The subtitle says the opposite of the old promise, in plain words.
     const sub = w.find('[data-testid="page-sub"]').text()
-    expect(sub).toContain('does not send them by Teams or email')
-    expect(sub).not.toMatch(/you'll also see|pings|opted in/i)
+    expect(sub).toContain('your own usage, devices and requests')
+    expect(sub).toContain('counts on the pages where it is done')
+    expect(sub).not.toMatch(/routed to you|only here|Teams or email|you'll also see|pings|opted in/i)
   })
 })
-
-// ── the teammate drill ──────────────────────────────────────────────────────
 
 describe('/reporting/teammate/{id}: every error has a body', () => {
   function stubDrillGlobals() {
@@ -233,8 +251,6 @@ describe('/reporting/teammate/{id}: every error has a body', () => {
   })
 })
 
-// ── app/error.vue ───────────────────────────────────────────────────────────
-
 describe('app/error.vue: an unhandled error gets a real page', () => {
   const clear = vi.fn()
   function mountError(error: Record<string, unknown>) {
@@ -254,6 +270,14 @@ describe('app/error.vue: an unhandled error gets a real page', () => {
     expect(w.text()).toContain("You don't have access to this page")
   })
 
+  it('429 says the requests were paused and to wait, and offers a retry', () => {
+    const w = mountError({ statusCode: 429, statusMessage: 'Too Many Requests' })
+    expect(w.text()).toContain('Too many requests for a moment')
+    expect(w.text()).toContain('Wait a while, then try again.')
+    expect(w.text()).not.toMatch(/minute|second/)
+    expect(w.find('[data-testid="app-error-retry"]').exists()).toBe(true)
+  })
+
   it('anything else says it failed, offers a retry and never prints the error itself', () => {
     const w = mountError({ statusCode: 500, message: 'relation "secret_table" does not exist', stack: 'at x (/srv/app.js)' })
     expect(w.text()).toContain('Something went wrong')
@@ -268,8 +292,6 @@ describe('app/error.vue: an unhandled error gets a real page', () => {
     expect(clear).toHaveBeenCalledWith({ redirect: '/' })
   })
 })
-
-// ── admin-only and project links ────────────────────────────────────────────
 
 describe('links open only doors the reader can walk through', () => {
   it('"Fix org homing →" renders only when the container says the reader is an admin', () => {
@@ -312,7 +334,6 @@ describe('links open only doors the reader can walk through', () => {
       mount(InboxDrawer, { props: { item: it }, global: { stubs: { ...STUBS, DrawerBodyOverBudget: true } } })
     const open = drawer(item).find('[data-testid="drawer-open-project"]')
     expect(JSON.parse(open.attributes('data-to')!)).toBe('/projects/ACME%201')
-    // The server withholds the code from a recipient the page would refuse.
     expect(drawer({ ...item, target_project_code: null }).find('[data-testid="drawer-open-project"]').exists()).toBe(false)
   })
 })

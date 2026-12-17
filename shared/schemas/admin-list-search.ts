@@ -1,0 +1,1 @@
+export const ADMIN_LIST_SEARCH_MAX = 120

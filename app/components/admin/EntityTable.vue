@@ -1,32 +1,4 @@
 <script setup lang="ts">
-/*
- * EntityTable — shared chrome for the Teammates / Projects / Repos tabs.
- *
- * Toolbar: a WORKING client-side search (filters the passed rows) + a single
- * legible "+ Add" CTA that links to a real create page when `addTo` is set.
- * No dead/disabled stub buttons (the old "Upload CSV" + disabled "+ Add" read
- * as broken); when there is no create page, the parent passes guidance text via
- * the `addHint` slot instead of a dead button.
- *
- * ── SELECTION + SORTING (the placement worklist) ───────────────────────────
- * Both are OPT-IN per usage and both are OFF unless the parent asks:
- *   `rowKey`   — set it and a checkbox column appears, with v-model:selected
- *                carrying the chosen keys. Without it the table is exactly what
- *                it was, so Projects/Repos are untouched.
- *   `sortable` — per column. Clicking a header cycles asc → desc → unsorted.
- *
- * Selection and sorting are deliberately CLIENT-SIDE over the loaded window,
- * the same scope the search already had — and the footer already says when that
- * window is truncated. What the header must therefore also do is bound
- * "select all": it selects the FILTERED rows, never a total the client has not
- * loaded, so the count next to the button can never promise rows the bulk action
- * would not be given.
- *
- * A row that leaves the filter KEEPS its selection. Typing in the search box is
- * a navigation, not a deselection — an admin who selects 12 people, refines the
- * search and then acts must not silently act on fewer than they picked. The
- * selection summary states the total so that is visible rather than surprising.
- */
 import { ref, computed } from 'vue'
 import UiCard from '../ui/Card.vue'
 import UiButton from '../ui/Button.vue'
@@ -36,11 +8,8 @@ export interface EntityColumn<T> {
   key: keyof T | string
   label: string
   render?: (row: T) => string
-  /** Header becomes a sort toggle. Sorts on `sortValue` if given, else the cell text. */
   sortable?: boolean
-  /** Numeric/temporal sort key — cell TEXT sorts '9' above '10'. */
   sortValue?: (row: T) => number | string
-  /** Right-align (money, counts). */
   align?: 'left' | 'right'
 }
 
@@ -49,20 +18,12 @@ const props = defineProps<{
   rows: Record<string, unknown>[]
   columns: EntityColumn<Record<string, unknown>>[]
   total?: number
-  // When set, the "+ Add" CTA links to a working create page (e.g. Projects →
-  // /projects/new). When unset, no add button renders — pass an #addHint slot
-  // explaining how that entity is created (e.g. teammates self-onboard).
   addTo?: string
-  /** Set to enable selection; returns the stable id of a row. */
   rowKey?: (row: Record<string, unknown>) => string
-  /*
-   * Override the empty state. A FILTERED view that returns nothing is not an
-   * empty region: "This region has no teammates on file" over a region with 513
-   * of them, filtered to unplaced, is a false statement about the estate. The
-   * parent owns the filter, so the parent owns the sentence.
-   */
   emptyHeadline?: string
   emptySub?: string
+  serverOffset?: number
+  wrapActions?: boolean
 }>()
 
 const selected = defineModel<string[]>('selected', { default: () => [] })
@@ -74,18 +35,16 @@ const slug = computed(() => props.entityLabel.toLowerCase())
 function cellText(row: Record<string, unknown>, col: EntityColumn<Record<string, unknown>>): string {
   if (col.render) return col.render(row)
   const v = row[col.key as string]
-  if (v === null || v === undefined) return '—'
+  if (v === null || v === undefined) return ''
   return String(v)
 }
 
-// Functional search: filter rows by any column's rendered text.
 const filteredRows = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return props.rows
   return props.rows.filter((row) => props.columns.some((c) => cellText(row, c).toLowerCase().includes(q)))
 })
 
-// ── Sorting ───────────────────────────────────────────────────────────────
 const sort = ref<{ key: string; dir: 'asc' | 'desc' } | null>(null)
 function toggleSort(col: EntityColumn<Record<string, unknown>>) {
   if (!col.sortable) return
@@ -99,19 +58,16 @@ const sortedRows = computed(() => {
   if (!s) return filteredRows.value
   const col = props.columns.find((c) => String(c.key) === s.key)
   if (!col) return filteredRows.value
-  // sortValue first — a money column compared as text puts '9.00' above '10.00',
-  // which is exactly backwards for "largest spender first".
   const keyOf = (row: Record<string, unknown>) => (col.sortValue ? col.sortValue(row) : cellText(row, col))
   const dir = s.dir === 'asc' ? 1 : -1
   return [...filteredRows.value].sort((a, b) => {
     const ka = keyOf(a)
     const kb = keyOf(b)
     if (typeof ka === 'number' && typeof kb === 'number') return (ka - kb) * dir
-    return String(ka).localeCompare(String(kb), undefined, { numeric: true }) * dir
+    return String(ka).localeCompare(String(kb), 'en', { numeric: true }) * dir
   })
 })
 
-// ── Selection ─────────────────────────────────────────────────────────────
 const selectable = computed(() => props.rowKey != null)
 const visibleKeys = computed(() => (props.rowKey ? sortedRows.value.map(props.rowKey) : []))
 const selectedSet = computed(() => new Set(selected.value))
@@ -132,17 +88,18 @@ function toggleAllVisible() {
   }
 }
 
-// Whether the server returned a truncated window (more rows exist than were
-// loaded). Search is client-side over the loaded window only, so when truncated
-// the footer must say so — otherwise "X of {total}" reads as if all {total} rows
-// were searched.
-const truncated = computed(() => props.total != null && props.rows.length < props.total)
+const serverPaged = computed(() => props.serverOffset != null)
+const truncated = computed(() => !serverPaged.value && props.total != null && props.rows.length < props.total)
 const searching = computed(() => query.value.trim().length > 0)
 const footerNote = computed(() => {
   if (props.total == null) return null
   const lbl = slug.value
+  if (serverPaged.value) {
+    const from = (props.serverOffset ?? 0) + 1
+    return `${from} to ${from + props.rows.length - 1} of ${props.total} ${lbl}`
+  }
   if (searching.value && truncated.value)
-    return `${sortedRows.value.length} match in the first ${props.rows.length} of ${props.total} ${lbl} — refine on the server to search the rest.`
+    return `${sortedRows.value.length} match in the first ${props.rows.length} of ${props.total} ${lbl}. Only these were searched.`
   if (searching.value) return `${sortedRows.value.length} of ${props.total} ${lbl} match.`
   if (truncated.value) return `Showing the first ${props.rows.length} of ${props.total} ${lbl}.`
   return null
@@ -153,9 +110,11 @@ const footerNote = computed(() => {
   <UiCard flush :data-testid="`entity-table-${slug}`">
     <div class="px-5 pt-5 pb-3 flex flex-wrap items-center gap-3">
       <input
+        v-if="!serverPaged"
         v-model="query"
         type="search"
         :placeholder="`Search ${slug}…`"
+        :aria-label="`Search ${slug}`"
         class="flex-1 min-w-[200px] px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
         :data-testid="`entity-search-${slug}`"
       >
@@ -172,8 +131,6 @@ const footerNote = computed(() => {
       <span v-else-if="$slots.addHint" class="text-xs text-carbon-3"><slot name="addHint" /></span>
     </div>
 
-    <!-- Selection bar: only when something is picked, so the default view is
-         unchanged. The count is the SELECTION total, not the visible subset. -->
     <div
       v-if="selectable && selected.length"
       class="px-5 py-3 border-t border-calm-2 bg-brand-harmony-sheer/60 flex flex-wrap items-center gap-3"
@@ -196,13 +153,13 @@ const footerNote = computed(() => {
     </div>
     <div v-else-if="sortedRows.length === 0" class="border-t border-calm-2 px-5 py-8 text-center text-sm text-carbon-3">
       No {{ slug }} match “{{ query }}”.
-      <span v-if="truncated" class="block text-[11px] mt-1">Only the first {{ rows.length }} of {{ total }} were searched — refine on the server for the rest.</span>
+      <span v-if="truncated" class="block text-[11px] mt-1">Only the first {{ rows.length }} of {{ total }} were searched.</span>
     </div>
     <div v-else class="overflow-x-auto border-t border-calm-2">
       <table class="w-full text-sm">
         <thead>
           <tr class="bg-brand-harmony-sheer/40 border-b border-calm-2">
-            <th v-if="selectable" class="px-5 py-3 w-10">
+            <th v-if="selectable" scope="col" class="px-5 py-3 w-10">
               <input
                 type="checkbox"
                 class="w-4 h-4 accent-brand-harmony align-middle"
@@ -215,6 +172,7 @@ const footerNote = computed(() => {
             <th
               v-for="c in columns"
               :key="String(c.key)"
+              scope="col"
               class="text-[11px] font-bold uppercase tracking-[1.2px] text-carbon-3 px-5 py-3"
               :class="c.align === 'right' ? 'text-right' : 'text-left'"
               :aria-sort="sort?.key === String(c.key) ? (sort.dir === 'asc' ? 'ascending' : 'descending') : undefined"
@@ -231,7 +189,7 @@ const footerNote = computed(() => {
               </button>
               <template v-else>{{ c.label }}</template>
             </th>
-            <th v-if="$slots.rowActions" class="px-5 py-3"><span class="sr-only">Actions</span></th>
+            <th v-if="$slots.rowActions" scope="col" class="px-5 py-3"><span class="sr-only">Actions</span></th>
           </tr>
         </thead>
         <tbody class="divide-y divide-calm-2">
@@ -257,9 +215,13 @@ const footerNote = computed(() => {
               class="px-5 py-3 text-sm text-carbon"
               :class="c.align === 'right' ? 'text-right tabular-nums' : ''"
             >
-              {{ cellText(row, c) }}
+              <slot :name="`cell-${String(c.key)}`" :row="row">{{ cellText(row, c) }}</slot>
             </td>
-            <td v-if="$slots.rowActions" class="px-5 py-3 text-right whitespace-nowrap">
+            <td
+              v-if="$slots.rowActions"
+              class="px-5 py-3 text-right"
+              :class="wrapActions ? 'min-w-[14rem]' : 'whitespace-nowrap'"
+            >
               <slot name="rowActions" :row="row" />
             </td>
           </tr>

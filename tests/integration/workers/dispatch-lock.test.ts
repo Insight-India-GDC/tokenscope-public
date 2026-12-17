@@ -1,14 +1,4 @@
 // @vitest-environment node
-/*
- * Worker dispatch lock (ING-3, robustness review 2026-06-09).
- *
- * Nothing previously stopped the same worker running twice concurrently
- * (scheduler overlap/retry, manual + cron, HMAC replay) — duplicating inbox
- * items and double-pricing Copilot spans. acquireWorkerDispatchLock holds a
- * session-level advisory lock on a reserved connection: concurrent dispatches
- * of the SAME worker get exactly one winner; different workers don't contend;
- * release makes the name dispatchable again.
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { acquireWorkerDispatchLock } from '../../../server/workers/dispatch-lock'
@@ -51,10 +41,10 @@ describe('acquireWorkerDispatchLock', () => {
 
     const blocked = await acquireWorkerDispatchLock(t.db, 'budget-alert')
     expect(blocked.acquired).toBe(false)
-    await blocked.release() // loser release is a no-op
+    await blocked.release()
 
     await first.release()
-    await first.release() // idempotent
+    await first.release()
 
     const second = await acquireWorkerDispatchLock(t.db, 'budget-alert')
     expect(second.acquired).toBe(true)
@@ -79,5 +69,26 @@ describe('reapStaleWorkerRuns (ING-7)', () => {
     expect(stale.error).toMatch(/reaped/)
     expect(rows.find((r) => r.worker_name === 'session-gc')!.status).toBe('running')
     expect(rows.find((r) => r.worker_name === 'budget-alert')!.status).toBe('success')
+  })
+})
+
+describe('worker_run_running_started_idx (#623)', () => {
+  it("the sweep's predicate can be served by the partial index alone", async () => {
+    const reserved = await t.client.reserve()
+    try {
+      await reserved`BEGIN`
+      // why(perf): a test table is too small for the planner to choose the partial index on cost, so seqscan is off to show the index fits the predicate.
+      await reserved`SET LOCAL enable_seqscan = off`
+      const plan = (
+        await reserved.unsafe(`EXPLAIN UPDATE worker_run SET status = 'failure'
+          WHERE status = 'running' AND started_at < NOW() - INTERVAL '120 minutes'`)
+      )
+        .map((r) => String((r as Record<string, unknown>)['QUERY PLAN']))
+        .join('\n')
+      expect(plan).toMatch(/worker_run_running_started_idx/)
+    } finally {
+      await reserved`ROLLBACK`.catch(() => undefined)
+      reserved.release()
+    }
   })
 })

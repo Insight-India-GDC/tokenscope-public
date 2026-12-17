@@ -1,19 +1,16 @@
 <script setup lang="ts">
-/*
- * Admin → Projects (top-level). Promotes the per-region Projects tab to a
- * first-class admin page with edit / retire / member management.
- *
- * Region scope mirrors Admin → Users: the org-wide role (
- * platform-admin) get a region-view picker (defaults to their own region);
- * region admins are pinned to their own region.
- */
 
+import AdminResultToast from '../../../components/admin/AdminResultToast.vue'
+import { useResultToast } from '../../../composables/useResultToast'
 import { computed, ref } from 'vue'
+import { ADMIN_LIST_SEARCH_MAX } from '#shared/schemas/admin-list-search'
 import { consola } from 'consola'
 import EntityTable from '../../../components/admin/EntityTable.vue'
 import AdminPageSkeleton from '../../../components/admin/AdminPageSkeleton.vue'
 import ProjectMembersModal from '../../../components/admin/ProjectMembersModal.vue'
 import ProjectEditDialog, { type ProjectEditTarget } from '../../../components/admin/ProjectEditDialog.vue'
+import AdminRowMenu, { type RowMenuItem } from '../../../components/admin/AdminRowMenu.vue'
+import { regionName } from '#shared/admin/names'
 import SetBudgetDialog, { type SetBudgetTarget } from '../../../components/admin/SetBudgetDialog.vue'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -25,6 +22,8 @@ interface ProjectRow extends Record<string, unknown> {
   wbs_code?: string | null
   type: string
   cou_display_name: string | null
+  region_id: string
+  region_name: string
   cost_owning_unit_id: string | null
   is_onboarded: boolean
   repo_count: number
@@ -35,7 +34,6 @@ interface ProjectRow extends Record<string, unknown> {
   has_spend: boolean
   member_count: number
   has_budget: boolean
-  /** Current shared-pool baseline allocation id; null = no budget yet. Drives the Budget link. */
   allocation_id: string | null
 }
 
@@ -58,11 +56,6 @@ const isOrgWide = computed(() => {
   return r === 'platform-admin'
 })
 
-// All three reads are declared lazily and never awaited: navigation is never
-// gated on data, and the skeleton keys on ABSENT data, not `pending`
-// (docs/design/admin-nav-responsiveness.md D1/D2). The two auxiliary reads keep
-// their `error` as well — a picker that collapses failure into `[]` is the false
-// empty D2 forbids.
 const {
   data: regionsData,
   error: regionsError,
@@ -71,19 +64,43 @@ const {
   '/api/v1/admin/regions',
   { server: false, default: () => null },
 )
-const viewRegionId = ref('')
+const viewRegionId = ref(typeof useRoute().query.region === 'string' ? String(useRoute().query.region) : '')
 watch(regionId, (r) => { if (!viewRegionId.value && r) viewRegionId.value = r }, { immediate: true })
 
 const effectiveRegion = computed(() =>
   isOrgWide.value ? (viewRegionId.value || regionId.value) : regionId.value,
 )
 
-const projectsUrl = computed(() =>
-  effectiveRegion.value ? `/api/v1/admin/projects?region=${effectiveRegion.value}&limit=50` : '',
-)
+const query = ref('')
+// why(invariant): the Overview's go-live checklist links here as ?status=active&budget=none (and &region=all for an Admin of all regions), so the list opens on the projects it counts.
+const entryQuery = useRoute().query
+const statusFilter = ref<'' | 'active' | 'ended'>(entryQuery.status === 'active' || entryQuery.status === 'ended' ? entryQuery.status : '')
+const noBudgetOnly = ref(entryQuery.budget === 'none')
+const offset = ref(0)
+const LIMIT = 50
+watch([query, statusFilter, noBudgetOnly, effectiveRegion], () => {
+  offset.value = 0
+})
+const filtering = computed(() => query.value.trim() !== '' || statusFilter.value !== '' || noBudgetOnly.value)
 
-// Explicit keys below because these getters can be '' (D1); the watch carries the refetch.
-const { data, error, refresh } = useLazyFetch<{ projects: ProjectRow[]; total: number } | null>(
+const projectsUrl = computed(() => {
+  if (!effectiveRegion.value) return ''
+  const parts = [`region=${effectiveRegion.value}`, `limit=${LIMIT}`, `offset=${offset.value}`]
+  const q = query.value.trim()
+  if (q) parts.push(`q=${encodeURIComponent(q)}`)
+  if (statusFilter.value) parts.push(`status=${statusFilter.value}`)
+  if (noBudgetOnly.value) parts.push('budget=none')
+  return `/api/v1/admin/projects?${parts.join('&')}`
+})
+
+function nextPage() {
+  if (offset.value + LIMIT < (data.value?.total ?? 0)) offset.value += LIMIT
+}
+function prevPage() {
+  offset.value = Math.max(0, offset.value - LIMIT)
+}
+
+const { data, error, refresh } = useLazyFetch<{ projects: ProjectRow[]; total: number; offset: number } | null>(
   () => projectsUrl.value,
   {
     key: 'admin-projects-list',
@@ -95,43 +112,59 @@ const { data, error, refresh } = useLazyFetch<{ projects: ProjectRow[]; total: n
 )
 const skeleton = computed(() => !error.value && data.value == null)
 
+watch(
+  () => data.value?.total,
+  (total) => {
+    if (total == null || offset.value === 0 || offset.value < total) return
+    offset.value = total === 0 ? 0 : Math.floor((total - 1) / LIMIT) * LIMIT
+  },
+)
+
+// why(invariant): with every region listed, the edit dialog offers the Business Units of the edited project's own region.
+const editRegionId = ref('')
+const unitsRegion = computed(() =>
+  effectiveRegion.value === 'all' ? editRegionId.value : effectiveRegion.value,
+)
 const {
   data: orgUnitsData,
   error: orgUnitsError,
   refresh: refreshOrgUnits,
 } = useLazyFetch<{ nodes: OrgUnit[] } | null>(
-  () => (effectiveRegion.value ? `/api/v1/admin/org-units?region=${effectiveRegion.value}` : ''),
+  () => (unitsRegion.value ? `/api/v1/admin/org-units?region=${unitsRegion.value}` : ''),
   {
     key: 'admin-projects-org-units',
     server: false,
     default: () => null,
-    immediate: !!regionId.value,
-    watch: [effectiveRegion],
+    immediate: !!unitsRegion.value,
+    watch: [unitsRegion],
   },
 )
 
-// Prefer cost-owning units for the project COU select; fall back to all nodes
-// if none are flagged (older regions may pre-date the attribute).
+// why(invariant): a region's Business Units are never offered for a project in another region, even while that region's list loads.
+watch(unitsRegion, () => {
+  orgUnitsData.value = null
+})
 const couOptions = computed<{ id: string; display_name: string }[]>(() => {
   const nodes = orgUnitsData.value?.nodes ?? []
   const owning = nodes.filter((n) => n.is_cost_owning_unit)
   return (owning.length > 0 ? owning : nodes).map((n) => ({ id: n.id, display_name: n.display_name }))
 })
 
-const toast = ref<{ kind: 'ok' | 'err'; message: string } | null>(null)
-let toastTimer: ReturnType<typeof setTimeout> | null = null
-function flashToast(kind: 'ok' | 'err', message: string) {
-  toast.value = { kind, message }
-  if (toastTimer) clearTimeout(toastTimer)
-  toastTimer = setTimeout(() => { toast.value = null }, 3500)
-}
+const { toast, flashToast, dismissToast } = useResultToast()
 
-const columns = [
-  { key: 'code', label: 'Code' },
-  { key: 'display_name', label: 'Display name' },
+const allColumns = [
+  { key: 'display_name', label: 'Project' },
   { key: 'wbs_code', label: 'WBS' },
+  { key: 'region_name', label: 'Region' },
   { key: 'cou_display_name', label: 'Business Unit' },
-  { key: 'type', label: 'Type' },
+  {
+    key: 'type',
+    label: 'Type',
+    render: (r: Record<string, unknown>) => {
+      const words = String(r.type ?? '').replace(/[_-]+/g, ' ').trim()
+      return words.charAt(0).toUpperCase() + words.slice(1)
+    },
+  },
   {
     key: 'is_onboarded',
     label: 'Onboarded',
@@ -139,14 +172,64 @@ const columns = [
   },
   { key: 'repo_count', label: 'Repos' },
 ]
+const columns = computed(() => {
+  const rows = data.value?.projects ?? []
+  const filled = (key: string) => rows.some((r) => {
+    const v = r[key]
+    if (key === 'repo_count') return Number(v) > 0
+    return v !== null && v !== undefined && String(v).trim() !== ''
+  })
+  return allColumns.filter((c) =>
+    c.key === 'region_name'
+      ? effectiveRegion.value === 'all'
+      : !['wbs_code', 'cou_display_name', 'repo_count'].includes(c.key) || filled(c.key),
+  )
+})
+
+function menuItems(row: ProjectRow): RowMenuItem[] {
+  const busy = mutating.value.has(row.id)
+  const items: RowMenuItem[] = [
+    { key: 'edit', label: 'Edit', testid: `project-edit-${row.id}`, onSelect: () => openEdit(row) },
+    row.allocation_id
+      ? { key: 'budget', label: 'Budget', to: `/allocations/${row.allocation_id}?focus=topup`, title: "Edit this project's budget and add a top-up", testid: `project-budget-${row.id}` }
+      : {
+          key: 'budget',
+          label: 'Set budget',
+          title: 'No budget yet. Set the baseline budget.',
+          testid: `project-budget-${row.id}`,
+          onSelect: () => { budgetProject.value = { id: row.id, code: row.code, display_name: row.display_name } },
+        },
+    {
+      key: 'members',
+      label: 'Members',
+      testid: `project-members-${row.id}`,
+      onSelect: () => { membersProject.value = { id: row.id, code: row.code, display_name: row.display_name } },
+    },
+    row.ended
+      ? { key: 'reopen', label: 'Re-open', disabled: busy, testid: `project-reopen-${row.id}`, onSelect: () => reopen(row) }
+      : { key: 'end', label: 'End', disabled: busy, testid: `project-end-${row.id}`, onSelect: () => endNow(row) },
+  ]
+  if (row.deletable) {
+    items.push({
+      key: 'delete',
+      label: 'Delete',
+      danger: true,
+      disabled: busy,
+      title: 'Permanently delete. Its budget and members are removed too (no spend).',
+      testid: `project-delete-${row.id}`,
+      onSelect: () => remove(row),
+    })
+  }
+  return items
+}
 
 function asProjectRow(row: Record<string, unknown>): ProjectRow {
   return row as unknown as ProjectRow
 }
 
-// Edit dialog.
 const editTarget = ref<ProjectEditTarget | null>(null)
 function openEdit(row: ProjectRow) {
+  editRegionId.value = row.region_id
   editTarget.value = {
     id: row.id,
     code: row.code,
@@ -164,7 +247,6 @@ async function onEdited() {
   await refresh()
 }
 
-// Set-first-baseline-budget dialog (recovery for budget-less projects).
 const budgetProject = ref<SetBudgetTarget | null>(null)
 async function onBudgetSet() {
   budgetProject.value = null
@@ -172,12 +254,8 @@ async function onBudgetSet() {
   await refresh()
 }
 
-// Members modal (reused as-is).
 const membersProject = ref<{ id: string; code: string; display_name: string } | null>(null)
 
-// Lifecycle actions. "End now" sets end_date = now (the old "retire"); spend
-// after the grace window spills to unallocated until re-tagged (D2). "Delete"
-// is a hard removal, offered only for provably-empty projects (D4 `deletable`).
 const mutating = ref<Set<string>>(new Set())
 function markBusy(id: string, busy: boolean) {
   const next = new Set(mutating.value)
@@ -220,14 +298,6 @@ async function reopen(row: ProjectRow) {
     markBusy(row.id, false)
   }
 }
-// Why a $0-spend project can't be deleted (spend / tagged repos are the only
-// hard blockers; budget + members cascade). Shown on the disabled control.
-function deleteBlockedReason(row: ProjectRow): string {
-  const parts: string[] = []
-  if (row.has_spend) parts.push('attributed spend')
-  if (row.repo_count > 0) parts.push(`${row.repo_count} tagged repo${row.repo_count === 1 ? '' : 's'}`)
-  return `Can't delete — has ${parts.join(' and ')}. End it instead.`
-}
 async function remove(row: ProjectRow) {
   const extras: string[] = []
   if (row.has_budget) extras.push('its budget')
@@ -251,12 +321,19 @@ async function remove(row: ProjectRow) {
 <template>
   <div v-if="isAdmin" class="max-w-[1600px] mx-auto px-10 py-8 pb-20" data-testid="admin-projects" data-admin-page="/admin/projects">
     <UiPageHead
-      eyebrow="Administration"
+      eyebrow="Organisation"
       title="Projects"
       sub="Projects in this region. Create projects, edit budgets and owners, manage members."
     >
-      <template v-if="isOrgWide" #actions>
-        <div>
+      <template #actions>
+        <NuxtLink
+          to="/allocations"
+          class="text-sm font-bold text-brand-harmony hover:underline whitespace-nowrap self-center"
+          data-testid="admin-projects-budgets-link"
+        >
+          Project budgets →
+        </NuxtLink>
+        <div v-if="isOrgWide">
           <select
             v-model="viewRegionId"
             :disabled="!regionsData"
@@ -264,7 +341,8 @@ async function remove(row: ProjectRow) {
             data-testid="admin-projects-region-view"
             :title="regionsError ? 'The region list could not be loaded.' : 'Browse projects in another region'"
           >
-            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ r.display_name }}</option>
+            <option value="all" data-testid="admin-projects-region-all">All regions</option>
+            <option v-for="r in regionsData?.regions" :key="r.id" :value="r.id">{{ regionName(r) }}</option>
           </select>
           <UiAuxFetchError
             :error="regionsError"
@@ -276,16 +354,9 @@ async function remove(row: ProjectRow) {
       </template>
     </UiPageHead>
 
-    <div
-      v-if="toast"
-      :data-testid="`admin-projects-toast-${toast.kind}`"
-      class="mb-4 p-3 rounded-md text-sm font-medium"
-      :class="toast.kind === 'ok'
-        ? 'bg-brand-harmony-sheer text-brand-harmony border border-brand-harmony/30'
-        : 'bg-brand-hunger/10 text-brand-heart border border-brand-hunger/30'"
-    >
-      {{ toast.message }}
-    </div>
+    <AdminResultToast :toast="toast" testid="admin-projects-toast" @dismiss="dismissToast" />
+
+    <AlertsAlertList menu="admin-projects" hide-when-empty />
 
     <UiFetchErrorBanner v-if="error" :error="error" label="projects" @retry="refresh" />
     <AdminPageSkeleton v-else-if="skeleton" :rows="6" />
@@ -295,96 +366,72 @@ async function remove(row: ProjectRow) {
       :rows="data?.projects ?? []"
       :columns="columns"
       :total="data?.total"
+      :server-offset="data?.offset ?? offset"
       add-to="/projects/new"
+      :empty-headline="filtering ? 'No matching projects' : undefined"
+      :empty-sub="filtering ? 'No projects in this region match the search and filters.' : undefined"
     >
-      <template #rowActions="{ row }">
-        <div class="flex items-center justify-end gap-2">
-          <UiButton
-            kind="ghost"
-            size="sm"
-            :data-testid="`project-edit-${asProjectRow(row).id}`"
-            @click="openEdit(asProjectRow(row))"
+      <template #toolbar>
+        <form class="flex items-center gap-2 flex-1 min-w-[200px]" role="search" @submit.prevent="refresh()">
+          <input
+            v-model="query"
+            type="search"
+            :maxlength="ADMIN_LIST_SEARCH_MAX"
+            placeholder="Search by code or name…"
+            aria-label="Search projects by code or name"
+            class="flex-1 px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
+            data-testid="admin-projects-search"
           >
-            Edit
-          </UiButton>
-          <UiButton
-            v-if="asProjectRow(row).allocation_id"
-            kind="ghost"
-            size="sm"
-            :to="`/allocations/${asProjectRow(row).allocation_id}?focus=topup`"
-            :data-testid="`project-budget-${asProjectRow(row).id}`"
-            title="Edit this project's budget — add a top-up"
+        </form>
+        <select
+          v-model="statusFilter"
+          aria-label="Show projects by status"
+          class="px-3 py-2 text-sm border border-calm-2 rounded-md bg-white"
+          data-testid="admin-projects-status-filter"
+        >
+          <option value="">Active and ended</option>
+          <option value="active">Active</option>
+          <option value="ended">Ended</option>
+        </select>
+        <label class="inline-flex items-center gap-2 text-sm text-carbon-2">
+          <input
+            v-model="noBudgetOnly"
+            type="checkbox"
+            class="w-4 h-4 accent-brand-harmony"
+            data-testid="admin-projects-no-budget-filter"
           >
-            Budget
-          </UiButton>
-          <UiButton
-            v-else
-            kind="ghost"
-            size="sm"
-            :data-testid="`project-budget-${asProjectRow(row).id}`"
-            title="No budget yet — set the baseline budget"
-            @click="budgetProject = { id: asProjectRow(row).id, code: asProjectRow(row).code, display_name: asProjectRow(row).display_name }"
-          >
-            Set budget
-          </UiButton>
-          <UiButton
-            kind="ghost"
-            size="sm"
-            :data-testid="`project-members-${asProjectRow(row).id}`"
-            @click="membersProject = { id: asProjectRow(row).id, code: asProjectRow(row).code, display_name: asProjectRow(row).display_name }"
-          >
-            Members
-          </UiButton>
+          No budget
+        </label>
+      </template>
+      <template #cell-display_name="{ row }">
+        <div class="font-medium text-carbon" :data-testid="`project-name-${asProjectRow(row).id}`">
+          {{ asProjectRow(row).display_name }}
           <UiBadge
             v-if="asProjectRow(row).ended"
             kind="neutral"
+            class="ml-1"
             :data-testid="`project-ended-${asProjectRow(row).id}`"
             title="This project has ended. New spend spills to unallocated."
           >
             Ended
           </UiBadge>
-          <UiButton
-            v-if="!asProjectRow(row).ended"
-            kind="ghost"
-            size="sm"
-            :disabled="mutating.has(asProjectRow(row).id)"
-            :data-testid="`project-end-${asProjectRow(row).id}`"
-            @click="endNow(asProjectRow(row))"
-          >
-            {{ mutating.has(asProjectRow(row).id) ? '…' : 'End' }}
-          </UiButton>
-          <UiButton
-            v-else
-            kind="ghost"
-            size="sm"
-            :disabled="mutating.has(asProjectRow(row).id)"
-            :data-testid="`project-reopen-${asProjectRow(row).id}`"
-            @click="reopen(asProjectRow(row))"
-          >
-            {{ mutating.has(asProjectRow(row).id) ? '…' : 'Re-open' }}
-          </UiButton>
-          <UiButton
-            v-if="asProjectRow(row).deletable"
-            kind="ghost"
-            size="sm"
-            :disabled="mutating.has(asProjectRow(row).id)"
-            :data-testid="`project-delete-${asProjectRow(row).id}`"
-            title="Permanently delete. Its budget and members are removed too (no spend)."
-            @click="remove(asProjectRow(row))"
-          >
-            Delete
-          </UiButton>
-          <span
-            v-else
-            class="text-[11px] text-carbon-3 italic cursor-help"
-            :title="deleteBlockedReason(asProjectRow(row))"
-            :data-testid="`project-delete-blocked-${asProjectRow(row).id}`"
-          >
-            can't delete
-          </span>
         </div>
+        <div class="text-[11px] text-carbon-3 font-mono">{{ asProjectRow(row).code }}</div>
+      </template>
+      <template #rowActions="{ row }">
+        <AdminRowMenu
+          :items="menuItems(asProjectRow(row))"
+          :label="`Actions for ${asProjectRow(row).display_name}`"
+          :disabled="mutating.has(asProjectRow(row).id)"
+          :testid="`project-actions-${asProjectRow(row).id}`"
+        />
       </template>
     </EntityTable>
+
+    <div v-if="!error && !skeleton && ((data?.total ?? 0) > LIMIT || offset > 0)" class="mt-4 flex items-center justify-end gap-3" data-testid="admin-projects-pager">
+      <UiButton kind="ghost" size="sm" :disabled="offset === 0" data-testid="admin-projects-prev" @click="prevPage">← Previous</UiButton>
+      <UiButton kind="ghost" size="sm" :disabled="offset + LIMIT >= (data?.total ?? 0)" data-testid="admin-projects-next" @click="nextPage">Next →</UiButton>
+    </div>
 
     <ProjectEditDialog
       :project="editTarget"

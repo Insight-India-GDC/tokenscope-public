@@ -1,22 +1,4 @@
 // @vitest-environment node
-/*
- * Intent: admin-route surface for Workstream C (design §5.3/§5.4/§8.4, §9 test
- * strategy). Exercises the real h3 handlers against a real testcontainers DB.
- * Covers:
- *   - RBAC: a non-admin (developer) -> 403 on every new route.
- *   - CSRF: a cross-origin POST -> 403.
- *   - Zod validation: malformed rate-plan bodies, malformed re-pull bodies.
- *   - Bounded month: a future month and a too-far-past month -> 400 on re-pull.
- *   - Legacy scalar / API compatibility: flatSeatPriceUsd/includedAllowanceUsd
- *     still round-trip through the enterprise CRUD exactly as before;
- *     overageAllocationPolicy is additive (default consumption-share).
- *   - ADR-0011 D7: an overageAllocationPolicy PATCH recomputes the persisted
- *     allocation for every OPEN month immediately (not just the next tick).
- *   - Historical re-pull: enterprise-not-found -> 404; non-github -> 400;
- *     a CLOSED finance period -> 409 (never a silent rewrite); an OPEN month
- *     with no credential configured completes as a no-op (proves the route
- *     reaches runCopilotPoolBill scoped to the right enterprise + month).
- */
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
@@ -31,6 +13,7 @@ import ratePlansGet from '../../../server/api/v1/admin/reconciliation/enterprise
 import ratePlansPost from '../../../server/api/v1/admin/reconciliation/enterprises/[id]/copilot-rate-plans.post'
 import billRepullPost from '../../../server/api/v1/admin/reconciliation/enterprises/[id]/copilot-bill-repull.post'
 import { closeReportingSnapshot } from '../../../server/governance/reporting-snapshot'
+import { resolveServerClock } from '../../../shared/reports/clock'
 import { persistCopilotOverageAllocation } from '../../../server/governance/copilot-overage-allocation'
 
 let t: TestDb
@@ -182,6 +165,23 @@ describe('copilot-rate-plans route', () => {
     expect(list.plans[0]!.flatSeatPriceUsd).toBe(39)
   })
 
+  it("judges each plan's status for the server clock's UTC month, not the wall clock", async () => {
+    const entId = await mkGithubEnterprise(`rp-clock-${randomUUID().slice(0, 8)}`)
+    await ratePlansPost(
+      ev({ method: 'POST', session: finops(), params: { id: entId }, body: { validFrom: '2026-01-01', flatSeatPriceUsd: 39 } }),
+    )
+    const listAt = async (instant: string) => {
+      const e = ev({ method: 'GET', session: finops(), params: { id: entId } }) as unknown as {
+        context: { serverClock?: unknown }
+      }
+      e.context.serverClock = resolveServerClock(new Date(instant))
+      const list = (await ratePlansGet(e as never)) as { plans: { status: string }[] }
+      return list.plans[0]!.status
+    }
+    expect(await listAt('2026-03-15T12:00:00Z')).toBe('in-effect')
+    expect(await listAt('2025-12-31T23:59:59Z')).toBe('starts-later')
+  })
+
   it('rejects a malformed body (Zod) with 400', async () => {
     const entId = await mkGithubEnterprise(`rp-bad-${randomUUID().slice(0, 8)}`)
     await expect(
@@ -223,7 +223,6 @@ describe('legacy scalar / API compatibility + overageAllocationPolicy', () => {
     )) as { id: string; flatSeatPriceUsd: number | null; includedAllowanceUsd: number | null; overageAllocationPolicy: string }
     expect(created.flatSeatPriceUsd).toBe(39)
     expect(created.includedAllowanceUsd).toBe(70)
-    // Additive default — an old client that never heard of this field still gets a sane one.
     expect(created.overageAllocationPolicy).toBe('consumption-share')
 
     await entPatch(ev({ method: 'PATCH', session: finops(), params: { id: created.id }, body: { flatSeatPriceUsd: 45 } }))
@@ -252,7 +251,6 @@ describe('legacy scalar / API compatibility + overageAllocationPolicy', () => {
     })
     const [tmA] = await t.db.insert(schema.teammate).values({ entraOid: `oid-pol-a-${randomUUID().slice(0, 6)}`, email: `pol.a.${randomUUID().slice(0, 6)}@x.test`, regionId, orgUnitId: couA }).returning()
     const slug = (await t.client<{ external_id: string }[]>`SELECT external_id FROM provider_enterprise WHERE id = ${entId}::uuid`)[0]!.external_id
-    // Directory-bound, so the usage homes on couA (a self-only login would weigh as unallocated).
     await t.db.insert(schema.teammateIdentityMap).values({
       teammateId: tmA!.id, system: 'github', identifier: 'pol-a-gh', identifierKind: 'username',
       enterpriseSlug: slug, source: 'directory-sync', verifiedAt: new Date(),
@@ -265,26 +263,21 @@ describe('legacy scalar / API compatibility + overageAllocationPolicy', () => {
       actualUsd: '10', otelAttributedUsd: '0', deltaUsd: '10', spendClass: 'indicative', disposition: 'under', status: 'applied',
     })
 
-    // Default policy (consumption-share) with only ONE consumer -> all 100 lands on couA.
     await t.db.transaction((tx) => persistCopilotOverageAllocation(tx, { providerEnterpriseId: entId, enterpriseExternalId: 'x', month: MONTH, actorSystem: 'test-seed' }))
     const before = await t.client<{ cou: string | null; usd: string }[]>`SELECT cost_owning_unit_id::text AS cou, allocated_usd::text AS usd FROM copilot_overage_allocation WHERE provider_enterprise_id = ${entId}::uuid`
     expect(before).toHaveLength(1)
     expect(before[0]!.cou).toBe(couA)
 
-    // Switching to seat-share with NO seat-license actual_spend rows seeded -> zero weight -> unallocated.
     await entPatch(ev({ method: 'PATCH', session: finops(), params: { id: entId }, body: { overageAllocationPolicy: 'seat-share' } }))
     const after = await t.client<{ cou: string | null; usd: string }[]>`SELECT cost_owning_unit_id::text AS cou, allocated_usd::text AS usd FROM copilot_overage_allocation WHERE provider_enterprise_id = ${entId}::uuid`
     expect(after).toHaveLength(1)
-    expect(after[0]!.cou).toBeNull() // seat-share found no seat-license rows -> unallocated
+    expect(after[0]!.cou).toBeNull()
     expect(Number(after[0]!.usd)).toBe(100)
   })
 })
 
 describe('copilot-bill-repull route', () => {
   it('403s a REGION admin — provider_enterprise has no region to clamp them to', async () => {
-    // External review, sprint 3: `admin` is region-scoped, but provider_enterprise
-    // carries no region column, so admitting it here let any region admin delete and
-    // rewrite ANY enterprise's bill month. Money-of-record; gated to platform-admin.
     const entId = await mkGithubEnterprise(`rbac-ent-${randomUUID().slice(0, 8)}`)
     const regionAdmin: Session = {
       teammateId: finopsId,
@@ -343,15 +336,6 @@ describe('copilot-bill-repull route', () => {
   })
 
   it('a RECORDED month is re-pulled like any other — the bill always lands', async () => {
-    /*
-     * THE INVERSION. This asserted a 409: a closed month refused the re-pull and
-     * the operator had to reopen or restate first.
-     *
-     * The timeline that killed it — close at +2, the provider corrects its rows
-     * at +6, the bill lands at +10 — meant the product rejected the
-     * authoritative source because of a state we set ourselves. TokenScope is
-     * not the billing system of record.
-     */
     const entId = await mkGithubEnterprise(`closed-ent-${randomUUID().slice(0, 8)}`)
     await t.db.transaction((tx) => closeReportingSnapshot(tx, { periodMonth: '2026-05', actorTeammateId: finopsId }))
 

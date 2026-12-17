@@ -1,46 +1,18 @@
 <script setup lang="ts">
-/*
- * FinancePeriodControl — the period selector for the Finance (§B chargeback /
- * reconciliation) scope. Finance is inherently RETROSPECTIVE: you can only charge
- * back a COMPLETE billing period, never a month in progress or an arbitrary rolling
- * day-window. So Finance does NOT use the shared day-range DateRangeControl (whose
- * "This month" / "Last 30 days" presets are meaningless — and misleading here: a
- * cleared range lit "This month" while the report actually showed last month).
- *
- * Instead this offers COMPLETE periods only — full calendar months and full
- * quarters — defaulting to the last complete month. It self-wires to useReportState:
- * a month writes `?month` (clearing from/to); a quarter writes the whole-quarter
- * `?from`/`?to` range (the finance endpoint sums the period_months it spans),
- * clearing `?month`.
- */
 import { computed } from 'vue'
 import { useReportState } from '../../composables/useReportState'
 import { lastCompleteMonth } from './period-presets'
+import { previousQuarters } from '#shared/reports/financial-year'
 
 const rs = useReportState()
 
-/*
- * "Last complete month" comes from the SERVER's clock (F1/D3). This file used to
- * hold its own `lastCompleteMonth(now = new Date())` — with an injectable seam
- * that no caller ever used — and ScopeFinance held a BYTE-IDENTICAL copy, plus
- * two admin pages. Four definitions of the same month, agreeing by luck. Finance
- * defaults are the last place a period should be a browser opinion.
- *
- * Empty until the clock lands: the selector renders, the option list does not
- * name months nobody has vouched for.
- */
-const { today } = useServerClock()
+const { today, financial } = useServerClock()
 const lastComplete = computed(() => (today.value ? lastCompleteMonth(today.value) : null))
 
 function monthLong(m: string): string {
   const d = new Date(`${m}-01T00:00:00.000Z`)
   return d.toLocaleString('en-US', { month: 'long', year: 'numeric', timeZone: 'UTC' })
 }
-function monthShort(m1: number): string {
-  return new Date(Date.UTC(2000, m1 - 1, 1)).toLocaleString('en-US', { month: 'short', timeZone: 'UTC' })
-}
-
-// ── Complete months: last 12, newest first ───────────────────────────────────
 const months = computed(() => {
   if (!lastComplete.value) return []
   const y0 = Number(lastComplete.value.slice(0, 4))
@@ -52,31 +24,16 @@ const months = computed(() => {
   })
 })
 
-// ── Complete quarters: the last 4 whose END month ≤ last complete month ───────
 const quarters = computed(() => {
-  if (!lastComplete.value) return []
-  const y0 = Number(lastComplete.value.slice(0, 4))
-  const m0 = Number(lastComplete.value.slice(5, 7))
-  let endAbs = y0 * 12 + (m0 - 1) // 0-based absolute month index of the last complete month
-  while (((endAbs % 12) % 3) !== 2) endAbs-- // step back to a quarter-END month (Mar/Jun/Sep/Dec)
-  return Array.from({ length: 4 }, (_, i) => {
-    const idx = endAbs - i * 3
-    const ey = Math.floor(idx / 12)
-    const em = (idx % 12) + 1 // 1-based end month (3/6/9/12)
-    const q = em / 3 // 1..4
-    const sm = em - 2 // start month
-    const lastDay = new Date(Date.UTC(ey, em, 0)).getUTCDate()
-    return {
-      value: `q:${ey}-${q}`,
-      label: `Q${q} ${ey} · ${monthShort(sm)}–${monthShort(em)}`,
-      from: `${ey}-${String(sm).padStart(2, '0')}-01`,
-      to: `${ey}-${String(em).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
-    }
-  })
+  if (!financial.value) return []
+  return previousQuarters(financial.value, 4).map((q) => ({
+    value: `q:${q.from}`,
+    label: `${q.label} · ${q.months.replace(' to ', '–')}`,
+    from: q.from,
+    to: q.to,
+  }))
 })
 
-// Which option is active. A quarter when the URL range exactly matches one; else the
-// selected month (or the last-complete default when nothing is set).
 const selected = computed(() => {
   if (rs.from.value && rs.to.value) {
     const q = quarters.value.find((x) => x.from === rs.from.value && x.to === rs.to.value)
@@ -98,7 +55,7 @@ function onChange(e: Event) {
 </script>
 
 <template>
-  <label class="inline-flex items-center gap-2" data-testid="finance-period-control">
+  <label class="inline-flex items-center gap-2 print:hidden" data-testid="finance-period-control">
     <span class="text-[11px] font-semibold uppercase tracking-wide text-carbon-3">Billing period</span>
     <select
       :value="selected"

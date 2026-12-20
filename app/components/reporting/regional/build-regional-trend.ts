@@ -3,6 +3,7 @@ import { SECTION_A_USAGE_TOOLS } from '#shared/usage/vendor'
 import { CLAUDE_CODE_TOOL } from '#shared/usage/surface'
 import { COPILOT_CLI_TOOL, COPILOT_AGENT_TOOL } from '#shared/usage/github-surface'
 import { M365_COPILOT_TOOL, MICROSOFT_LANE_LABEL } from '#shared/usage/microsoft-surface'
+import { CODEX_LABEL, CODEX_TOOL } from '#shared/usage/openai-surface'
 import { foldLaneSeries } from '../charts/fold-lanes'
 
 export interface TrendPoint {
@@ -15,7 +16,7 @@ export interface TrendSeries {
   data: TrendPoint[]
 }
 
-export type RegionalTrendKey = 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'other'
+export type RegionalTrendKey = 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'codex' | 'other'
 
 export interface RegionalTrendRow {
   day: string
@@ -34,6 +35,7 @@ const LANE_NAMES: Record<RegionalTrendKey, string> = {
   [COPILOT_CLI_TOOL]: 'GitHub Copilot',
   [COPILOT_AGENT_TOOL]: 'Copilot Coding Agent',
   [M365_COPILOT_TOOL]: MICROSOFT_LANE_LABEL,
+  [CODEX_TOOL]: CODEX_LABEL,
   other: 'Other',
 }
 

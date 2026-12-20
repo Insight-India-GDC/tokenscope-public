@@ -7,6 +7,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import listHandler from '../../../server/api/v1/me/activity.get'
+import detailHandler from '../../../server/api/v1/me/sessions/[sid]/index.get'
 import exportHandler from '../../../server/api/v1/me/activity/export.get'
 import type { ActivityListResponse, ActivityRow } from '../../../shared/schemas/activity'
 import { breakdownFields, fetchBreakdownCells, groupCells } from '../../../server/usage/breakdowns'
@@ -286,6 +287,7 @@ beforeAll(async () => {
       orgUnitId: ouId,
       day: dayIso(70),
       tool,
+      surface: tool === 'copilot-agent' ? 'coding-agent' : 'interactive',
       costUsd: (1 + i).toFixed(6),
       tokens: BigInt(10 * (i + 1)),
     })
@@ -741,6 +743,26 @@ describe('#611 — the session rows\' cells match fetchBreakdownCells', () => {
     for (const size of [1, 2, 100]) expect(day70(await walkAll3(size)).map((r) => r.id)).toEqual(ids)
   })
 
+  it('provider-day rows name the Copilot surface of their row, labels for an App-mode day, and nothing for another tool', async () => {
+    const day71 = dayIso(71)
+    await t.db.insert(schema.unaccountedUsage).values([
+      { teammateId: dev3Id, regionId, orgUnitId: ouId, day: day71, tool: 'copilot-cli', surface: 'code-review', costUsd: '7.000000' },
+      { teammateId: dev3Id, regionId, orgUnitId: ouId, day: day71, tool: 'copilot-cli', surface: 'interactive', costUsd: '2.000000', surfacesUsed: ['interactive', 'code-review'] },
+    ])
+    try {
+      const rows = (await walkAll3(2, 'kind=provider-day')) as Array<ActivityRow & { surface?: string; surfaces_used?: string[] }>
+      const pick = (day: string, tool: string, surface?: string) =>
+        rows.find((r) => r.day === day && r.tool === tool && (surface === undefined || r.surface === surface))
+      expect(pick(dayIso(70), 'copilot-cli')).toMatchObject({ surface: 'interactive' })
+      expect(pick(dayIso(70), 'copilot-agent')).toMatchObject({ surface: 'coding-agent' })
+      expect(pick(dayIso(70), 'claude-code')).not.toHaveProperty('surface')
+      expect(pick(day71, 'copilot-cli', 'code-review')).toMatchObject({ surface: 'code-review', cost_usd: '7.00' })
+      expect(pick(day71, 'copilot-cli', 'interactive')).toMatchObject({ surfaces_used: ['interactive', 'code-review'] })
+    } finally {
+      await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ${dev3Id}::uuid AND day = ${day71}::date`
+    }
+  })
+
   it('the main fixture: every page of the mixed list', async () => {
     await expectOracle(devId, await walkAll(5))
   })
@@ -749,4 +771,88 @@ describe('#611 — the session rows\' cells match fetchBreakdownCells', () => {
     const lines = (await csv('kind=session')).trim().split('\n').slice(1)
     expect(lines.map((l) => l.split(',')[1])).toEqual((await walkAll(100, 'kind=session')).map((r) => r.id))
   })
+})
+
+it('retains unpriced Codex tokens and identifies missing rates in the conversation, Activity and CSV', async () => {
+  const instanceId = crypto.randomUUID()
+  await t.client`
+    INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, attestation_state)
+    VALUES (${instanceId}::uuid, 'oid-act-dev', ${devId}::uuid, 'codex', ${regionId}::uuid, ${ouId}::uuid, 'unassigned')`
+  await t.db.insert(schema.attributionRecord).values({
+    instanceId,
+    claudeSessionId: 'codex-unpriced',
+    teammateId: devId,
+    regionId,
+    orgUnitId: ouId,
+    tool: 'codex',
+    model: 'gpt-5',
+    tokenType: 'input',
+    tokens: 500n,
+    costUsd: '0',
+    fidelityTier: 'tier-1',
+    costBasis: 'telemetry-only',
+    metadata: { cost_availability: 'rate-unavailable' },
+    tsEvent: new Date(DAY0),
+  })
+  const list = (await listHandler(ev('tool=codex'))) as ActivityListResponse
+  expect(list.rows).toMatchObject([{ id: 'codex-unpriced', tool: 'codex', tokens: 500, codex_pricing: 'rate-unavailable' }])
+  const other = (await listHandler(ev('tool=codex', dev2Session()))) as ActivityListResponse
+  expect(other.rows).toEqual([])
+  const [header, row] = (await csv('tool=codex')).trim().split('\n')
+  expect(header).toMatch(/tokens,cost_usd,codex_pricing$/)
+  expect(row).toMatch(/,500,,rate-unavailable$/)
+  const detail = ev()
+  detail.context.params = { sid: 'codex-unpriced' }
+  expect(await detailHandler(detail)).toMatchObject({ tool: 'codex', tokens: 500, codex_pricing: 'rate-unavailable' })
+})
+
+it('exports native OpenAI credits separately from USD and adds no column for unaffected rows', async () => {
+  const providerDay = { teammateId: devId, regionId, orgUnitId: ouId, tool: 'codex', source: 'api-reconciled' }
+  const beforeHeader = (await csv('kind=session')).split('\n')[0]
+  const [creditsOnly, mixed] = await t.db
+    .insert(schema.unaccountedUsage)
+    .values([
+      { ...providerDay, day: dayIso(40), costUsd: '0', credits: '12.3456' },
+      { ...providerDay, day: dayIso(41), costUsd: '5.25', credits: '4.1234' },
+    ])
+    .returning({ id: schema.unaccountedUsage.id })
+
+  const [header, ...rows] = (await csv('tool=codex&kind=provider-day')).trim().split('\n')
+  const columns = header!.split(',')
+  expect(columns.at(-1)).toBe('openai_credits')
+  const amount = (id: string) => {
+    const row = rows.map((line) => line.split(',')).find((cell) => cell[columns.indexOf('id')] === id)!
+    return [row[columns.indexOf('cost_usd')], row[columns.indexOf('openai_credits')]]
+  }
+  expect(amount(creditsOnly!.id)).toEqual(['', '12.3456'])
+  expect(amount(mixed!.id)).toEqual(['5.25', '4.1234'])
+  expect((await csv('kind=session')).split('\n')[0]).toBe(beforeHeader)
+})
+
+it('marks a conversation backfilled in the page and the detail, and leaves a live one and the CSV alone', async () => {
+  const instanceId = crypto.randomUUID()
+  await t.client`
+    INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, attestation_state)
+    VALUES (${instanceId}::uuid, 'oid-act-dev', ${devId}::uuid, 'claude-code', ${regionId}::uuid, ${ouId}::uuid, 'unassigned')`
+  const base = {
+    instanceId, teammateId: devId, regionId, orgUnitId: ouId, tool: 'claude-code', model: 'claude-sonnet-4-6', tokenType: 'input',
+    tokens: 100n, costUsd: '1.000000', fidelityTier: 'tier-2', costBasis: 'telemetry-only',
+  }
+  await t.db.insert(schema.attributionRecord).values([
+    { ...base, claudeSessionId: 'conv-imported', tsEvent: new Date(DAY0 + 300 * 86_400_000), metadata: { backfill: true, import: true } },
+    { ...base, claudeSessionId: 'conv-live', tsEvent: new Date(DAY0 + 301 * 86_400_000) },
+  ])
+  const list = (await listHandler(ev('kind=session&limit=5'))) as ActivityListResponse
+  const by = Object.fromEntries(list.rows.map((r) => [r.id, r]))
+  expect(by['conv-imported']).toMatchObject({ backfilled: true })
+  expect(by['conv-live']).toBeDefined()
+  expect(by['conv-live']).not.toHaveProperty('backfilled')
+  const detail = (sid: string) => {
+    const e = ev()
+    e.context.params = { sid }
+    return detailHandler(e)
+  }
+  expect(await detail('conv-imported')).toMatchObject({ backfilled: true })
+  expect(await detail('conv-live')).not.toHaveProperty('backfilled')
+  expect((await csv('kind=session')).split('\n')[0]).not.toMatch(/backfilled/)
 })

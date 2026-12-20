@@ -2,6 +2,9 @@ import { readFileSync } from 'node:fs'
 import { accessCachePath, bearerInstance, readBoundAccessToken } from './device-store.mjs'
 import { claudeInstallStateDir } from './plugin-runtime.mjs'
 import { assertSafeEndpoint } from './endpoint-guard.mjs'
+import { readRepoFingerprint } from './repo-fingerprint.mjs'
+import { launchCodeHashOf } from './tokenscope-project.mjs'
+import { placementAllowed } from './work-client.mjs'
 
 const TIMEOUT_MS = 3000
 const SESSION_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
@@ -46,7 +49,21 @@ export function readHookInput({ stdin = process.stdin, timeoutMs = 1000 } = {}) 
   })
 }
 
-export async function reportSessionInstance({ sessionId, env = {}, stateDir, fetchImpl = fetch } = {}) {
+// why(security): only two derived values leave the machine: a hash of the origin remote (else the first remote) and a hash of the launch's project code; never a remote URL, a repo name or the code itself.
+export function placementFacts({ cwd, launchProject, run } = {}) {
+  const facts = {}
+  try {
+    const fp = cwd ? readRepoFingerprint(cwd, run) : null
+    if (fp) facts.repoFingerprint = fp
+  } catch {
+    // absent-ok: no repository or no git means no fingerprint
+  }
+  const launch = launchCodeHashOf(launchProject)
+  if (launch) facts.launchCodeHash = launch
+  return facts
+}
+
+export async function reportSessionInstance({ sessionId, env = {}, stateDir, fetchImpl = fetch, cwd, launchProject, run, allowPlacement } = {}) {
   const sid = typeof sessionId === 'string' ? sessionId.trim().toLowerCase() : ''
   if (!SESSION_ID.test(sid)) return { ok: false, reason: 'no-session-id' }
   const bearerEndpoint = String(env.TOKENSCOPE_BEARER_ENDPOINT || '').trim()
@@ -71,7 +88,10 @@ export async function reportSessionInstance({ sessionId, env = {}, stateDir, fet
     res = await fetchImpl(url, {
       method: 'POST',
       headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
-      body: JSON.stringify({ claudeSessionId: sid }),
+      body: JSON.stringify({
+        claudeSessionId: sid,
+        ...((allowPlacement ?? placementAllowed(dir, 'claude-code')) ? placementFacts({ cwd, launchProject, run }) : {}),
+      }),
       signal: ctrl.signal,
       // why(security): never follow a redirect: it would re-send the credential to a URL the guard did not check.
       redirect: 'error',

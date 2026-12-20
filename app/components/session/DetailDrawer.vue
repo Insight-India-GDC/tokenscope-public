@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, fmtTimeAgo, clientMeta } from '../../composables/useFormat'
+import { fmtUsd, fmtTokens, fmtProviderDayAmount, fmtTimeAgo, clientMeta } from '../../composables/useFormat'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import { ADVISORY_INFO } from '#shared/usage/advisory-copy'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -9,6 +9,7 @@ import { useModalA11y } from '../../composables/useModalA11y'
 import { ECON_MIN_SESSIONS } from '#shared/usage/session-economics'
 import { TOKEN_TYPES, type SessionDetail } from '#shared/schemas/usage'
 import { querySourceLabel } from '#shared/usage/query-source'
+import { CODEX_MIXED_MODELS, CODEX_PRICING_LABEL } from '#shared/usage/openai-surface'
 import { deviceLabel } from '#shared/schemas/device-name'
 import CountsTowardsParts from '../usage/CountsTowards.vue'
 
@@ -69,11 +70,18 @@ const durationLabel = computed(() => {
   return m ? `${h}h ${m}m` : `${h}h`
 })
 
+const modelMixByTokens = computed(() =>
+  detail.value?.codex_pricing === 'rate-unavailable' ||
+  (Number(detail.value?.tokens) > 0 && detail.value?.by_model.some((m) => m.model === CODEX_MIXED_MODELS)),
+)
+
 const modelSlices = computed(() =>
   (detail.value?.by_model ?? []).map((m) => ({
     label: modelDisplay(m.model).label,
-    value: Number(m.cost_usd),
-    title: `${modelDisplay(m.model).label} — ${fmtUsd(m.cost_usd)} · ${fmtTokens(m.tokens)}`,
+    value: modelMixByTokens.value ? m.tokens : Number(m.cost_usd),
+    title: modelMixByTokens.value
+      ? `${modelDisplay(m.model).label} · ${fmtTokens(m.tokens)}`
+      : `${modelDisplay(m.model).label} — ${fmtUsd(m.cost_usd)} · ${fmtTokens(m.tokens)}`,
   })),
 )
 
@@ -190,6 +198,12 @@ const hitPct = computed(() => {
             <Icon v-if="detail" :name="clientMeta(detail.tool).icon" class="text-base" aria-hidden="true" />
             {{ detail ? clientMeta(detail.tool).name : 'Conversation' }}
             <UsageModelBadge v-if="detail" :by-model="detail.by_model" />
+            <span
+              v-if="detail?.backfilled"
+              class="text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-calm-2 text-carbon-2"
+              title="Imported from this device's earlier history, not reported live. Its cost is advisory."
+              data-testid="session-backfilled-badge"
+            >backfilled</span>
           </h2>
           <p class="font-mono text-[11px] text-carbon-3 mt-0.5 truncate" :title="sessionId">{{ sessionId }}</p>
         </div>
@@ -209,7 +223,7 @@ const hitPct = computed(() => {
         <div class="grid grid-cols-2 sm:grid-cols-4 gap-3" data-testid="session-detail-summary">
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Cost</div>
-            <div class="text-lg font-bold text-carbon mt-0.5" style="font-variant-numeric: tabular-nums">{{ fmtUsd(detail.cost_usd) }}</div>
+            <div class="text-lg font-bold text-carbon mt-0.5" style="font-variant-numeric: tabular-nums"><span v-if="detail.cost_note" class="text-sm" data-testid="session-detail-cost-day">priced at the day</span><template v-else>{{ detail.codex_pricing === 'rate-unavailable' ? 'not priced yet' : fmtUsd(detail.cost_usd) }}</template></div>
           </div>
           <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Tokens</div>
@@ -219,11 +233,13 @@ const hitPct = computed(() => {
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Duration</div>
             <div class="text-lg font-bold text-carbon mt-0.5">{{ durationLabel }}</div>
           </div>
-          <div class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
+          <div v-if="!detail.has_codex_thread_usage" class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Requests</div>
             <div class="text-lg font-bold text-carbon mt-0.5" style="font-variant-numeric: tabular-nums">{{ fmtTokens(detail.record_count) }}</div>
           </div>
         </div>
+
+        <p v-if="detail.cost_note" class="text-xs text-carbon-3 -mt-3" data-testid="session-detail-cost-note">{{ detail.cost_note }}</p>
 
         <section v-if="detail.typical" class="text-xs" data-testid="session-detail-typical">
           <h3 class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 mb-1">Against your typical session</h3>
@@ -272,10 +288,18 @@ const hitPct = computed(() => {
           >incl. {{ fmtUsd(detail.fidelity.tier2_cost_usd) }} indicative</span>
         </div>
 
+        <p v-if="detail.codex_pricing" class="text-xs text-carbon-3" data-testid="codex-session-pricing">
+          Local telemetry · {{ CODEX_PRICING_LABEL[detail.codex_pricing] }}.
+          <template v-if="detail.openai_credit_estimate !== undefined">
+            Estimated {{ fmtProviderDayAmount(0, detail.openai_credit_estimate) }}.
+          </template>
+          Provider reconciliation pending.
+        </p>
+
         <section data-testid="session-detail-models">
           <UiEyebrow>Model mix</UiEyebrow>
           <div class="mt-3">
-            <ChartsDonutChart :slices="modelSlices" aria-label="Model mix by cost for this session" :center-label="fmtUsd(detail.cost_usd)" center-sub="total" />
+            <ChartsDonutChart :slices="modelSlices" :aria-label="modelMixByTokens ? 'Model mix by tokens for this session' : 'Model mix by cost for this session'" :center-label="modelMixByTokens ? fmtTokens(detail.tokens) : fmtUsd(detail.cost_usd)" :center-sub="modelMixByTokens ? 'tokens' : 'total'" />
           </div>
         </section>
 

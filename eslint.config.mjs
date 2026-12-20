@@ -8,7 +8,7 @@ export default withNuxt(
   // Generated files (*.gen.ts) carry a blanket `/* eslint-disable */` emitted by
   // their generator and must NEVER be hand-edited — ignore them so lint (and its
   // --fix) can't mangle the generated content out of sync with the generator.
-  { ignores: ['docs/background/**', '**/*.gen.ts'] },
+  { ignores: ['docs/background/**', '**/*.gen.ts', 'plugins/**'] },
   {
     rules: {
       // Logging goes through consola; tools and scripts are exempt below.

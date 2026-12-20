@@ -489,6 +489,15 @@ export async function analyseDeferred(
   fillSlowest(result, route, timed)
 }
 
+// why(perf): a shared CI runner's wall clock swings by a third between runs, and the statement, read and seq-scan counts already catch extra work, so a route's time cap blocks only past this margin.
+export const RUNNER_TIME_MARGIN = 1.5
+export const onRunner = (capMs: number): number => Math.round(capMs * RUNNER_TIME_MARGIN)
+
+export function overTargetNote(id: string, ms: number, targetMs: number): string | null {
+  if (ms <= targetMs || ms > onRunner(targetMs)) return null
+  return `::warning title=Volume gate::${id} took ${ms} ms, over its ${targetMs} ms target but inside the runner margin`
+}
+
 export function routeTimeLimitMs(route: GateRoute): number | undefined {
   const limits = [route.timeCeilingMs, route.exportCeiling?.ms].filter((n): n is number => n != null)
   return limits.length ? Math.min(...limits) : undefined

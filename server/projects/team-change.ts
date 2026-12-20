@@ -5,6 +5,7 @@ import { usdWords } from './outlook'
 import type { TeamChange, TeamMemberChange } from '../../shared/schemas/project-team-change'
 
 type Reads = Parameters<typeof completeProjectSpendByMember>[0]
+export type MemberSpendReader = (phase: string, w: SpendWindow) => Promise<ProjectMemberSpend[]>
 
 const DAY_MS = 86_400_000
 export const MOVER_MIN_RISE = 0.1
@@ -95,6 +96,8 @@ export async function loadTeamChange(
   win: CompareInput,
   settledThrough: string,
   page: OneProjectReadOptions,
+  // why(perf): the project page reads the same two windows for its compare tiles, so it passes one reader through which each window's statement runs once
+  memberSpend: MemberSpendReader = (phase, w) => timePhase(phase, () => completeProjectSpendByMember(tx, projectId, w, page)),
 ): Promise<{ change: TeamChange; figures: MemberFigure[]; mover: Mover | null }> {
   const cmp = compareWindows(win, settledThrough)
   if (!cmp) {
@@ -105,8 +108,8 @@ export async function loadTeamChange(
     }
   }
   const [cur, prev] = await Promise.all([
-    timePhase('mp-cmp-current', () => completeProjectSpendByMember(tx, projectId, cmp.current, page)),
-    timePhase('mp-cmp-previous', () => completeProjectSpendByMember(tx, projectId, cmp.previous, page)),
+    memberSpend('mp-cmp-current', cmp.current),
+    memberSpend('mp-cmp-previous', cmp.previous),
   ])
   const figures = pairMembers(cur, prev)
   const mover = largestMover(figures)

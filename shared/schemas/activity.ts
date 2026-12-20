@@ -1,5 +1,7 @@
 import { z } from 'zod'
+import type { CodexPricing } from '../usage/openai-surface'
 import type { CountsTowards } from '../usage/counts-towards'
+import type { CopilotSurface } from '../usage/copilot-surface'
 
 export const ACTIVITY_KINDS = ['session', 'provider-day', 'm365-session'] as const
 export type ActivityKind = (typeof ACTIVITY_KINDS)[number]
@@ -64,6 +66,7 @@ export interface ActivityRowBase {
 }
 
 export interface ActivitySessionRow extends ActivityRowBase {
+  codex_pricing?: CodexPricing
   kind: 'session'
   tokens: number
   ts_last: string
@@ -73,14 +76,18 @@ export interface ActivitySessionRow extends ActivityRowBase {
   device_name: string | null
   partly_ended: boolean
   ended_project_code: string | null
+  backfilled?: true
   models?: string[]
   by_model?: { model: string; tokens: number; cost_usd: string }[]
 }
 
 export interface ActivityProviderDayRow extends ActivityRowBase {
   kind: 'provider-day'
+  openai_credits?: string
   dollars_incomplete?: string
   dismissed: boolean
+  surface?: CopilotSurface
+  surfaces_used?: CopilotSurface[]
 }
 
 export interface ActivityM365SessionRow extends ActivityRowBase {

@@ -20,6 +20,18 @@ export interface VolumeSeedParams {
   todayHeavyRows?: number
   todayHeavyPastDays?: number
   weekends?: VolumeWeekends
+  // why(invariant): people work on several projects a day. Default 1 (one project each, the gate's shape). From 2 on, a person who is not heavy has 2 + n % (value - 1) projects, all in their own Business Unit.
+  projectsPerPerson?: number
+  usdScale?: number
+  // why(invariant): the share of sessions with no project falls as the plugin rolls out. Default none: seven in ten tagged on every day, as the gate expects. Days on or before fromDay are untaggedFromPct untagged, days on or after toDay untaggedToPct, linear between.
+  untaggedRamp?: UntaggedRamp
+}
+
+export interface UntaggedRamp {
+  fromDay: string
+  toDay: string
+  untaggedFromPct: number
+  untaggedToPct: number
 }
 
 // why(invariant): 'calendar' leaves Saturdays and Sundays idle, as real use is (the demo and perf runs, whose charts people read). 'anchor' leaves idle the 5th and 6th days before the anchor, so the anchor and the days before it have the same week shape on any run date: the gate anchors on today, and with calendar weekends a Sunday run had no usage on its last day and the activity read widened once more than on a weekday.
@@ -90,6 +102,17 @@ export function resolveVolumeParams(p: VolumeSeedParams) {
   const heavySessions = int('heavySessionsPerDay', p.heavySessionsPerDay, 1, 2_000)
   const heavyProjects = int('heavyProjects', p.heavyProjects, 1, projects)
   const heavyDevices = int('heavyDevices', p.heavyDevices, 1, heavyProjects)
+  const projectsPerPerson = int('projectsPerPerson', p.projectsPerPerson ?? 1, 1, projects / businessUnits)
+  const ramp = p.untaggedRamp
+  if (ramp) {
+    for (const d of [ramp.fromDay, ramp.toDay]) {
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(d) || Number.isNaN(Date.parse(`${d}T00:00:00Z`))) {
+        throw new Error(`volume seed: untaggedRamp days must be YYYY-MM-DD, got ${d}`)
+      }
+    }
+    if (!(ramp.fromDay < ramp.toDay)) throw new Error('volume seed: untaggedRamp.fromDay must be before toDay')
+    for (const pct of [ramp.untaggedFromPct, ramp.untaggedToPct]) int('untaggedRamp percent', pct, 0, 100)
+  }
   const operatorRows =
     p.operatorRowsPerDay === undefined ? 0 : int('operatorRowsPerDay', p.operatorRowsPerDay, 1, 80_000)
   if (operatorRows % 4 !== 0) throw new Error('volume seed: operatorRowsPerDay must be a multiple of 4')
@@ -136,6 +159,9 @@ export function resolveVolumeParams(p: VolumeSeedParams) {
     heavyRows: heavySessions * 4,
     heavyDevices,
     heavyProjects,
+    projectsPerPerson,
+    usdScale: int('usdScale', p.usdScale ?? 1, 1, 20),
+    untaggedRamp: ramp ?? null,
     operatorRows,
     operatorLongRows,
     todayHeavyRows,
@@ -150,7 +176,7 @@ const dayExpr = (r: ResolvedVolumeParams) => `(DATE '${r.anchorDay}' - d)`
 const activeExpr = (r: ResolvedVolumeParams) =>
   `((p.operator OR ((p.n * 31 + d * 17) % 100) < 60) AND ${r.weekends === 'anchor' ? '(d % 7) < 5' : `EXTRACT(ISODOW FROM ${dayExpr(r)}) < 6`})`
 const baseUsd = (r: ResolvedVolumeParams) =>
-  `((0.5 + ((p.n * 13 + d * 7) % 500) / 100.0) * CASE WHEN p.n % 50 = 0 OR p.n <= ${r.heavy} THEN 10 ELSE 1 END)`
+  `((0.5 + ((p.n * 13 + d * 7) % 500) / 100.0) * CASE WHEN p.n % 50 = 0 OR p.n <= ${r.heavy} THEN 10 ELSE 1 END${r.usdScale === 1 ? '' : ` * ${r.usdScale}`})`
 const WRITTEN = `(now() - interval '1 hour')`
 const SESSION_AT_FOR = (r: ResolvedVolumeParams) =>
   `((${dayExpr(r)})::timestamp AT TIME ZONE 'UTC'
@@ -166,6 +192,19 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
   const B = r.businessUnits
   const BASE_USD = baseUsd(r)
   const pad3 = (e: string) => `lpad((${e})::text, 3, '0')`
+  // why(invariant): with projectsPerPerson > 1 a person who is not heavy has 2 or 3 projects, as many projects apart in code order as there are Business Units, so a day's sessions stay in one.
+  const multi = r.projectsPerPerson > 1
+  const listBound = multi
+    ? `CASE WHEN q.heavy THEN ${r.heavyProjects - 1} ELSE (1 + q.n % ${r.projectsPerPerson - 1}) END`
+    : `CASE WHEN q.heavy THEN ${r.heavyProjects - 1} ELSE 0 END`
+  const listStep = multi ? `i * CASE WHEN q.heavy THEN 1 ELSE ${B} END` : 'i'
+  // why(invariant): untagged share by day; the default is the gate's seven in ten tagged, by the same expression as before.
+  const ramp = r.untaggedRamp
+  const taggedExpr = ramp
+    ? `(p.class <> 'provisional' AND ('x' || substr(md5(p.n || '-' || d || '-' || s0.i), 1, 6))::bit(24)::int % 100 >=
+         (${ramp.untaggedFromPct} + (${ramp.untaggedToPct} - ${ramp.untaggedFromPct}) *
+          LEAST(1, GREATEST(0, ((${dayExpr(r)}) - DATE '${ramp.fromDay}')::numeric / (DATE '${ramp.toDay}' - DATE '${ramp.fromDay}')))))`
+    : `(p.class <> 'provisional' AND (p.n + d + s0.i) % 10 < 7)`
   return [
     {
       name: 'regions',
@@ -319,9 +358,9 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
           FROM (
             SELECT q.n, array_agg(pr.id ORDER BY i) AS ids, array_agg(pr.cost_owning_unit_id ORDER BY i) AS cous
               FROM volume_seed_person q
-             CROSS JOIN LATERAL generate_series(0, CASE WHEN q.heavy THEN ${r.heavyProjects - 1} ELSE 0 END) i
+             CROSS JOIN LATERAL generate_series(0, ${listBound}) i
               JOIN project pr
-                ON pr.code = 'VOL-' || lpad((1 + (q.bu + ${B} * (q.n % ${r.projectsPerUnit}) - 1 + i) % ${r.projects})::text, 5, '0')
+                ON pr.code = 'VOL-' || lpad((1 + (q.bu + ${B} * (q.n % ${r.projectsPerUnit}) - 1 + ${listStep}) % ${r.projects})::text, 5, '0')
              GROUP BY q.n
           ) l
          WHERE l.n = p.n`,
@@ -418,7 +457,7 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
                   (p.operator AND k <= ${r.operatorLongRows}) AS long
          ) s0
          CROSS JOIN LATERAL (
-           SELECT s0.i, s0.long, (p.class <> 'provisional' AND (p.n + d + s0.i) % 10 < 7) AS tagged
+           SELECT s0.i, s0.long, ${taggedExpr} AS tagged
          ) s
          WHERE p.class <> 'provider' AND ${activeExpr(r)}`,
     },
@@ -621,6 +660,18 @@ export function volumeSeedSteps(params: VolumeSeedParams): VolumeSeedStep[] {
           FROM volume_seed_person p
          CROSS JOIN generate_series(${r.dayOffset}, ${r.dayOffset + r.days - 1}) d
          WHERE p.copilot AND p.class IN ('user', 'enrolled') AND ${activeExpr(r)}`,
+    },
+    {
+      name: 'rest of day: copilot coding agent',
+      bulk: true,
+      sql: `
+        INSERT INTO unaccounted_usage
+          (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source, computed_at, model_gap_reason)
+        SELECT p.teammate_id, p.region_id, p.unit_id, ${dayExpr(r)}, 'copilot-agent', 'coding-agent',
+               round((${BASE_USD} * 0.3)::numeric, 6), 0, 'api-reconciled', ${WRITTEN}, 'provider-day-grain'
+          FROM volume_seed_person p
+         CROSS JOIN generate_series(${r.dayOffset}, ${r.dayOffset + r.days - 1}) d
+         WHERE p.copilot AND p.copilot_agent AND p.class IN ('user', 'enrolled') AND ${activeExpr(r)}`,
     },
     { name: 'rest of day: statistics', sql: `ANALYZE unaccounted_usage` },
     {

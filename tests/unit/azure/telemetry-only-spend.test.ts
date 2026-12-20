@@ -3,6 +3,12 @@ import { describe, it, expect, vi } from 'vitest'
 import type { TelemetryReader, UsageRecord, SessionSummary, ReaderHealth } from '../../../server/azure/reader'
 import { runReadJoiner } from '../../../server/workers/azure-monitor-reader'
 
+// why(invariant): this test is about telemetry-only spend, so the organisation's auto-placement switch reads as off and the row stays untagged.
+vi.mock('../../../server/usage/auto-placement', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../server/usage/auto-placement')>()),
+  autoClassificationOn: vi.fn(async () => false),
+}))
+
 const REGION_ID = '33333333-3333-4333-8333-333333333333'
 const INSTANCE_ID = '11111111-1111-4111-8111-111111111111'
 

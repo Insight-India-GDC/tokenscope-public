@@ -1,12 +1,21 @@
 import { sql, type SQL } from 'drizzle-orm'
 import { M365_COPILOT_TOOL, m365IncompleteNote, type M365Disclosure } from '../../shared/usage/microsoft-surface'
 
-export function m365UnpricedCreditsSql(day: SQL, credits: SQL = sql`u.credits`): SQL {
-  return sql`CASE WHEN ${credits} > 0 AND public.m365_credit_usd(${day}) IS NULL THEN ${credits} END`
+export function m365CreditsSql(tool: SQL = sql`u.tool`, credits: SQL = sql`u.credits`): SQL {
+  return sql`CASE WHEN ${tool} = ${M365_COPILOT_TOOL} THEN ${credits} END`
 }
 
-export function m365UnpricedMonthSql(day: SQL, credits: SQL = sql`u.credits`): SQL {
-  return sql`CASE WHEN ${credits} > 0 AND public.m365_credit_usd(${day}) IS NULL THEN to_char(${day}, 'YYYY-MM') END`
+// why(perf): m365_credit_usd() is SECURITY DEFINER, so Postgres can't inline it, and `NULL > 0 AND f()` still calls f() because NULL AND x waits on x. A non-M365 row's credits are NULL, so a flat AND called the function once per Claude, Copilot or Codex row. The nested CASE calls it only for rows that carry credits.
+function whenCreditsUnpriced(day: SQL, credits: SQL, then: SQL): SQL {
+  return sql`CASE WHEN ${credits} > 0 THEN CASE WHEN public.m365_credit_usd(${day}) IS NULL THEN ${then} END END`
+}
+
+export function m365UnpricedCreditsSql(day: SQL, credits: SQL = m365CreditsSql()): SQL {
+  return whenCreditsUnpriced(day, credits, credits)
+}
+
+export function m365UnpricedMonthSql(day: SQL, credits: SQL = m365CreditsSql()): SQL {
+  return whenCreditsUnpriced(day, credits, sql`to_char(${day}, 'YYYY-MM')`)
 }
 
 export interface M365AggregateRow extends Record<string, unknown> {
@@ -15,7 +24,7 @@ export interface M365AggregateRow extends Record<string, unknown> {
   m365_unpriced_months: string[] | null
 }
 
-export function m365Aggregates(day: SQL, credits: SQL = sql`u.credits`): SQL {
+export function m365Aggregates(day: SQL, credits: SQL = m365CreditsSql()): SQL {
   return sql`COALESCE(SUM(${credits}), 0)::text AS m365_credits,
            COALESCE(SUM(${m365UnpricedCreditsSql(day, credits)}), 0)::text AS m365_unpriced_credits,
            array_agg(DISTINCT ${m365UnpricedMonthSql(day, credits)}) FILTER (WHERE ${m365UnpricedMonthSql(day, credits)} IS NOT NULL) AS m365_unpriced_months`

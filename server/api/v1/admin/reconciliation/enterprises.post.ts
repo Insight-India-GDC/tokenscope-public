@@ -10,20 +10,22 @@ import { translatePgConstraintError } from '../../../../utils/pg-constraint-erro
 import { providerEnterprise } from '../../../../../drizzle/schema'
 import { resweepProviderEnterpriseReferences } from '../../../../workers/governance-key-backfill'
 import {
-  providerSchema,
+  enterpriseProviderSchema,
+  openaiBillingPlanSchema,
   reconciliationModeSchema,
   billingSchema,
   overageAllocationPolicySchema,
   credentialSecretNameSchema,
   githubAppIdSchema,
   canonicaliseExternalId,
+  validateEnterpriseSettings,
 } from '../../../../reconciliation/provider-validation'
 import { seedInitialCopilotRatePlan } from '../../../../governance/copilot-rate-plan'
 import { withStatementLimit, ADMIN_INLINE_STATEMENT_LIMIT_MS } from '../../../../db/statement-limit'
 import { clientAddress } from '../../../../utils/client-address'
 
 const Body = z.object({
-  provider: providerSchema,
+  provider: enterpriseProviderSchema,
   externalId: z.string().min(1).max(200),
   displayName: z.string().min(1).max(200),
   reconciliationMode: reconciliationModeSchema.optional().default('indicative'),
@@ -33,6 +35,7 @@ const Body = z.object({
   includedAllowanceUsd: z.number().min(0).max(1_000_000).nullish(),
   overageAllocationPolicy: overageAllocationPolicySchema.optional().default('consumption-share'),
   githubAppId: githubAppIdSchema.nullish(),
+  openaiBillingPlan: openaiBillingPlanSchema.optional(),
   notes: z.string().max(2000).nullish(),
 })
 
@@ -59,6 +62,9 @@ export default defineEventHandler(async (event) => {
   const canon = canonicaliseExternalId(body.provider, body.externalId)
   if ('error' in canon) badRequest(canon.error)
   const externalId = canon.value
+  const settingsError = validateEnterpriseSettings(body.provider, body)
+  if (settingsError) badRequest(settingsError)
+  const openaiBillingPlan = body.provider === 'openai' ? body.openaiBillingPlan ?? 'unconfirmed' : null
   const credentialSecretName = body.credentialSecretName ?? null
   const githubAppId = body.githubAppId ?? null
   if (githubAppId && body.provider !== 'github') {
@@ -99,6 +105,7 @@ export default defineEventHandler(async (event) => {
           includedAllowanceUsd: body.includedAllowanceUsd != null ? body.includedAllowanceUsd.toFixed(6) : null,
           overageAllocationPolicy: body.overageAllocationPolicy,
           githubAppId,
+          openaiBillingPlan,
           notes: body.notes ?? null,
         })
         .returning({ id: providerEnterprise.id })
@@ -136,6 +143,7 @@ export default defineEventHandler(async (event) => {
         included_allowance_usd: body.includedAllowanceUsd ?? null,
         overage_allocation_policy: body.overageAllocationPolicy,
         github_app_id: githubAppId,
+        ...(openaiBillingPlan ? { openai_billing_plan: openaiBillingPlan } : {}),
         notes: body.notes ?? null,
         seeded_rate_plan_id: seededRatePlan?.id ?? null,
       },
@@ -154,6 +162,7 @@ export default defineEventHandler(async (event) => {
       includedAllowanceUsd: body.includedAllowanceUsd ?? null,
       overageAllocationPolicy: body.overageAllocationPolicy,
       githubAppId,
+      openaiBillingPlan,
       governanceResweep:
         body.provider === 'github'
           ? await withStatementLimit(tx, ADMIN_INLINE_STATEMENT_LIMIT_MS, () =>

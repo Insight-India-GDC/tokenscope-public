@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
+import { batchedReads } from '../../../server/db/batched-reads'
 import {
   persistEnterpriseCoverage,
   loadPersistedEnterpriseCoverage,
@@ -116,6 +117,34 @@ describe('loadAllPersistedCoverage', () => {
     const byId = Object.fromEntries(all.map((c) => [c.enterpriseId, c]))
     expect(byId[observedId]!.census.available).toBe(true)
     expect(byId[neverId]!.census).toMatchObject({ available: false, stale: false, observedAt: null })
+  })
+
+  it('answers each enterprise exactly as the one-enterprise loader does, orgs in login order', async () => {
+    const observedId = await insertEnterprise('store-all-same-observed-ent')
+    const neverId = await insertEnterprise('store-all-same-never-ent')
+    await persistEnterpriseCoverage(t.db, resultFor(observedId, 'store-all-same-observed-ent'))
+
+    const now = new Date()
+    const spy = vi.spyOn(t.db, 'execute')
+    let all: Awaited<ReturnType<typeof loadAllPersistedCoverage>>
+    let batched: typeof all
+    try {
+      all = await loadAllPersistedCoverage(t.db, { now })
+      expect(spy).toHaveBeenCalledTimes(1)
+      spy.mockClear()
+      batched = await loadAllPersistedCoverage(batchedReads(t.db), { now })
+      expect(spy).toHaveBeenCalledTimes(1)
+    } finally {
+      spy.mockRestore()
+    }
+    expect(all.length).toBeGreaterThanOrEqual(2)
+    expect(batched).toEqual(all)
+    const byId = Object.fromEntries(all.map((c) => [c.enterpriseId, c]))
+    expect(byId[observedId]!.orgs.map((o) => o.org)).toEqual(['connected-org', 'suspended-org'])
+    expect(byId[neverId]!.orgs).toEqual([])
+    for (const ent of all) {
+      expect(ent).toEqual(await loadPersistedEnterpriseCoverage(t.db, ent.enterpriseId, { now }))
+    }
   })
 })
 

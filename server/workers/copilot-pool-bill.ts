@@ -13,12 +13,14 @@ import { loadGovernanceResolutionContext, resolveGithubVerdict } from '../govern
 import { reportCondition, clearUnseen, startRun } from '../alerts'
 import { advisoryXactLock } from '../db/advisory-lock'
 import {
+  CopilotOverageConservationError,
   persistCopilotOverageAllocation,
   type PersistCopilotOverageAllocationResult,
 } from '../governance/copilot-overage-allocation'
-import { describeError } from '../utils/redact-probe-error'
+import { codeOf, firstInCauseChain } from '../utils/redact-probe-error'
 import { recordSourceObserved } from '../usage/source-observation'
 import { copilotBillSource } from '../billed/billed-settled'
+import { groupRepoSpend } from '../reconciliation/copilot-repo-names'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -166,6 +168,8 @@ export interface CopilotPoolBillResult {
   enterprisesRun: number
   enterprisesSkippedNoCredential: number
   enterprisesErrored: number
+  readFailureStatuses: string
+  failureReasons: string
   monthsProcessed: number
   orgRowsWritten: number
   residualRowsWritten: number
@@ -176,6 +180,67 @@ export interface CopilotPoolBillResult {
   ignoredProducts: Record<string, Record<string, number>>
   overageAllocationsComputed: number
   overageAllocationsUnallocated: number
+}
+
+// why(provider): a GitHub client error carries the endpoint, status and GitHub's message in data.detail; its own message is only "Bad Gateway".
+function upstreamDetail(err: unknown): string | null {
+  const detail = (err as { data?: { detail?: unknown } } | null)?.data?.detail
+  return typeof detail === 'string' ? detail : null
+}
+
+function httpStatusOf(err: unknown): string | undefined {
+  const detail = upstreamDetail(err)
+  return detail === null ? undefined : /returned HTTP (\d{3})(?!\d)/.exec(detail)?.[1]
+}
+
+const CODE_SHAPE = /^[A-Z0-9_]{2,40}$/
+const NAME_SHAPE = /^[A-Z][A-Za-z0-9]{0,63}$/
+const PATH_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,40}$/
+const DB_OBJECT_SHAPE = /^[A-Za-z_][A-Za-z0-9_]{0,62}$/
+const TOKEN_LIKE = /gh[a-z]_|github_pat_|bearer/i
+
+function allowed(v: unknown, shape: RegExp): string | null {
+  return typeof v === 'string' && shape.test(v) && !TOKEN_LIKE.test(v) ? v : null
+}
+
+function zodPathOf(err: unknown): string | null {
+  const e = err as { name?: unknown; issues?: unknown } | null
+  if (!e || typeof e.name !== 'string' || !e.name.endsWith('ZodError') || !Array.isArray(e.issues)) return null
+  const path = (e.issues[0] as { path?: unknown } | undefined)?.path
+  if (!Array.isArray(path) || path.length === 0) return '(root)'
+  return path.map((p) => (Number.isInteger(p) ? String(p) : (allowed(p, PATH_SHAPE) ?? '?'))).join('.')
+}
+
+function dbObjectOf(err: unknown): string | null {
+  for (const field of ['constraint_name', 'table_name', 'column_name']) {
+    const name = allowed(firstInCauseChain(err, field), DB_OBJECT_SHAPE)
+    if (name) return name
+  }
+  return null
+}
+
+function classOf(err: unknown): string {
+  const status = httpStatusOf(err)
+  if (status) return `HTTP ${status}`
+  const zodPath = zodPathOf(err)
+  if (zodPath !== null) return `ZodError ${zodPath}`
+  const code = allowed(codeOf(err), CODE_SHAPE)
+  if (code) {
+    const object = dbObjectOf(err)
+    return object ? `code ${code} ${object}` : `code ${code}`
+  }
+  return allowed((err as { name?: unknown } | null)?.name, NAME_SHAPE) ?? 'unknown'
+}
+
+// why(security): a failure reason names a class only (HTTP status, schema path, SQLSTATE and the database object,
+// or error name), each part from an allowlist, never message text, SQL or parameters, which carry bill items and
+// can carry tokens.
+export function failureClass(err: unknown): string {
+  try {
+    return classOf(err)
+  } catch {
+    return 'unknown'
+  }
 }
 
 interface OrgGroup {
@@ -216,6 +281,14 @@ async function loadOrgRegistry(db: Db, enterpriseId: string): Promise<OrgRegistr
   return { byName, registeredCount: rows.length }
 }
 
+async function billingClientFor(db: Db, externalId: string): Promise<BillingReportClient | null> {
+  const credential = await resolveEnterpriseCredential(db, { provider: 'github', externalId })
+  if (!credential) return null
+  return credential.kind === 'github-app'
+    ? GithubCopilotClient.withApp(externalId, new GithubAppAuth(credential.appId!, credential.value))
+    : GithubCopilotClient.withPat(externalId, credential.value)
+}
+
 type SqlRunner = Pick<Db, 'execute'>
 
 async function insertRow(
@@ -240,6 +313,33 @@ async function insertRow(
        ${n6(row.agg.licenseNetUsd)}::numeric, ${n6(row.agg.includedAllowanceUsd)}::numeric,
        ${n6(row.agg.usageGrossUsd)}::numeric, ${n6(row.agg.overageNetUsd)}::numeric,
        ${n6(row.agg.unclassifiedNetUsd)}::numeric, ${JSON.stringify(row.raw)}::jsonb)
+  `)
+}
+
+async function replaceRepoSpend(
+  db: SqlRunner,
+  enterpriseId: string,
+  monthStart: string,
+  naming: ReturnType<typeof groupRepoSpend>,
+): Promise<void> {
+  await db.execute(sql`
+    DELETE FROM copilot_repo_spend
+    WHERE provider_enterprise_id = ${enterpriseId}::uuid AND month = ${monthStart}::date
+  `)
+  for (const g of naming.groups) {
+    await db.execute(sql`
+      INSERT INTO copilot_repo_spend
+        (month, provider_enterprise_id, organization_name, repository_name, repo_key, repo_fingerprint, sku, net_usd, gross_usd, item_count)
+      VALUES
+        (${monthStart}::date, ${enterpriseId}::uuid, ${g.organizationName}, ${g.repositoryName}, ${g.repoKey}, ${g.repoFingerprint}, ${g.sku},
+         ${n6(g.netUsd)}::numeric, ${n6(g.grossUsd)}::numeric, ${g.itemCount})
+    `)
+  }
+  await db.execute(sql`
+    INSERT INTO copilot_repo_naming_month (provider_enterprise_id, month, items_total, items_named, pulled_at)
+    VALUES (${enterpriseId}::uuid, ${monthStart}::date, ${naming.itemsTotal}, ${naming.itemsNamed}, now())
+    ON CONFLICT (provider_enterprise_id, month)
+    DO UPDATE SET items_total = EXCLUDED.items_total, items_named = EXCLUDED.items_named, pulled_at = now()
   `)
 }
 
@@ -371,6 +471,8 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
     enterprisesRun: 0,
     enterprisesSkippedNoCredential: 0,
     enterprisesErrored: 0,
+    readFailureStatuses: '',
+    failureReasons: '',
     monthsProcessed: 0,
     orgRowsWritten: 0,
     residualRowsWritten: 0,
@@ -395,32 +497,36 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
     ORDER BY external_id
   `)
 
+  const readStatuses = new Set<string>()
+  const reasons = new Set<string>()
+  const noteFailure = (where: string, err: unknown): string => {
+    const cls = failureClass(err)
+    result.enterprisesErrored += 1
+    result.failureReasons = [...reasons.add(`${where} ${cls}`)].join('; ')
+    return cls
+  }
   for (const ent of ents) {
     result.enterprisesConsidered += 1
 
-    let client: BillingReportClient
-    if (opts?.clientOverride) {
-      client = opts.clientOverride
-    } else {
-      let credential
-      try {
-        credential = await resolveEnterpriseCredential(db, { provider: 'github', externalId: ent.external_id })
-      } catch (err) {
-        result.enterprisesErrored += 1
-        consola.warn(`[copilot-pool-bill] credential resolve failed for ${ent.external_id}: ${describeError(err)}`)
-        continue
+    let step: 'credential' | 'org registry' = 'credential'
+    let setup: { client: BillingReportClient; orgRegistry: OrgRegistry } | null = null
+    try {
+      const billingClient = opts?.clientOverride ?? (await billingClientFor(db, ent.external_id))
+      if (billingClient) {
+        step = 'org registry'
+        setup = { client: billingClient, orgRegistry: await loadOrgRegistry(db, ent.id) }
       }
-      if (!credential) {
-        result.enterprisesSkippedNoCredential += 1
-        continue
-      }
-      client =
-        credential.kind === 'github-app'
-          ? GithubCopilotClient.withApp(ent.external_id, new GithubAppAuth(credential.appId!, credential.value))
-          : GithubCopilotClient.withPat(ent.external_id, credential.value)
+    } catch (err) {
+      const cls = noteFailure(step, err)
+      consola.warn(`[copilot-pool-bill] ${ent.external_id} ${step} failed: ${cls}`)
+      continue
     }
+    if (!setup) {
+      result.enterprisesSkippedNoCredential += 1
+      continue
+    }
+    const { client, orgRegistry } = setup
 
-    const orgRegistry = await loadOrgRegistry(db, ent.id)
     let entRan = false
     const persisted = new Set<string>()
 
@@ -429,11 +535,12 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
       try {
         report = await client.getEnterpriseBillingUsage(mk.year, mk.month)
       } catch (err) {
-        result.enterprisesErrored += 1
-        consola.warn(`[copilot-pool-bill] ${ent.external_id} billing report ${mk.monthStart} failed: ${describeError(err)}`)
+        const cls = noteFailure(`${mk.monthStart.slice(0, 7)} read`, err)
+        const status = httpStatusOf(err)
+        if (status) result.readFailureStatuses = [...readStatuses.add(status)].join(', ')
+        consola.warn(`[copilot-pool-bill] ${ent.external_id} billing report ${mk.monthStart} failed: ${cls}`)
         continue
       }
-      entRan = true
 
       const groups = new Map<string, OrgGroup>()
       for (const it of report.usageItems) {
@@ -443,6 +550,8 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
         g.items.push(it)
         groups.set(key, g)
       }
+
+      const repoNaming = groupRepoSpend(report.usageItems.filter(isCopilotLine))
 
       const orgRows: { providerOrgId: string; costOwningUnitId: string | null; agg: OrgBillAgg; raw: unknown }[] = []
       const orgAlerts: { orgName: string; providerOrgId: string; costOwningUnitId: string | null; agg: OrgBillAgg }[] = []
@@ -590,6 +699,7 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
             DELETE FROM copilot_pool_bill
             WHERE provider_enterprise_id = ${ent.id}::uuid AND month = ${mk.monthStart}::date
           `)
+          await replaceRepoSpend(tx, ent.id, mk.monthStart, repoNaming)
           for (const r of orgRows) {
             await insertRow(tx, {
               monthStart: mk.monthStart,
@@ -621,12 +731,12 @@ export async function runCopilotPoolBill(db: Db, opts?: CopilotPoolBillOptions):
           return { skippedClosed: false as const, allocation }
         })
       } catch (err) {
-        result.enterprisesErrored += 1
-        consola.warn(
-          `[copilot-pool-bill] ${ent.external_id} bill/allocation persist ${mk.monthStart} failed: ${describeError(err)}`,
-        )
+        const cls = noteFailure(`${mk.monthStart.slice(0, 7)} save`, err)
+        const detail = err instanceof CopilotOverageConservationError ? ` (${err.message})` : ''
+        consola.warn(`[copilot-pool-bill] ${ent.external_id} bill/allocation save ${mk.monthStart} failed: ${cls}${detail}`)
         continue
       }
+      entRan = true
 
       if ('belowFloor' in txResult) continue
 
@@ -721,4 +831,10 @@ async function orgRegionForCou(db: Db, costOwningUnitId: string | null): Promise
     SELECT region_id::text AS region_id FROM org_unit WHERE id = ${costOwningUnitId}::uuid LIMIT 1
   `)
   return rows[0]?.region_id ?? null
+}
+
+export function failIfNothingRead(result: CopilotPoolBillResult): CopilotPoolBillResult {
+  if (result.enterprisesErrored === 0 || result.enterprisesRun > 0) return result
+  const why = result.failureReasons ? ` (${result.failureReasons})` : ''
+  throw new Error(`no pooled billing month could be read and saved: ${result.enterprisesErrored} credential, read or save failure(s)${why}`)
 }

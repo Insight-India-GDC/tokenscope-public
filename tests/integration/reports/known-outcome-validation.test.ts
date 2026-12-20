@@ -20,7 +20,6 @@ import {
   completeCostCentreProjectResidual,
   completeOneProjectSpend,
   completeProjectSpend,
-  completeProjectSpendByActivity,
 } from '../../../server/usage/complete-spend'
 import {
   fetchAcrossKpis,
@@ -46,6 +45,7 @@ import {
 } from '../../../server/reporting/finance'
 import { getMyUsage } from '../../../server/utils/me-queries'
 import { resolveServerClock } from '../../../shared/reports/clock'
+import { projectSpendByActivity } from '../helpers/project-spend'
 
 const CLOCK = resolveServerClock(new Date('2026-12-31T12:00:00Z'))
 
@@ -294,11 +294,12 @@ describe('cost-centre → project sum-back on the §A lane', () => {
   })
 
   it('ACTIVITY reaches the project mix from BOTH taggable arms (mig 0113)', async () => {
-    const mix = await completeProjectSpendByActivity(tx, ids.projDeliveryx, MAR)
+    const mix = await projectSpendByActivity(tx, ids.projDeliveryx, MAR)
     const byActivity = new Map(mix.map((m) => [m.activity, m.costUsd]))
 
-    expect(byActivity.get(KO_MAR_ARM1_ACTIVITY)).toBeCloseTo(120, 6)
-    expect(byActivity.get(KO_MAR_ARM2_ACTIVITY)).toBeCloseTo(45, 6)
+    const capitalised = (name: string) => name.charAt(0).toUpperCase() + name.slice(1)
+    expect(byActivity.get(capitalised(KO_MAR_ARM1_ACTIVITY))).toBeCloseTo(120, 6)
+    expect(byActivity.get(capitalised(KO_MAR_ARM2_ACTIVITY))).toBeCloseTo(45, 6)
     expect(byActivity.get(null) ?? 0).toBeCloseTo(0, 6)
     expect(byActivity.has(null)).toBe(false)
 

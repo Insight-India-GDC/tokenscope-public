@@ -6,6 +6,7 @@ import * as schema from '../../../drizzle/schema'
 import type { Session } from '../../../server/utils/auth'
 import listAllocations from '../../../server/api/v1/allocations/index.get'
 import { fetchProjectAllocation } from '../../../server/usage/consumption'
+import { calendarMonthWindow } from '../../../server/utils/period'
 
 let t: TestDb
 let regionA: string
@@ -128,7 +129,7 @@ describe('GET /api/v1/allocations', () => {
       expect(l.effective_to).toMatch(/^\d{4}-\d{2}-01T00:00:00\.000Z$/)
       expect(l.is_pool).toBe(true)
     }
-    const pageFigure = await fetchProjectAllocation(t.db as never, atlas)
+    const pageFigure = await fetchProjectAllocation(t.db as never, atlas, calendarMonthWindow(new Date()))
     expect(pageFigure).toBe(1500)
     for (const l of atlasLines) expect(l.project_budget_now).toBe(pageFigure)
     for (const l of out.allocations.filter((x) => x.scope_id === boreas)) expect(l.project_budget_now).toBe(0)

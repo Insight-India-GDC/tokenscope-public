@@ -1,5 +1,5 @@
 import { describe, it, expect } from 'vitest'
-import { classifyDelta } from '../../../../server/reconciliation/engine'
+import { classifyDelta, CATEGORY_TOOL } from '../../../../server/reconciliation/engine'
 import type { ReconcileCategory } from '../../../../server/reconciliation/types'
 
 const NOW = new Date('2026-06-08T12:00:00.000Z')
@@ -24,6 +24,21 @@ function classify(over: {
 }
 
 describe('classifyDelta', () => {
+  it('code review with no OTel is untagged, never no_install, and maps to the copilot-cli tool', () => {
+    const c = classify({ actualUsd: 3.0, otelUsd: 0, hasOtelHistory: false, category: 'copilot_code_review' })
+    expect(c.disposition).toBe('untagged')
+    expect(c.deltaUsd).toBeCloseTo(3.0, 6)
+    expect(CATEGORY_TOOL.copilot_code_review).toBe('copilot-cli')
+  })
+
+  it('a sub-cent code-review or coding-agent amount is kept as untagged, while the same delta on interactive is still rounding noise', () => {
+    for (const category of ['copilot_code_review', 'copilot_coding_agent'] as const) {
+      const c = classify({ actualUsd: 0.005, otelUsd: 0, hasOtelHistory: false, category })
+      expect(c.disposition).toBe('untagged')
+    }
+    expect(classify({ actualUsd: 0.005, otelUsd: 0, category: 'copilot_interactive' }).disposition).toBe('matched')
+  })
+
   it('matches within the epsilon band (rounding noise) — no record', () => {
     const c = classify({ actualUsd: 10.004, otelUsd: 10.0 })
     expect(c.disposition).toBe('matched')
@@ -55,12 +70,11 @@ describe('classifyDelta', () => {
     expect(c.lagState).toBe('settled')
   })
 
-  it('coding-agent is always ingest_only (OTel-invisible, never a walk-back)', () => {
-    const over = classify({ actualUsd: 4.0, otelUsd: 0, category: 'copilot_coding_agent' })
-    expect(over.disposition).toBe('ingest_only')
-    const neg = classify({ actualUsd: 0, otelUsd: 3.0, category: 'copilot_coding_agent' })
-    expect(neg.disposition).toBe('ingest_only')
-    expect(neg.lagState).toBeNull()
+  it('coding-agent money is untagged, like any telemetry-invisible category', () => {
+    const over = classify({ actualUsd: 4.0, otelUsd: 0, category: 'copilot_coding_agent', hasOtelHistory: false })
+    expect(over.disposition).toBe('untagged')
+    expect(over.lagState).toBeNull()
+    expect(classify({ actualUsd: 0, otelUsd: 0, category: 'copilot_coding_agent' }).disposition).toBe('matched')
   })
 
   it('OTel-invisible org category (web_search) with no history is untagged, not no_install', () => {
@@ -73,7 +87,7 @@ describe('classifyDelta', () => {
       classify({ actualUsd: 12, otelUsd: 10 }), // untagged
       classify({ actualUsd: 8, otelUsd: 0, hasOtelHistory: false }), // no_install
       classify({ actualUsd: 10.004, otelUsd: 10 }), // matched
-      classify({ actualUsd: 4, otelUsd: 0, category: 'copilot_coding_agent' }), // ingest_only
+      classify({ actualUsd: 4, otelUsd: 0, category: 'copilot_coding_agent' }), // untagged
     ]) {
       expect(c.lagState).toBeNull()
     }

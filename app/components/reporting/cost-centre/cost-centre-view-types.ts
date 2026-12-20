@@ -15,7 +15,7 @@ export type {
 export interface CostCentreTrend {
   window: { from: string; to: string }
   windowDays: number
-  series: { day: string; key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'other'; value: number }[]
+  series: { day: string; key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'codex' | 'other'; value: number }[]
   activeTrend: ActiveTrend
   usageWeeklyLanes: UsageSurfaceWeeklyCell[]
   perDeveloper: PerDeveloperSeries

@@ -39,6 +39,7 @@ export const reconciliationRecord = pgTable(
     providerOrgId: uuid('provider_org_id').references(() => providerOrg.id),
     providerEnterpriseId: uuid('provider_enterprise_id').references(() => providerEnterprise.id),
     governanceKeyStatus: text('governance_key_status'),
+    surfaces: text('surfaces').array(),
   },
   (t) => [
     index('reconciliation_record_teammate_period_idx').on(t.teammateId, t.periodDate),

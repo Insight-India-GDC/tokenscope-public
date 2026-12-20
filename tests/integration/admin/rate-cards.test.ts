@@ -9,6 +9,7 @@ import listGet from '../../../server/api/v1/admin/rate-cards/index.get'
 import createPost from '../../../server/api/v1/admin/rate-cards/index.post'
 import retirePost from '../../../server/api/v1/admin/rate-cards/[id]/retire.post'
 import previewPost from '../../../server/api/v1/admin/rate-cards/preview.post'
+import linesGet from '../../../server/api/v1/admin/rate-cards/[id]/lines.get'
 
 let t: TestDb
 let regionId: string
@@ -231,6 +232,27 @@ describe('create — transactionality + versioning + overlap tiers', () => {
     ).rejects.toMatchObject({ statusCode: 400 })
   })
 
+  it('an Admin saves a 40-line card, the size of the default Claude Code card; 201 lines is refused with 400', async () => {
+    const manyLines = (n: number) =>
+      Array.from({ length: n }, (_, i) => ({ unit: 'input', unit_qty: 1_000_000, unit_cost_usd: '1.00', model: `model-${i}` }))
+    const body = (scope_key: string, n: number) => ({
+      scope_key,
+      region_id: regionId,
+      effective: '[2026-01-01,2026-02-01)',
+      basis: 'list',
+      provenance: { source: 'test' },
+      lines: manyLines(n),
+    })
+    const res = (await createPost(ev({ method: 'POST', body: body('acme:tool-wide', 40), session: admin() }))) as CreateResult
+    expect(res.line_count).toBe(40)
+    expect(await lineCount('acme:tool-wide')).toBe(40)
+
+    await expect(
+      createPost(ev({ method: 'POST', body: body('acme:tool-too-wide', 201), session: admin() })),
+    ).rejects.toMatchObject({ statusCode: 400 })
+    expect(await cardCount('acme:tool-too-wide')).toBe(0)
+  })
+
   it('non-existent region UUID → 404 (not a raw FK 500)', async () => {
     await expect(
       createPost(ev({
@@ -352,6 +374,48 @@ describe('retire — one-shot, scoped, audited', () => {
   })
 })
 
+describe('lines — read one card, scoped like the list', () => {
+  const DEFAULT_CARD = '90000000-0000-4000-8000-000000000001'
+  type LinesResult = { rate_card_id: string; lines: { unit: string; unit_qty: string; unit_cost_usd: string; model: string | null }[] }
+  const read = (session: Session, id: string) =>
+    linesGet(ev({ method: 'GET', session, params: { id } })) as Promise<LinesResult>
+
+  it('an Admin reads the default Claude Code card: every line, Opus 5.5 at its list prices per 1M tokens', async () => {
+    const got = await read(finops(), DEFAULT_CARD)
+    const stored = await t.db.execute<{ n: string }>(sql`
+      SELECT COUNT(*)::text AS n FROM rate_line WHERE rate_card_id = ${DEFAULT_CARD}::uuid
+    `)
+    expect(got.lines).toHaveLength(Number([...stored][0]!.n))
+    const opus = got.lines.filter((l) => l.model === 'claude-opus-5-5')
+    expect(Object.fromEntries(opus.map((l) => [l.unit, [l.unit_qty, l.unit_cost_usd]]))).toEqual({
+      'cache-read': ['1000000', '0.20000000'],
+      'cache-write': ['1000000', '5.00000000'],
+      input: ['1000000', '4.00000000'],
+      output: ['1000000', '20.00000000'],
+    })
+    expect(got.lines.at(-1)!.model).toBeNull()
+  })
+
+  it("a retired card's lines read the same way; a region admin reads global and own-region cards", async () => {
+    const retired = await read(finops(), globalCardV1)
+    expect(retired.lines.map((l) => l.unit).sort()).toEqual(['input', 'output'])
+    expect((await read(admin(), globalCardV1)).lines).toHaveLength(2)
+    expect((await read(admin(), regionCard)).lines).toHaveLength(2)
+  })
+
+  it("another region's card and an unknown id answer 404; a non-admin is refused with 403", async () => {
+    const otherRows = await t.db.execute<{ id: string }>(sql`
+      SELECT id::text AS id FROM rate_card WHERE scope_key = 'acme:tool-a' AND region_id = ${otherRegionId}::uuid LIMIT 1
+    `)
+    const otherCard = [...otherRows][0]!.id
+    expect((await read(finops(), otherCard)).lines).toHaveLength(2)
+    await expect(read(admin(), otherCard)).rejects.toMatchObject({ statusCode: 404 })
+    await expect(read(finops(), '9a1e0000-0000-4000-8000-0000000000ff')).rejects.toMatchObject({ statusCode: 404 })
+    const developer: Session = { ...admin(), role: 'developer' }
+    await expect(read(developer, DEFAULT_CARD)).rejects.toMatchObject({ statusCode: 403 })
+  })
+})
+
 type PreviewResult = {
   estimate: boolean
   month: string
@@ -426,5 +490,96 @@ describe('preview — last settled month under the card in force and the draft',
       expect(res.not_priced).toBe(true)
       expect(res.has_usage).toBe(false)
     }
+  })
+})
+
+describe('Business Unit cards: created, listed and previewed before the region card', () => {
+  const SCOPE = 'anthropic:claude-code'
+  let buId = ''
+  let teamId = ''
+  let otherBuId = ''
+  let retiredBuId = ''
+
+  function previewEv(body: unknown, session: Session) {
+    const e = ev({ method: 'POST', body, session }) as unknown as { context: Record<string, unknown> }
+    e.context.serverClock = { now: '2026-12-08T10:00:00.000Z', today: '2026-12-08', settledThrough: '2026-12-07' }
+    return e as unknown as Parameters<typeof createPost>[0]
+  }
+  const line = (cost: string) => [{ unit: 'input', unit_qty: 1_000_000, unit_cost_usd: cost, model: null }]
+  const body = (over: Record<string, unknown> = {}) => ({
+    scope_key: SCOPE,
+    effective: '[2026-11-01,2026-12-01)',
+    basis: 'negotiated',
+    provenance: { source: 'test' },
+    lines: line('8.00'),
+    ...over,
+  })
+
+  beforeAll(async () => {
+    const unit = async (values: { regionId: string; path: string; code: string; displayName?: string; isCostOwningUnit?: boolean; retiredAt?: Date }) => {
+      const [u] = await t.db.insert(schema.orgUnit).values({ displayName: values.code, unitType: 'bu', ...values }).returning()
+      return u!.id
+    }
+    buId = await unit({ regionId, path: 'rc.bu', code: 'rc-bu', displayName: 'Delivery', isCostOwningUnit: true })
+    teamId = await unit({ regionId, path: 'rc.bu.team', code: 'rc-bu-team' })
+    otherBuId = await unit({ regionId: otherRegionId, path: 'rco.bu', code: 'rco-bu', isCostOwningUnit: true })
+    retiredBuId = await unit({ regionId, path: 'rc.gone', code: 'rc-gone', isCostOwningUnit: true, retiredAt: new Date('2026-01-01T00:00:00Z') })
+    const [p] = await t.db
+      .insert(schema.teammate)
+      .values({ entraOid: 'oid-rc-bu-person', email: 'rc-bu@x.test', regionId, orgUnitId: teamId })
+      .returning()
+    await t.db.insert(schema.spendRollupDaily).values({
+      periodStart: new Date('2026-11-10T00:00:00Z'), teammateId: p!.id, regionId, orgUnitId: teamId, tool: 'claude-code',
+      model: 'm1', tokenType: 'input', totalTokens: 2_000_000n, totalCostUsd: '0', recordCount: 1,
+    })
+  }, 60_000)
+
+  it('previews a Business Unit draft against that unit\'s people only, under the region card in force then', async () => {
+    const res = (await previewPost(previewEv(body({ cou_id: buId, lines: line('5.00') }), admin()))) as unknown as PreviewResult
+    expect(res.has_usage).toBe(true)
+    expect(res.now_usd).toBeCloseTo(2 * 3, 6)
+    expect(res.new_usd).toBeCloseTo(2 * 5, 6)
+  })
+
+  it('a region admin creates a card for a Business Unit in their region; the region is the unit\'s own', async () => {
+    const res = (await createPost(ev({ method: 'POST', body: body({ cou_id: buId }), session: admin() }))) as unknown as CreateResult & { cou_id: string | null }
+    expect(res.region_id).toBe(regionId)
+    expect(res.cou_id).toBe(buId)
+    expect(res.version).toBe(1)
+    const audits = await t.client<{ payload: { cou_id: string | null; region_id: string | null } }[]>`
+      SELECT payload::jsonb AS payload FROM audit_event
+      WHERE event_type = 'rate-card-created' AND subject_id = ${res.id}::uuid
+    `
+    expect(audits[0]!.payload.cou_id).toBe(buId)
+    expect(audits[0]!.payload.region_id).toBe(regionId)
+
+    const list = (await listGet(ev({ method: 'GET', session: admin() }))) as unknown as {
+      rate_cards: { id: string; cou_id: string | null; cou_name: string | null; cou_code: string | null }[]
+    }
+    expect(list.rate_cards.find((c) => c.id === res.id)).toMatchObject({ cou_id: buId, cou_name: 'Delivery', cou_code: 'rc-bu' })
+  })
+
+  it('a region draft leaves the Business Unit\'s people on their own card', async () => {
+    const res = (await previewPost(previewEv(body({ region_id: regionId, effective: '[2027-01-01,2027-02-01)', lines: line('5.00') }), admin()))) as unknown as PreviewResult
+    expect(res.now_usd).toBeCloseTo(3 + 4 + 16, 6)
+    expect(res.new_usd).toBeCloseTo(5 + 5 + 16, 6)
+  })
+
+  it('overlap inside the Business Unit tier is refused; a unit card for a later period is v2', async () => {
+    await expect(createPost(ev({ method: 'POST', body: body({ cou_id: buId, effective: '[2026-11-15,2026-12-15)' }), session: admin() })))
+      .rejects.toMatchObject({ statusCode: 409 })
+    const next = (await createPost(ev({ method: 'POST', body: body({ cou_id: buId, effective: '[2026-12-01,2027-01-01)' }), session: admin() }))) as unknown as CreateResult
+    expect(next.version).toBe(2)
+  })
+
+  it('refuses a unit that is not a live Business Unit, another region\'s unit, or a region that is not the unit\'s', async () => {
+    await expect(createPost(ev({ method: 'POST', body: body({ cou_id: teamId }), session: admin() }))).rejects.toMatchObject({ statusCode: 404 })
+    await expect(createPost(ev({ method: 'POST', body: body({ cou_id: retiredBuId }), session: admin() }))).rejects.toMatchObject({ statusCode: 404 })
+    await expect(createPost(ev({ method: 'POST', body: body({ cou_id: otherBuId }), session: admin() }))).rejects.toMatchObject({ statusCode: 404 })
+    await expect(previewPost(previewEv(body({ cou_id: otherBuId }), admin()))).rejects.toMatchObject({ statusCode: 404 })
+    await expect(createPost(ev({ method: 'POST', body: body({ cou_id: otherBuId, region_id: regionId }), session: finops() })))
+      .rejects.toMatchObject({ statusCode: 400 })
+    const fromAdmin = (await createPost(ev({ method: 'POST', body: body({ cou_id: otherBuId }), session: finops() }))) as unknown as CreateResult
+    expect(fromAdmin.region_id).toBe(otherRegionId)
   })
 })

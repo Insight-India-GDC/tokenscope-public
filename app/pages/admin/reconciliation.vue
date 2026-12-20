@@ -13,6 +13,7 @@ import ProviderOrgDialog, {
 import ProviderEnterpriseDialog, {
   type EnterpriseEditTarget,
 } from '../../components/admin/ProviderEnterpriseDialog.vue'
+import OpenaiVerifyDialog from '../../components/admin/OpenaiVerifyDialog.vue'
 import BackfillDialog, {
   type BackfillTarget,
 } from '../../components/admin/BackfillDialog.vue'
@@ -21,13 +22,17 @@ import { useModalA11y } from '../../composables/useModalA11y'
 import { UI_TRIGGERABLE_WORKER_NAMES, UI_MONEY_WORKER_NAMES } from '#shared/workers/ui-triggerable'
 import { fmtInstant } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
+import { useServerClock } from '../../composables/useServerClock'
 import { useBusyAfterMount } from '../../composables/useBusyAfterMount'
+import { OPENAI_WORKSPACE_WORKER, openaiRunWindow } from '../../utils/openai-run-window'
 import { blankIfEmpty } from '#shared/admin/names'
-import { coverageBannerWords, providerName, reconciliationModeWords, runStatusWords } from '#shared/admin/provider-words'
+import type { OpenaiBillingPlan } from '#shared/admin/openai-billing-plan'
+import { coverageBannerWords, openaiBillingPlanWords, openaiModeWords, providerName, reconciliationModeWords, runStatusWords } from '#shared/admin/provider-words'
 import { workerLabel } from '#shared/workers/worker-labels'
 import { useAlertCounts } from '../../composables/useAlertCounts'
 
 const { timeZone: viewerZone } = useViewerZone()
+const { today: serverToday } = useServerClock()
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 const { session } = useSession()
@@ -159,10 +164,20 @@ const nothingNeedsAttention = computed(
 
 const TRIGGERABLE_WORKERS = UI_TRIGGERABLE_WORKER_NAMES
 const triggerWorker = ref<string>('identity-sync')
+const openaiStartDay = ref('')
+const openaiEndDay = ref('')
+const utcToday = computed(() => serverToday.value ?? new Date().toISOString().slice(0, 10))
+const lastClosedUtcDay = computed(() =>
+  new Date(Date.parse(utcToday.value) - 1).toISOString().slice(0, 10),
+)
+const runWindow = computed(() =>
+  openaiRunWindow(triggerWorker.value, openaiStartDay.value, openaiEndDay.value, utcToday.value),
+)
 const triggering = ref(false)
 async function runWorkerNow() {
-  if (triggering.value || !triggerWorker.value) return
+  if (triggering.value || !triggerWorker.value || runWindow.value.error) return
   const name = triggerWorker.value
+  const body = runWindow.value.body
   if (UI_MONEY_WORKER_NAMES.has(name)
     && !window.confirm(`Run "${workerTitle(name)}" now? It writes the reconciliation ledger. A run already in progress is a no-op.`)) {
     return
@@ -171,7 +186,7 @@ async function runWorkerNow() {
   try {
     const out = await $fetch<{ worker: string; duration_ms: number; result: unknown }>(
       `/api/v1/admin/workers/${name}/run`,
-      { method: 'POST' },
+      { method: 'POST', ...(body ? { body } : {}) },
     )
     flashToast('ok', `${workerTitle(out.worker)} completed in ${fmtDur(out.duration_ms)} — see the run below`)
   } catch (e: unknown) {
@@ -278,7 +293,7 @@ interface OrgRow {
 }
 interface EnterpriseRow {
   id: string
-  provider: 'anthropic' | 'github'
+  provider: EnterpriseEditTarget['provider']
   externalId: string
   displayName: string
   reconciliationMode: string
@@ -288,7 +303,9 @@ interface EnterpriseRow {
   includedAllowanceUsd: number | null
   overageAllocationPolicy: string
   githubAppId: string | null
-  credentialKind: 'github-pat' | 'github-app'
+  credentialKind: 'github-pat' | 'github-app' | 'openai-admin-key'
+  openaiBillingPlan: OpenaiBillingPlan | null
+  openaiUsageCoverage?: { lastPulledAt: string | null; latestDay: string | null } | null
   keyPresent: boolean
   orgCount: number
 }
@@ -323,10 +340,16 @@ interface EnterpriseCoverage {
   }
   orgs: CoverageOrgObservation[]
 }
-const { data: coverageData, error: coverageError, refresh: refreshCoverage } = useLazyFetch<{ coverage: EnterpriseCoverage[] } | null>(
+const { data: coverageData, error: coverageError, refresh: refreshCoverage } = useLazyFetch<{ coverage: EnterpriseCoverage[]; copilot_repository_naming?: { month: string; items_total: number; items_named: number; percent: number | null } } | null>(
   () => '/api/v1/admin/reconciliation/github/coverage',
   { server: false, default: () => null, immediate: isPlatformAdmin.value },
 )
+const repoNamingWords = computed(() => {
+  const n = coverageData.value?.copilot_repository_naming
+  if (!n) return null
+  if (n.percent === null) return 'No Copilot billing items last month'
+  return `GitHub named a repository on ${n.percent}% of Copilot billing items last month`
+})
 const coverageByEnterprise = computed(() => new Map(coverageData.value?.coverage.map((c) => [c.enterpriseId, c]) ?? []))
 function orgCoverage(o: OrgRow): CoverageOrgObservation | null {
   for (const c of coverageData.value?.coverage ?? []) {
@@ -457,12 +480,11 @@ function reasonLabel(reason: string | null): string {
 }
 
 const enterpriseOptions = computed<EnterpriseOption[]>(() =>
-  (entData.value?.enterprises ?? []).map((e) => ({
-    id: e.id,
-    provider: e.provider,
-    externalId: e.externalId,
-    displayName: e.displayName,
-  })),
+  (entData.value?.enterprises ?? []).flatMap((e) =>
+    e.provider === 'openai'
+      ? []
+      : [{ id: e.id, provider: e.provider, externalId: e.externalId, displayName: e.displayName }],
+  ),
 )
 
 function refreshProviders() {
@@ -485,6 +507,7 @@ const { toast, flashToast, dismissToast } = useResultToast()
 
 const entDialogOpen = ref(false)
 const entEditTarget = ref<EnterpriseEditTarget | null>(null)
+const openaiVerifyTarget = ref<{ id: string; displayName: string } | null>(null)
 function openCreateEnterprise() {
   entEditTarget.value = null
   entDialogOpen.value = true
@@ -502,6 +525,7 @@ function openEditEnterprise(e: EnterpriseRow) {
     includedAllowanceUsd: e.includedAllowanceUsd,
     overageAllocationPolicy: e.overageAllocationPolicy,
     githubAppId: e.githubAppId,
+    openaiBillingPlan: e.openaiBillingPlan,
   }
   entDialogOpen.value = true
 }
@@ -653,7 +677,7 @@ async function deleteOrg(o: OrgRow) {
 }
 
 type GithubVerdict =
-  | 'healthy' | 'no-teammate-match' | 'metrics-empty' | 'upstream-transient' | 'probe-error'
+  | 'healthy' | 'no-teammate-match' | 'metrics-empty' | 'billing-refused' | 'upstream-transient' | 'probe-error'
   | 'no-license-orgs' | 'auth-failed' | 'egress-blocked' | 'not-installed' | 'key-malformed' | 'no-credential'
 interface GithubStage { ok: boolean; reason?: string; count?: number; rosterMatched?: number; selfClaimed?: number; recordCount?: number; matchedRecords?: number; skipped?: boolean; hint?: string }
 interface CoverageStage {
@@ -672,7 +696,7 @@ interface GithubHealth {
   credentialKind: 'github-pat' | 'github-app'
   keyPresent: boolean
   probeDay: string
-  stages: { credential: GithubStage; appAuth?: GithubStage; licenses: GithubStage; metrics: GithubStage }
+  stages: { credential: GithubStage; appAuth?: GithubStage; licenses: GithubStage; metrics: GithubStage; billing?: GithubStage }
   verdict: GithubVerdict
   color: 'green' | 'amber' | 'red'
   coverage: CoverageStage
@@ -684,6 +708,7 @@ const VERDICT_LABEL: Record<GithubVerdict, string> = {
   'healthy': 'Healthy',
   'no-teammate-match': 'No teammate match',
   'metrics-empty': 'Metrics empty',
+  'billing-refused': 'Billing report refused',
   'upstream-transient': 'GitHub upstream error / rate-limited — retry later',
   'probe-error': 'Probe error — retry',
   'no-license-orgs': 'No license orgs onboarded',
@@ -978,6 +1003,7 @@ function openBackfillOrg(o: OrgRow) {
   }
 }
 function openBackfillEnterprise(e: EnterpriseRow) {
+  if (e.provider === 'openai') return
   backfillTarget.value = {
     targetKind: 'enterprise',
     targetId: e.id,
@@ -1065,19 +1091,50 @@ function onBackfillSaved() {
         </select>
         <button
           class="text-sm font-bold rounded-md px-3 py-1.5 bg-brand-harmony text-white disabled:opacity-50"
-          :disabled="triggering"
+          :disabled="triggering || !!runWindow.error"
           data-testid="admin-recon-trigger-run"
           @click="runWorkerNow()"
         >
           {{ triggering ? 'Running…' : 'Run now' }}
         </button>
         <span class="text-xs text-carbon-3">Starts the selected worker now. If it is already running, nothing new starts.</span>
+        <div v-if="triggerWorker === OPENAI_WORKSPACE_WORKER" class="basis-full flex flex-wrap items-end gap-2">
+          <label for="openai-worker-start-day" class="text-xs font-semibold text-carbon">
+            From (UTC)
+            <input
+              id="openai-worker-start-day"
+              v-model="openaiStartDay"
+              type="date"
+              :max="lastClosedUtcDay"
+              aria-describedby="openai-worker-date-note"
+              :aria-invalid="!!runWindow.error"
+              class="mt-1 block rounded-md border border-calm bg-white px-2 py-1.5 text-sm"
+              data-testid="admin-recon-openai-start-day"
+            >
+          </label>
+          <label for="openai-worker-end-day" class="text-xs font-semibold text-carbon">
+            To (UTC)
+            <input
+              id="openai-worker-end-day"
+              v-model="openaiEndDay"
+              type="date"
+              :max="lastClosedUtcDay"
+              aria-describedby="openai-worker-date-note"
+              :aria-invalid="!!runWindow.error"
+              class="mt-1 block rounded-md border border-calm bg-white px-2 py-1.5 text-sm"
+              data-testid="admin-recon-openai-end-day"
+            >
+          </label>
+          <p id="openai-worker-date-note" class="pb-1 text-xs" :class="runWindow.error ? 'text-rag-red' : 'text-carbon-3'" aria-live="polite">
+            {{ runWindow.error ?? 'Choose up to seven closed UTC days, or leave blank for the latest four.' }}
+          </p>
+        </div>
       </div>
 
       <div class="flex flex-wrap gap-3 mb-4">
         <select v-model="runWorker" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-run-worker">
           <option value="">All workers</option>
-          <option v-for="w in ['reconciliation-sync', 'identity-sync', 'reconciliation', 'reconciliation-gap', 'connector-health']" :key="w" :value="w">{{ workerTitle(w) }}</option>
+          <option v-for="w in ['reconciliation-sync', OPENAI_WORKSPACE_WORKER, 'identity-sync', 'reconciliation', 'reconciliation-gap', 'connector-health']" :key="w" :value="w">{{ workerTitle(w) }}</option>
         </select>
         <select v-model="runStatus" class="text-sm border border-calm rounded-md px-3 py-1.5 bg-white" data-testid="admin-recon-run-status">
           <option value="">Any status</option>
@@ -1267,10 +1324,18 @@ function onBackfillSaved() {
         </div>
       </div>
 
+      <p
+        v-if="isPlatformAdmin && coverageBanner.hasAnyGithubEnterprise && repoNamingWords"
+        class="mb-4 text-xs text-carbon-3"
+        data-testid="admin-recon-copilot-repo-naming"
+      >
+        {{ repoNamingWords }}.
+      </p>
+
       <template v-if="isPlatformAdmin">
       <div class="flex items-baseline justify-between mb-2">
         <h2 id="enterprises" class="text-sm font-bold text-carbon scroll-mt-20">Enterprises</h2>
-        <span class="text-[11px] text-carbon-3">Each one holds the key TokenScope reads that provider's bill with</span>
+        <span class="text-[11px] text-carbon-3">Manage provider connections and credentials</span>
       </div>
       <UiFetchErrorBanner :error="entError" label="provider enterprises" @retry="refreshEnterprises()" />
       <UiCard class="mb-6">
@@ -1308,13 +1373,31 @@ function onBackfillSaved() {
                     >App</UiBadge>
                   </div>
                 </td>
-                <td class="py-2 pr-3 text-xs">{{ reconciliationModeWords(e.reconciliationMode) }}</td>
-                <td class="py-2 pr-3">
-                  <UiBadge :kind="e.keyPresent ? 'rag-green' : 'rag-red'">{{ e.keyPresent ? '✓' : '✗' }}</UiBadge>
+                <td class="py-2 pr-3 text-xs">
+                  <template v-if="e.provider === 'openai'">
+                    {{ openaiModeWords(e.reconciliationMode) }}
+                    <div class="text-carbon-3" :data-testid="`admin-recon-ent-plan-${e.id}`">
+                      {{ openaiBillingPlanWords(e.openaiBillingPlan ?? 'unconfirmed') }}
+                    </div>
+                  </template>
+                  <template v-else>{{ reconciliationModeWords(e.reconciliationMode) }}</template>
                 </td>
-                <td class="py-2 pr-3 font-mono text-xs">{{ e.orgCount }}</td>
+                <td class="py-2 pr-3">
+                  <UiBadge v-if="e.provider === 'openai'" kind="neutral">{{ e.keyPresent ? 'Key available' : 'Key pending' }}</UiBadge>
+                  <UiBadge v-else :kind="e.keyPresent ? 'rag-green' : 'rag-red'">{{ e.keyPresent ? '✓' : '✗' }}</UiBadge>
+                </td>
+                <td class="py-2 pr-3 font-mono text-xs">{{ e.provider === 'openai' ? 'Not applicable' : e.orgCount }}</td>
                 <td v-if="isPlatformAdmin" class="py-2 pr-3" :data-testid="`admin-recon-ent-coverage-${e.id}`">
-                  <span v-if="e.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only (org installations are a GitHub App concept).">Not applicable</span>
+                  <template v-if="e.provider === 'openai'">
+                    <template v-if="e.openaiUsageCoverage?.latestDay">
+                      <div class="text-xs text-carbon">Latest closed day {{ e.openaiUsageCoverage.latestDay }}</div>
+                      <div v-if="e.openaiUsageCoverage.lastPulledAt" class="text-[11px] text-carbon-3">
+                        Last successful pull {{ fmtTs(e.openaiUsageCoverage.lastPulledAt) }}
+                      </div>
+                    </template>
+                    <UiBadge v-else kind="neutral">Usage coverage pending</UiBadge>
+                  </template>
+                  <span v-else-if="e.provider !== 'github'" class="text-carbon-3 italic text-xs" title="Coverage detection is GitHub-only (org installations are a GitHub App concept).">Not applicable</span>
                   <template v-else>
                     <div class="flex items-center gap-1.5">
                       <UiBadge
@@ -1360,7 +1443,7 @@ function onBackfillSaved() {
                         role="menuitem"
                         class="px-3 py-1.5 text-left hover:bg-calm-2/40 disabled:opacity-50"
                         :disabled="discoveringOrgs.has(e.id)"
-                        :title="discoverTitle(e.credentialKind)"
+                        :title="discoverTitle(e.githubAppId ? 'github-app' : 'github-pat')"
                         :data-testid="`admin-recon-ent-discover-${e.id}`"
                         @click="closeMenu($event); discoverOrgs(e)"
                       >{{ discoveringOrgs.has(e.id) ? 'Discovering…' : 'Discover Copilot orgs' }}</button>
@@ -1374,6 +1457,14 @@ function onBackfillSaved() {
                         :data-testid="`admin-recon-ent-verify-${e.id}`"
                         @click="closeMenu($event); verifyEnterprise(e)"
                       >{{ verifying.has(e.id) ? 'Verifying…' : 'Verify' }}</button>
+                      <button
+                        v-if="isPlatformAdmin && e.provider === 'openai'"
+                        type="button"
+                        role="menuitem"
+                        class="px-3 py-1.5 text-left hover:bg-calm-2/40"
+                        :data-testid="`admin-recon-ent-verify-${e.id}`"
+                        @click="closeMenu($event); openaiVerifyTarget = { id: e.id, displayName: e.displayName }"
+                      >Verify</button>
                       <button
                         v-if="isPlatformAdmin && e.provider === 'github' && e.reconciliationMode === 'reconciled'"
                         type="button"
@@ -1417,7 +1508,7 @@ function onBackfillSaved() {
         </div>
         <div v-else-if="!entError" class="py-6 text-center" data-testid="admin-recon-ent-empty">
           <div class="text-sm font-bold text-carbon">No enterprises registered</div>
-          <p class="text-xs text-carbon-2 mt-1">Register a GitHub or Anthropic enterprise to hold its billing credential.</p>
+          <p class="text-xs text-carbon-2 mt-1">Register a GitHub or Anthropic enterprise or an OpenAI workspace.</p>
           <UiButton v-if="isPlatformAdmin" kind="secondary" size="sm" class="mt-3" data-testid="admin-recon-ent-empty-add" @click="openCreateEnterprise">
             + Add enterprise
           </UiButton>
@@ -1629,6 +1720,11 @@ function onBackfillSaved() {
       @close="backfillTarget = null"
       @saved="onBackfillSaved"
     />
+    <OpenaiVerifyDialog
+      v-if="openaiVerifyTarget"
+      :target="openaiVerifyTarget"
+      @close="openaiVerifyTarget = null"
+    />
 
     <div
       v-if="verifyResult"
@@ -1715,6 +1811,28 @@ function onBackfillSaved() {
                 <span v-else-if="!verifyResult.stages.metrics.recordCount" class="text-brand-hunger font-bold">→ EMPTY</span>
               </span>
               <span v-else class="text-brand-hunger">— {{ stageReason(verifyResult.stages.metrics.reason) }}</span>
+            </div>
+          </li>
+          <li v-if="verifyResult.stages.billing" class="flex items-start gap-2" data-testid="admin-recon-verify-billing">
+            <UiBadge :kind="verifyResult.stages.billing.ok ? 'rag-green' : 'rag-red'">
+              {{ verifyResult.stages.billing.ok ? '✓' : '✗' }}
+            </UiBadge>
+            <div>
+              <span class="font-bold text-carbon">billing report</span>
+              <span v-if="verifyResult.stages.billing.ok" class="text-carbon-2">
+                — ok
+              </span>
+              <span v-else class="text-brand-hunger">
+                — {{ stageReason(verifyResult.stages.billing.reason) }}
+              </span>
+              <p
+                v-if="verifyResult.stages.billing.reason === 'auth-failed' || verifyResult.stages.billing.reason === 'not-installed'"
+                class="mt-1 rounded-md bg-brand-harmony-sheer border-l-2 border-brand-harmony px-2 py-1 text-[11px] text-carbon-2"
+              >
+                {{ verifyResult.credentialKind === 'github-app'
+                  ? 'Pooled Copilot billing needs the enterprise permission “Enterprise billing: read” on the GitHub App, accepted on its enterprise installation.'
+                  : 'Pooled Copilot billing needs a classic PAT with manage_billing:enterprise.' }}
+              </p>
             </div>
           </li>
           <li class="flex items-start gap-2" data-testid="admin-recon-verify-coverage">

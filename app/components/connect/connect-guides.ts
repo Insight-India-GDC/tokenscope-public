@@ -547,7 +547,116 @@ function copilotGuide(c: ConnectConfig): Guide {
   }
 }
 
+function codexGuide(c: ConnectConfig): Guide {
+  const marketplaceAdd = `codex plugin marketplace add ${c.marketplaceSource}${c.marketplaceRef ? ` --ref ${c.marketplaceRef}` : ''}`
+  const origin = c.origin
+  const askAdmin: Paragraph = ['This deployment has no server address set. Ask your administrator.']
+  const steps: StepBody[] = [
+    {
+      label: 'Add the plugin marketplace',
+      badge: 'In a terminal',
+      intro: ['Run in your terminal, not inside Codex:'],
+      commands: [marketplaceAdd],
+      details: [
+        [
+          'Adds ',
+          { code: c.marketplaceSource },
+          ' as a plugin marketplace. Git needs access to that repository.',
+        ],
+      ],
+    },
+    {
+      label: 'Install the plugin',
+      badge: 'In a terminal',
+      intro: ['Run:'],
+      commands: [`codex plugin add ${c.codexPlugin}@${c.marketplaceName}`],
+    },
+    {
+      label: 'Register this server',
+      badge: 'In a terminal',
+      intro: c.mcpUrl ? ['Run:'] : askAdmin,
+      ...(c.mcpUrl ? { commands: [`codex mcp add tokenscope --url ${c.mcpUrl}`, 'codex mcp login tokenscope'] } : {}),
+      details: [['The first command tells Codex which TokenScope server to use (the plugin carries no server address). The second signs you in to it in your browser.']],
+    },
+    {
+      label: 'Sign in and enrol this device',
+      badge: 'In Codex',
+      intro: origin
+        ? ['Start Codex and run the setup skill. It signs you in, enrols this device and prints one activation command:']
+        : askAdmin,
+      ...(origin ? { commands: [`$tokenscope-codex-setup ${origin}`] } : {}),
+    },
+    {
+      label: 'Activate and approve the hooks',
+      badge: 'In a terminal',
+      intro: [
+        'Quit every Codex window (CLI, IDE and desktop app), then run the activation command setup printed. Start Codex again and approve the four TokenScope hooks when Codex asks.',
+      ],
+      details: [
+        [
+          'The hooks send each conversation’s usage to TokenScope. Codex runs them only after you approve them, and asks again whenever they change.',
+        ],
+      ],
+    },
+    {
+      label: 'Check it works',
+      badge: 'In Codex',
+      intro: ['Run:'],
+      commands: ['$tokenscope-codex-status'],
+      notes: [
+        [
+          { strong: 'All four hooks trusted and the device enrolled' },
+          ' means it is set up. To confirm usage arrives, have a short conversation in a tagged repo, then check it shows in My usage.',
+        ],
+      ],
+    },
+  ]
+  return {
+    testid: 'connect-codex',
+    cmdTestidPrefix: 'codex-install-cmd',
+    icon: 'simple-icons:openai',
+    name: 'OpenAI Codex',
+    accent: '#0b7a5f',
+    lead: ['Some steps run in a terminal and some inside Codex. Each step says where.'],
+    prerequisites: [
+      'Node.js 24, the Codex CLI, and git signed in to GitHub with access to ',
+      { code: c.marketplaceSource },
+      ' (for example with ',
+      { code: 'gh auth login' },
+      '). Linux and macOS only: Windows is not supported yet.',
+    ],
+    steps: numbered(steps),
+    troubleshooting: [
+      [
+        { strong: 'Adding the marketplace says access denied or not found:' },
+        ' git is not signed in to GitHub, or your account can’t see ',
+        { code: c.marketplaceSource },
+        '. Run ',
+        { code: 'gh auth login' },
+        ', check you can open that repository in a browser, then run step 1 again.',
+      ],
+      [
+        { strong: 'Status says a hook is not trusted:' },
+        ' quit every Codex window, start Codex again and approve the four TokenScope hooks. Codex asks again whenever they change.',
+      ],
+      [
+        { strong: 'To update the plugin:' },
+        ' run ',
+        { code: `codex plugin marketplace upgrade ${c.marketplaceName}` },
+        ' and step 2 again, then run setup again. If it prints an activation command, repeat step 5.',
+      ],
+      [
+        { strong: 'Status isn’t green:' },
+        ' check you ran the activation command with every Codex window closed, then restarted Codex. Still not green? Run ',
+        { code: origin ? `$tokenscope-codex-setup ${origin}` : '$tokenscope-codex-setup' },
+        ' again.',
+      ],
+    ],
+  }
+}
+
 export function buildGuide(kind: ConnectGuideKind, config: ConnectConfig): Guide {
   if (kind === 'claude-desktop') return desktopGuide(config)
+  if (kind === 'codex') return codexGuide(config)
   return kind === 'claude-cli' ? claudeGuide(config) : copilotGuide(config)
 }

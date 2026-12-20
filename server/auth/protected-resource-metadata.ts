@@ -1,7 +1,7 @@
-// why(provider): RFC 9728 requires the path at the origin root, so this lives under server/routes, not server/api.
+// why(provider): RFC 9728 metadata for the two routes under server/routes/.well-known/oauth-protected-resource; a helper, kept out of server/routes so Nitro does not serve it as a route.
 import { setResponseHeaders, type H3Event } from 'h3'
-import { OAUTH_SCOPES } from '../../../auth/oauth'
-import { getPublicRequestURL } from '../../../utils/public-url'
+import { OAUTH_SCOPES } from './oauth'
+import { getPublicRequestURL } from '../utils/public-url'
 
 export function handleProtectedResourceMetadata(event: H3Event) {
   const origin = getPublicRequestURL(event).origin

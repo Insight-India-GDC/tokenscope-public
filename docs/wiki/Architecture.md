@@ -12,7 +12,7 @@ The domain topology, restated for the engineering wiki. The hierarchy is **teamm
 and spend is attributed per record.
 
 - **Teammate** — the human (Entra identity); who incurred the spend.
-- **Instance** — a device/enrolment: ONE per machine or container, minted once
+- **Instance** — a device/enrolment: one per host in practice (see below), minted once
   by the MCP `provision_emit` tool (run by the `tokenscope-setup` prompt).
   Identified by the OTel wire attribute `tokenscope.instance_id` and stored as
   `instance_attestation.instance_id`. The stored enrolment binds it to a
@@ -39,6 +39,48 @@ and spend is attributed per record.
   cost is the span total, and the rate card only *slices* that total across the
   token-type rows. The card sets the amount solely as a fallback when the
   provider sent none, which in practice is rare. See [Data Flow §4](Data-Flow.md#4-how-money-is-valued--and-the-rate-cards-real-job).
+
+### Roles, relationships and org structure
+
+Roles (Admin, Manager, Developer, and the retired ones kept for old rows) are
+listed in [Authentication & Security](Authentication-and-Security.md), with
+`shared/auth/roles.ts` (`roleLabel`) owning the display strings. The in-app
+**Roles & terms** glossary (`/admin/help`) restates them for end users. These
+look like roles but are relationships or assignments, and change nobody's role:
+
+- **Business Unit owner** (`cou_owner`): sees a Business Unit's spend and
+  budget. A plain Developer can be one. A person owns at most one Business
+  Unit and is placed in the unit they own; an owner sitting on the region
+  default is a placement failure to fix.
+- **Region leader** (`region_leader`): a placement anchor (a region SVP or a
+  shared-function head) used to derive, through the Entra manager chain, which
+  Business Unit an unplaced teammate rolls up to. Confers no admin rights.
+- **Project manager (PM)**: a per-project assignment (budget and membership).
+- **Manager chain**: the Entra manager-of-manager walk; an input to placement
+  only. There is no "region owner": the spend holder is the Business Unit
+  owner, the placement anchor the region leader.
+- **Report access grant** (`report_access_grant`, mig 0129): a per-teammate,
+  revocable, optionally expiring reporting permission (`operational` or
+  `finance`), administered at Admin → Policies → Report access.
+
+Org structure: an **org unit** is any tree node; a **cost-owning unit** is the
+internal name for a spend-holding node, which users see as a **Business Unit**
+(`BU_LABEL` in `shared/reports/vocabulary.ts`), and projects bill to the
+nearest one. A **cost-centre code** is an optional finance tag on a Business
+Unit, unused today, and never a synonym for it. Each region has a **default
+Business Unit** (`code = 'default'`, shown as e.g. "APAC (default)"). It
+collects people nothing else places, so admin shows "N of M do not belong
+here" against it, and a report over it says so rather than presenting its
+total as settled. **Unassigned** (global) and **Unplaced** (per region) are
+different scopes. A name in a parent unit's roster proves nothing about
+placement (subtree queries), and "(yours)" in the picker means a `cou_owner`
+grant, not placement.
+
+The instance is per host in practice, not per container: the enrolment is
+written to `~/.claude/settings.json`, so every container sharing that home
+directory emits the same `tokenscope.instance_id` (seen in the 2026-06-05
+dogfood incident). The table was named `session_attestation` until migration
+0019 renamed it `instance_attestation`.
 
 ## Logical architecture
 

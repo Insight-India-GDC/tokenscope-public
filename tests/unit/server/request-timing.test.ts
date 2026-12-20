@@ -10,6 +10,7 @@ import {
   noteTiming,
   nextReadLabel,
   recordReadTiming,
+  recordWaveTiming,
 } from '../../../server/observability/request-timing'
 import { withReportCache, resetReportCache } from '../../../server/reporting/report-cache'
 
@@ -251,6 +252,35 @@ describe('read labels and timings: which read of a batch took the time (issue 76
       recordReadTiming('u-wave1-1', Number.NaN)
     })
     expect(store.reads).toBeUndefined()
+  })
+
+  it('writes each batched wave after the reads: its wall time, its SQL time and how many reads it carried', async () => {
+    const { event, headers } = fakeEvent()
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      recordReadTiming('u-wave1-1', 12.34)
+      recordWaveTiming(80.04, 61.26, 3)
+      recordWaveTiming(5, 4, 1)
+      recordWaveTiming(Number.NaN, 1, 1)
+      recordWaveTiming(1, 1, 1.5)
+      writeServerTiming(event)
+    })
+    expect(timing(headers)).toMatch(/, rd-u-wave1-1;dur=12\.3, wv-1;dur=80\.0;desc="sql 61\.3 n3", wv-2;dur=5\.0;desc="sql 4\.0 n1"$/)
+  })
+
+  it('adds a read\'s result size, and a wave\'s parse time and size, when they were measured', async () => {
+    const { event, headers } = fakeEvent()
+    const store = createRequestTimingStore()
+    await requestTimingStorage.run(store, async () => {
+      recordReadTiming('u-wave1-1', 12.34, 2048)
+      recordReadTiming('u-wave1-2', 1, Number.NaN)
+      recordWaveTiming(80.04, 61.26, 2, { parseMs: 3.21, bytes: 153_600 })
+      recordWaveTiming(5, 4, 1, { parseMs: Number.NaN, bytes: 1 })
+      writeServerTiming(event)
+    })
+    expect(timing(headers)).toMatch(
+      /, rd-u-wave1-1;dur=12\.3;desc="kb 2\.0", rd-u-wave1-2;dur=1\.0, wv-1;dur=80\.0;desc="sql 61\.3 parse 3\.2 kb 150\.0 n2", wv-2;dur=5\.0;desc="sql 4\.0 n1"$/,
+    )
   })
 
   it('with no store there is no label and nothing is recorded', () => {

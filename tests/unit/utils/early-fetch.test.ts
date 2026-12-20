@@ -9,6 +9,7 @@ import {
   USAGE_READS,
   USAGE_WINDOW_READS,
   LAYOUTLESS_PATHS,
+  SHARED_TAKE_MS,
   dropEarlyFetches,
   earlyFetch,
   earlyKey,
@@ -216,5 +217,46 @@ describe('every early read matches the call that takes it', () => {
 
   it('a read two components share joins the request in flight', () => {
     expect(read('app/composables/useAlertCounts.ts')).toContain("dedupe: 'defer'")
+  })
+})
+
+describe('the Microsoft 365 reads', () => {
+  const urls = (path: string, search?: string) =>
+    earlyReadsFor(path, true, { search, features: ['m365-copilot'] }).map((r) => r.url)
+
+  it('start early on Home and My usage only where the organisation has it', () => {
+    expect(urls('/')).toEqual(expect.arrayContaining(['/api/v1/m365/summary', '/api/v1/me/m365']))
+    expect(urls('/usage')).toEqual(expect.arrayContaining(['/api/v1/me/m365', '/api/v1/me/m365/balance']))
+    for (const path of ['/', '/usage']) {
+      expect(earlyReadsFor(path, true, { features: [] }).some((r) => r.url.includes('m365'))).toBe(false)
+    }
+  })
+
+  it('gives one early answer to each of the two cards that ask for the same read, then asks afresh', async () => {
+    resetEarlyFetches()
+    const fetcher = vi.fn().mockResolvedValue({ n: 1 })
+    const again = vi.fn().mockResolvedValue({ n: 2 })
+    vi.stubGlobal('$fetch', again)
+    startEarlyFetches(
+      earlyReadsFor('/usage', true, { features: ['m365-copilot'] }).filter((r) => r.url === '/api/v1/me/m365'),
+      fetcher,
+    )
+    await expect(earlyFetch('/api/v1/me/m365', { query: { month: undefined } })).resolves.toEqual({ n: 1 })
+    await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 1 })
+    await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 2 })
+    expect(fetcher).toHaveBeenCalledTimes(1)
+    vi.unstubAllGlobals()
+  })
+
+  it('does not hand the second answer to a caller that comes later', async () => {
+    resetEarlyFetches()
+    vi.useFakeTimers()
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ n: 2 }))
+    startEarlyFetches([{ url: '/api/v1/me/m365', takers: 2 }], vi.fn().mockResolvedValue({ n: 1 }))
+    await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 1 })
+    vi.advanceTimersByTime(SHARED_TAKE_MS + 1)
+    await expect(earlyFetch('/api/v1/me/m365')).resolves.toEqual({ n: 2 })
+    vi.useRealTimers()
+    vi.unstubAllGlobals()
   })
 })

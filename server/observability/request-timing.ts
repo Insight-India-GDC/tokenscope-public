@@ -8,8 +8,9 @@ export interface RequestTimingStore {
   startedAt: number
   phases?: { name: string; ms: number; stmts: number }[]
   notes?: { name: string; label: string }[]
-  reads?: { label: string; ms: number }[]
+  reads?: { label: string; ms: number; bytes?: number }[]
   readCounters?: Map<string, number>
+  waves?: { ms: number; sqlMs: number; reads: number; parseMs?: number; bytes?: number }[]
 }
 
 export const requestTimingStorage = new AsyncLocalStorage<RequestTimingStore>()
@@ -52,10 +53,33 @@ export function nextReadLabel(phase: string | undefined = currentPhaseName()): s
   return `${phase}-${k}`
 }
 
-export function recordReadTiming(label: string, ms: number): void {
+export function recordReadTiming(label: string, ms: number, bytes?: number): void {
   const store = requestTimingStorage.getStore()
   if (!store || !/^[a-z0-9-]+$/.test(label) || !Number.isFinite(ms)) return
-  ;(store.reads ??= []).push({ label, ms: Math.max(0, ms) })
+  const read: { label: string; ms: number; bytes?: number } = { label, ms: Math.max(0, ms) }
+  if (bytes !== undefined && Number.isFinite(bytes)) read.bytes = Math.max(0, bytes)
+  ;(store.reads ??= []).push(read)
+}
+
+// why(perf): a batched wave's wall time beside its SQL time (first to last in-query clock) shows what the reads don't: the server parsing and planning the statement, waiting for the connection, sending the result and parsing it here. The result's size and the time to parse it here split the last two from the rest.
+export function recordWaveTiming(
+  ms: number,
+  sqlMs: number,
+  reads: number,
+  result?: { parseMs: number; bytes: number },
+): void {
+  const store = requestTimingStorage.getStore()
+  if (!store || !Number.isFinite(ms) || !Number.isFinite(sqlMs) || !Number.isInteger(reads)) return
+  const wave: { ms: number; sqlMs: number; reads: number; parseMs?: number; bytes?: number } = {
+    ms: Math.max(0, ms),
+    sqlMs: Math.max(0, sqlMs),
+    reads,
+  }
+  if (result && Number.isFinite(result.parseMs) && Number.isFinite(result.bytes)) {
+    wave.parseMs = Math.max(0, result.parseMs)
+    wave.bytes = Math.max(0, result.bytes)
+  }
+  ;(store.waves ??= []).push(wave)
 }
 
 type AnyFn = (...args: unknown[]) => unknown
@@ -165,7 +189,12 @@ export function writeServerTiming(event: H3Event): void {
   for (const n of store.notes ?? []) {
     appendServerTiming(event, `${n.name};desc="${n.label}"`)
   }
+  const kb = (bytes: number) => (bytes / 1024).toFixed(1)
   for (const r of store.reads ?? []) {
-    appendServerTiming(event, `rd-${r.label};dur=${r.ms.toFixed(1)}`)
+    appendServerTiming(event, `rd-${r.label};dur=${r.ms.toFixed(1)}${r.bytes === undefined ? '' : `;desc="kb ${kb(r.bytes)}"`}`)
   }
+  ;(store.waves ?? []).forEach((w, i) => {
+    const result = w.parseMs === undefined || w.bytes === undefined ? '' : ` parse ${w.parseMs.toFixed(1)} kb ${kb(w.bytes)}`
+    appendServerTiming(event, `wv-${i + 1};dur=${w.ms.toFixed(1)};desc="sql ${w.sqlMs.toFixed(1)}${result} n${w.reads}"`)
+  })
 }

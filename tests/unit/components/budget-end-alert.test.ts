@@ -39,29 +39,31 @@ describe('the budget end alert', () => {
     expect(w.get('[data-testid="budget-end-body"]').text()).toContain('From 1 Jan, usage on Harbour Portal will show as "no budget set"')
     expect(w.get('[data-testid="budget-end-body"]').text()).toContain('The project itself runs to 31 Mar 2027.')
     const source = w.get('[data-testid="budget-end-source"]').text()
-    expect(source).toContain("Renewing keeps the last budget's monthly rate")
-    expect(source).toContain("Suggested from this project's own spend in the last three settled months ($1,870 a month on average).")
+    expect(source).toContain("Renewing keeps the last budget's monthly amount")
+    expect(source).toContain('For comparison, this project spent $1,870 a month on average in the last three settled months. Budgets report, they block nothing.')
+    expect(source).not.toContain('Suggested from')
+    expect(source).toContain('One-off top-ups are not carried over.')
   })
 
   it('shows the months there are when fewer than three have settled, and no line when there are none', () => {
     const one = mountAlert(alert({ renewal: { ...renewal, recent: { months: 2, average_usd: '900.00' } } }))
-    expect(one.w.get('[data-testid="budget-end-source"]').text()).toContain('in the last 2 settled months ($900 a month on average)')
+    expect(one.w.get('[data-testid="budget-end-source"]').text()).toContain('$900 a month on average in the last 2 settled months.')
     const single = mountAlert(alert({ renewal: { ...renewal, recent: { months: 1, average_usd: '900.00' } } }))
     expect(single.w.get('[data-testid="budget-end-source"]').text()).toContain('in the last settled month')
     const none = mountAlert(alert({ renewal: { ...renewal, recent: null } }))
     const text = none.w.get('[data-testid="budget-end-source"]').text()
-    expect(text).not.toContain('Suggested from')
-    expect(text).toContain("Renewing keeps the last budget's monthly rate")
+    expect(text).not.toContain('For comparison')
+    expect(text).toContain("Renewing keeps the last budget's monthly amount")
   })
 
-  it('Renew sends the period total at the exact stored bounds, not midnights made from days', async () => {
+  it('Renew sends the monthly amount at the exact stored bounds, not midnights made from days', async () => {
     const { w, fetch } = mountAlert()
     expect(w.get('[data-testid="budget-end-renew"]').text()).toBe('Renew: Jan to Mar at $2,000 a month ($6,000 in all)')
     await w.get('[data-testid="budget-end-renew"]').trigger('click')
     await flushPromises()
     expect(fetch).toHaveBeenCalledWith('/api/v1/allocations', {
       method: 'POST',
-      body: { project_id: PROJECT, budget_usd: '6000.00', effective: '[2027-01-01T00:00:00.000000Z,2027-03-31T12:00:00.000000Z)' },
+      body: { project_id: PROJECT, budget_usd: '2000.00', effective: '[2027-01-01T00:00:00.000000Z,2027-03-31T12:00:00.000000Z)' },
     })
     expect(w.emitted('changed')).toHaveLength(1)
   })
@@ -70,7 +72,7 @@ describe('the budget end alert', () => {
     const { w, fetch } = mountAlert()
     expect(w.find('[data-testid="budget-end-form"]').exists()).toBe(false)
     await w.get('[data-testid="budget-end-set"]').trigger('click')
-    expect((w.get('[data-testid="budget-end-amount"]').element as HTMLInputElement).value).toBe('6000.00')
+    expect((w.get('[data-testid="budget-end-amount"]').element as HTMLInputElement).value).toBe('2000.00')
     expect((w.get('[data-testid="budget-end-until"]').element as HTMLInputElement).value).toBe('2027-04-01')
     await w.get('[data-testid="budget-end-amount"]').setValue('1500')
     await w.get('[data-testid="budget-end-until"]').setValue('2027-03-01')
@@ -121,6 +123,17 @@ describe('the budget end alert', () => {
     expect(w.emitted('changed')).toHaveLength(1)
   })
 
+  it('with nothing to renew (a $0 budget) keeps the alert and It is meant to end, and offers no Renew or form', async () => {
+    const { w, fetch } = mountAlert(alert({ renewal: null }))
+    expect(w.get('[data-testid="budget-end-title"]').text()).toContain('This budget ends on 31 Dec (UTC) and nothing follows it.')
+    expect(w.find('[data-testid="budget-end-renew"]').exists()).toBe(false)
+    expect(w.find('[data-testid="budget-end-set"]').exists()).toBe(false)
+    expect(w.get('[data-testid="budget-end-source"]').text()).toBe('The last budget has no amount a month to renew. Set a new budget under Manage, or say it is meant to end. Budgets report, they block nothing.')
+    await w.get('[data-testid="budget-end-meant"]').trigger('click')
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledWith(`/api/v1/projects/${PROJECT}/budget-end-ack`, { method: 'POST', body: { budget_end_day: '2026-12-31' } })
+  })
+
   it('shows a refusal from the server and does not reload on a confirmed rejection', async () => {
     const refused = Object.assign(new Error('no'), { statusCode: 403, data: { data: { detail: 'Only this project\'s managers or an admin can do this.' } } })
     const { w } = mountAlert(alert(), vi.fn().mockRejectedValue(refused))
@@ -136,6 +149,22 @@ describe('the budget end alert', () => {
     expect(w.get('[data-testid="budget-end-body"]').text()).toContain('Since 1 Jan, usage on Harbour Portal shows as')
   })
 
+  it('for a project with no end date, says so, labels the renewal for the next month and sends it at its bounds', async () => {
+    const nextMonth = { ...renewal, monthly_usd: '1000.00', total_usd: '1000.00', months: 1, until: '2027-02-01T00:00:00.000000Z', last_day: '2027-01-31', recent: null }
+    const { w, fetch } = mountAlert(alert({ project_last_day: null, renewal: nextMonth }))
+    expect(w.get('[data-testid="budget-end-title"]').text()).toContain('This budget ends on 31 Dec (UTC) and nothing follows it.')
+    const body = w.get('[data-testid="budget-end-body"]').text()
+    expect(body).toContain('The project has no end date.')
+    expect(body).not.toContain('runs to')
+    expect(w.get('[data-testid="budget-end-source"]').text()).toContain("Renewing keeps the last budget's monthly amount for as long again as the last budget")
+    expect(w.get('[data-testid="budget-end-renew"]').text()).toBe('Renew: Jan at $1,000 a month ($1,000 in all)')
+    await w.get('[data-testid="budget-end-renew"]').trigger('click')
+    await flushPromises()
+    expect(fetch).toHaveBeenCalledWith('/api/v1/allocations', {
+      method: 'POST',
+      body: { project_id: PROJECT, budget_usd: '1000.00', effective: '[2027-01-01T00:00:00.000000Z,2027-02-01T00:00:00.000000Z)' },
+    })
+  })
 })
 
 describe('the getting started strip', () => {
@@ -173,5 +202,15 @@ describe('the getting started strip', () => {
     const w = mount(GettingStarted, { props: { strip: withoutBudget, projectName: 'Harbour Portal' }, global: { stubs: STUBS } })
     await w.get('[data-testid="getting-started-set-budget"]').trigger('click')
     expect(w.emitted('open-budget')).toHaveLength(1)
+  })
+})
+
+describe('the budget end alert form and style', () => {
+  it('asks for an amount a month, filled with the monthly amount Renew would set, on the amber attention style', async () => {
+    const { w } = mountAlert()
+    expect(w.get('[data-testid="budget-end-alert"]').classes()).toEqual(expect.arrayContaining(['bg-rag-amber/10', 'border-rag-amber/40']))
+    await w.get('[data-testid="budget-end-set"]').trigger('click')
+    expect(w.get('[data-testid="budget-end-form"]').text()).toContain('Amount a month (USD)')
+    expect((w.get('[data-testid="budget-end-amount"]').element as HTMLInputElement).value).toBe('2000.00')
   })
 })

@@ -82,6 +82,38 @@ describe.skipIf(POSIX_ONLY)('mapUsageEvent', () => {
     expect(usageRequestId({}, undefined)).toBeNull()
   })
 
+  it('constructs the documented usage envelope from a typed event', () => {
+    const privateValue = 'private content fixture'
+    const r = mapUsageEvent(
+      usage(
+        { command: privateValue, prompt: privateValue, toolResult: privateValue },
+        { cwd: privateValue, attributes: { 'user.email': privateValue } },
+      ),
+      SID,
+    ) as Rec
+    const [batch] = buildBatches([{ r, h: null, o: null }], INSTANCE)
+    const [resource] = batch.payload.resourceLogs
+    expect(resource.resource.attributes.map((item: Attr) => item.key).sort()).toEqual([
+      'copilot.surface',
+      'tokenscope.emitter',
+      'tokenscope.instance_id',
+      'tool',
+    ])
+    expect(r.attributes.map((item) => item.key).sort()).toEqual([
+      'cache_creation_tokens',
+      'cache_read_tokens',
+      'event.name',
+      'github.copilot.nano_aiu',
+      'input_tokens',
+      'model',
+      'output_tokens',
+      'query_source',
+      'request_id',
+      'session.id',
+    ])
+    expect(JSON.stringify(batch.payload)).not.toContain(privateValue)
+  })
+
   it('rejects other events and an unsafe session id', () => {
     expect(mapUsageEvent({ ...usage(), type: 'assistant.message' }, SID)).toBeNull()
     expect(mapUsageEvent(usage(), 'a:b')).toBeNull()
@@ -133,6 +165,18 @@ describe.skipIf(POSIX_ONLY)('lanes, context, mode', () => {
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(true)
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'disabled' } }))
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(false)
+      // why(invariant): Copilot 1.0.129 reads `load_only` as off and a boolean `enabled` over any mode
+      for (const [ext, want] of [
+        [{ mode: 'load_only' }, false],
+        [{ enabled: false }, false],
+        [{ enabled: false, mode: 'load_and_augment' }, false],
+        [{ enabled: true }, true],
+        [{ enabled: true, mode: 'disabled' }, true],
+        [{ mode: 'load_and_augment' }, true],
+      ] as const) {
+        fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: ext }))
+        expect(extensionsEnabled({ COPILOT_HOME: ch }), JSON.stringify(ext)).toBe(want)
+      }
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { disabledExtensions: ['plugin:tokenscope:tokenscope-usage'] } }))
       expect(extensionsEnabled({ COPILOT_HOME: ch })).toBe(false)
       fs.writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
@@ -243,6 +287,24 @@ describe.skipIf(POSIX_ONLY)('createUsageEmitter', () => {
     expect(posts).toHaveLength(1)
     expect(posts[0].headers.authorization).toBe('Bearer t')
     expect(spoolFiles()).toHaveLength(0)
+  })
+
+  it('stamps the repo fingerprint and launch hash only while the organisation switch allows placement', async () => {
+    const FPX = 'f'.repeat(64)
+    const LX = 'e'.repeat(64)
+    const spooled = () =>
+      spoolFiles()
+        .map((n) => fs.readFileSync(join(dir, 'copilot-usage-spool', n), 'utf8'))
+        .join('\n')
+    const off = make({ placementAllowed: () => false, resolveRepoFingerprint: () => FPX, resolveLaunchCodeHash: () => LX })
+    off.onEvent(usage())
+    expect(spooled()).not.toContain(FPX)
+    expect(spooled()).not.toContain(LX)
+    fs.rmSync(join(dir, 'copilot-usage-spool'), { recursive: true, force: true })
+    const on = make({ placementAllowed: () => true, resolveRepoFingerprint: () => FPX, resolveLaunchCodeHash: () => LX })
+    on.onEvent(usage())
+    expect(spooled()).toContain(FPX)
+    expect(spooled()).toContain(LX)
   })
 
   it('keeps records on failure and delivers them on the next flush', async () => {

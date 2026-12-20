@@ -144,8 +144,19 @@ remove it from the file and the next apply unhooks it from the app.
   and uncomment `anthropicApiEndpoint` in the parameter file. The app reads it
   under the credential name `main`; use that name when you register the
   organisation under **Admin → Reconciliation**.
+- **OpenAI** (managed Codex usage): create a workspace Admin key with the
+  `enterprise.analytics.usage.read` and `chatgpt.enterprise.user.read` scopes.
+  Use credential slot `openai-1` or `openai-2`. If IT already maintains
+  `openai-admin-key-1` or `openai-admin-key-2` in Key Vault, enable the matching
+  `hasOpenAiAdminKey1` or `hasOpenAiAdminKey2` infrastructure parameter.
+  The infrastructure deployment also accepts the key as a secure parameter
+  `openAiAdminKey1` or `openAiAdminKey2`. Verify and diagnose the connection
+  in the [TokenScope Admin app](wiki/Codex-Client.md#connect-an-enterprise-workspace).
 - **GitHub** (Copilot usage and billing): a classic PAT with
   `manage_billing:enterprise` and `read:org`, or a GitHub App private key
+  (for pooled Copilot billing, and for each person's Copilot money split by
+  surface, the App also needs the enterprise permission
+  **Enterprise billing: read**, accepted on its enterprise installation)
   (base64-encoded PEM). The template has three PAT slots and one App key
   slot, each tied to the credential name you then use when registering the
   enterprise:
@@ -186,7 +197,10 @@ fails. It exits 3 when the only failure is a new Container App's missing
 image (`MANIFEST_UNKNOWN`), which is how a first apply ends: build the image,
 then apply again. It exits 4 when only Azure's platform failed (every failed
 resource reports an error such as `InternalError`, a timeout, `Conflict` or
-`AnotherOperationInProgress`), or when the deployment succeeded but Front Door
+`AnotherOperationInProgress`), when a new Container App's only failure is the
+registry's firewall refusing Azure's image check (`client with IP … is not
+allowed access`; on a first apply with private networking the next apply
+normally stops at `MANIFEST_UNKNOWN` instead), or when the deployment succeeded but Front Door
 still does not serve the app after 30 minutes: run the same apply again (the
 template is idempotent; the example infra workflow does this up to twice). Any
 other error names the template or your parameters, and applying again would
@@ -254,13 +268,13 @@ database has a private endpoint and no public rule.
 
    Optional: `param topupWarnUsd = 50000` (already in the example files) sets the
    install default for "Warn when a top-up is more than" (whole US dollars, 1 to
-   1,000,000). Change it to your own amount; a platform admin can still change it
+   1,000,000). Change it to your own amount; an Admin can still change it
    later in Admin, Settings, Thresholds & lifecycle (the project lifecycle page).
 
-   Optional: `param fyStartMonth = 1` (commented in the example files) sets the install
-   default for the month the financial year starts in (1 to 12; 1 is January). Quarters and
-   year to date follow it; a platform admin can still change it later in Admin, Settings,
-   Thresholds & lifecycle.
+   Optional: `param fyStartMonth` (commented in the example files, shown there as `7` for a
+   July start) sets the install default for the month the financial year starts in (1 to 12;
+   left out, it is 1, January). Quarters and year to date follow it; an Admin can
+   still change it later in Admin, Settings, Thresholds & lifecycle.
 
 5. **Wire the public host, sign-in and the workers.** In `my.bicepparam` set:
 
@@ -403,7 +417,9 @@ that combination before deploying anything.
 
 2. **First apply.** The VNet, private endpoints, zones and data planes are
    created; the Container App fails with `MANIFEST_UNKNOWN`, as in the
-   sandbox, because the registry is empty.
+   sandbox, because the registry is empty. If it fails instead with the
+   registry refusing a `client with IP` (the script exits 4), the private
+   path was not ready yet: apply again.
 
 3. **Build and push the image from inside the VNet**, with the deploy
    workflow (`docker` on your runner, or `acr-agent-pool`) or by hand:
@@ -880,6 +896,76 @@ A role assignment can take a few minutes to apply.
 grant that principal the same role on the container. [RUN-LOCALLY.md](RUN-LOCALLY.md#optional-agent-run-cost)
 shows where they go.
 
+### Optional: a read-only identity for automation
+
+Off unless you turn it on. Use it when a workflow (yours, or your automation's)
+should be able to see what is deployed and read the app's recent logs without
+anyone holding a standing Azure role. Set the subject of the GitHub OIDC token
+that may sign in, for example a GitHub environment used only by such a workflow:
+
+```bicep
+param readIdentityGithubSubject = 'repo:<org>/<repo>:environment:read'
+```
+
+With `deployRbac = true` the template creates a user-assigned identity with that one
+federated credential and one role, Log Analytics Reader on the resource group. It can
+read every resource's settings, tags and revisions and query every workspace in the
+group. It cannot read keys or secrets (Reader is not used because it also reads a
+workspace's shared keys, which would let the holder write logs) or change resources;
+like any Log Analytics Reader it can open Azure support tickets.
+
+Know what that reaches before you turn it on:
+
+- **Every workspace in the group, telemetry included.** With one workspace, or with the
+  telemetry workspace queryable from the internet (`monitorQueryPrivateOnly = false`),
+  the identity can read the usage telemetry too, not only the app's logs. With private
+  query on and the separate ops workspace (`separateOpsWorkspace`), a workflow on a
+  GitHub-hosted runner reaches only the ops workspace.
+- **Whoever can run a job in that environment.** The credential trusts any job that names
+  the subject's environment, from any branch. Create the environment before you deploy
+  the identity, set its deployment branches to your main branch only, and put no
+  secrets in it.
+- **Whoever can read the workflow's runs.** A run log that prints app log lines shows
+  them to everyone who can read the repository.
+
+The deploy outputs `readIdentityClientId` and `readIdentityWorkspaceId` are what the
+workflow signs in and queries with: `azure/login` with that client id, then
+`az monitor log-analytics query -w <workspace id>` (an az extension: on a runner, run
+`az config set extension.use_dynamic_install=yes_without_prompt` first). The output names
+the workspace that holds the app's container logs: the ops workspace when
+`separateOpsWorkspace` is on, otherwise the one workspace. Azure decides the console log
+table's schema, not the template: it is `ContainerAppConsoleLogs` (column `Log`) or
+`ContainerAppConsoleLogs_CL` (column `Log_s`), so query both:
+
+```kusto
+union isfuzzy=true
+  (ContainerAppConsoleLogs | project TimeGenerated, Log),
+  (ContainerAppConsoleLogs_CL | project TimeGenerated, Log = Log_s)
+| where TimeGenerated > ago(1h)
+| order by TimeGenerated desc
+```
+
+### Optional: owner tags on the resource group
+
+Off unless you set them. Many organisations want two named people on every resource
+group, so whoever investigates an alert or a security finding can reach an owner and
+check with a second one. Set both:
+
+```bicep
+param resourceGroupOwner = 'first.owner@example.com'
+param resourceGroupOwnerSecondary = 'second.owner@example.com'
+```
+
+The template writes them as the group's `owner` and `owner-secondary` tags and keeps
+every other tag the group has when the apply starts, so a group your platform team
+created and tagged keeps its own tags. Azure tag names ignore case, so an existing
+`Owner` or `owner-secondary` tag in any casing is replaced by yours. Setting only one
+of the two fails the deployment. Each apply writes them again, so a redeploy restores
+them. Writing
+a group's tags needs `Microsoft.Resources/tags/write` on the group, which Owner and
+Contributor on it both include. If your Azure Policy names owner tags differently, set
+those through the policy or by hand and leave these two empty.
+
 ### Deploying with GitHub Actions
 
 Two example workflows automate this guide: infra (`what-if` and apply) and
@@ -922,6 +1008,7 @@ Re-run the apply command only when parameters or infrastructure change.
 | Symptom | Cause |
 |---|---|
 | Container App `Failed` with `MANIFEST_UNKNOWN` | No image in the registry yet. Build it, then apply again. |
+| First apply with private networking: Container App `Failed` with `DENIED: client with IP '…' is not allowed access` | Usually Azure checking the image from a public address before the registry's private path is ready. Apply again (the GitHub Actions workflow does, up to twice); the next apply normally stops at `MANIFEST_UNKNOWN`, the expected end of a first apply. If it still fails, check the registry's private endpoint and that its private DNS zone (`privatelink.azurecr.io`) is linked to the app's network. |
 | The apply that creates the worker jobs fails on one job: `Secret "caj-ts-<job>--msi" not found` | A known Azure-side failure when that job is created, root cause not yet understood: the other jobs, on the same identity, are created, and the app is unaffected. Applying again has failed on the same job, so that one worker does not run until this is resolved. |
 | Revision fails pulling the image (401) or resolving secrets (403) | `deployRbac` is false, or the deploying identity cannot create role assignments. |
 | Key Vault name conflict on a redeploy | A soft-deleted vault with that name exists. Set `keyVaultCreateMode = 'recover'`, or change `projectName`. |

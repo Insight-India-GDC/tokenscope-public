@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { type ComponentPublicInstance, ref, computed, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, clientMeta } from '../../composables/useFormat'
+import { fmtUsd, fmtTokens, fmtProviderDayAmount, clientMeta } from '../../composables/useFormat'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { useModalA11y } from '../../composables/useModalA11y'
+import { daySurfaceParts } from '#shared/usage/copilot-surface'
 import CountsTowardsParts from '../usage/CountsTowards.vue'
 import {
   PROVIDER_DAY_TOKEN_LANES,
@@ -59,7 +60,7 @@ useModalA11y({
 })
 
 const NULL_MODEL_LABELS: Record<ProviderDayNullModelReason, string> = {
-  'provider-reports-day-grain': 'Reported at day grain',
+  'provider-reports-day-grain': 'Day total only (no per-model dollars in our source)',
   'provider-carried-no-model': 'No model on the provider record',
   'awaiting-provider-detail': 'Awaiting provider detail',
   retired: 'Detail retired',
@@ -70,13 +71,19 @@ function modelLabel(model: string | null, reason: ProviderDayNullModelReason | n
 }
 
 const isRetired = computed(() => detail.value?.detail_state === 'retired')
+const creditsOnly = computed(
+  () =>
+    detail.value?.unallocated_credits !== undefined &&
+    Number(detail.value.unallocated_cost_usd) === 0 &&
+    Number(detail.value.provider_cost_usd) === 0,
+)
 
 const modelRows = computed(() =>
   (detail.value?.by_model ?? []).map((m) => ({
     key: m.model ?? `bucket:${m.null_model_reason ?? 'none'}`,
     label: modelLabel(m.model, m.null_model_reason),
     isBucket: m.model === null,
-    cost: m.cost_usd == null ? null : Number(m.cost_usd),
+    cost: m.cost_usd == null || (creditsOnly.value && Number(m.cost_usd) === 0) ? null : Number(m.cost_usd),
     tokens: m.tokens,
     requests: m.requests,
   })),
@@ -117,6 +124,7 @@ const laneMaxTokens = computed(() => Math.max(0, ...laneRows.value.map((r) => r.
 const showProviderTotal = computed(
   () =>
     detail.value?.provider_cost_usd != null &&
+    !creditsOnly.value &&
     detail.value.provider_cost_usd !== detail.value.unallocated_cost_usd,
 )
 
@@ -144,7 +152,7 @@ const webSearches = computed(() => detail.value?.web_search_requests ?? 0)
             <Icon v-if="detail" :name="clientMeta(detail.tool).icon" class="text-base" aria-hidden="true" />
             {{ detail ? detail.day : 'Day' }}
           </h2>
-          <p v-if="detail" class="text-[11px] text-carbon-3 mt-0.5">{{ clientMeta(detail.tool).name }}</p>
+          <p v-if="detail" class="text-[11px] text-carbon-3 mt-0.5" data-testid="provider-day-detail-tool">{{ clientMeta(detail.tool).name }}<template v-if="daySurfaceParts(detail).title"> · {{ daySurfaceParts(detail).title }}</template><template v-if="daySurfaceParts(detail).used"> · {{ daySurfaceParts(detail).used }}</template></p>
         </div>
         <UiButton ref="closeBtn" kind="ghost" size="sm" data-testid="provider-day-detail-close" @click="emit('close')">Close</UiButton>
       </div>
@@ -166,7 +174,7 @@ const webSearches = computed(() => detail.value?.web_search_requests ?? 0)
               class="text-lg font-bold text-carbon mt-0.5"
               style="font-variant-numeric: tabular-nums"
               data-testid="provider-day-unallocated"
-            >{{ fmtUsd(detail.unallocated_cost_usd) }}</div>
+            >{{ fmtProviderDayAmount(detail.unallocated_cost_usd, detail.unallocated_credits) }}</div>
           </div>
           <div v-if="showProviderTotal" class="rounded-lg bg-white border border-calm-2 px-3 py-2.5">
             <div class="text-[10px] font-bold uppercase tracking-wide text-carbon-3">Provider recorded</div>
@@ -209,6 +217,12 @@ const webSearches = computed(() => detail.value?.web_search_requests ?? 0)
               class="inline-flex items-center gap-1 px-2 py-0.5 rounded bg-brand-harmony-sheer text-brand-harmony font-semibold"
             >{{ detail.project_code }}<span class="text-carbon-3 font-normal">· {{ detail.project_display_name }}</span></span>
             <span v-else class="px-2 py-0.5 rounded bg-calm/60 text-carbon-3 font-semibold">Unallocated</span>
+            <span
+              v-if="detail.project_code && detail.project_basis === 'default-project'"
+              class="px-2 py-0.5 rounded bg-calm-2 text-carbon-2 font-medium"
+              title="Placed here by your default Copilot project setting, not by a repository."
+              data-testid="provider-day-default-project"
+            >default project</span>
           </template>
           <span v-if="detail.activity" class="px-2 py-0.5 rounded bg-brand-zeal-lite/60 text-carbon-2 font-medium">{{ detail.activity }}</span>
           <span v-if="detail.dismissed" class="px-2 py-0.5 rounded bg-calm-2 text-carbon-2 font-semibold">Dismissed</span>
@@ -222,7 +236,7 @@ const webSearches = computed(() => detail.value?.web_search_requests ?? 0)
         <!-- why(invariant): a day older than the archive floor keeps its amount and decision and shows the retention note where the model and token lanes were, never an empty chart. -->
         <p v-if="isRetired" class="text-xs text-carbon-3" data-testid="provider-day-detail-retired">{{ detail.detail_note }}</p>
 
-        <section v-if="!isRetired" data-testid="provider-day-detail-models">
+        <section v-if="!isRetired && (!creditsOnly || modelSlices.length)" data-testid="provider-day-detail-models">
           <UiEyebrow>Model mix</UiEyebrow>
           <div class="mt-3">
             <ChartsDonutChart

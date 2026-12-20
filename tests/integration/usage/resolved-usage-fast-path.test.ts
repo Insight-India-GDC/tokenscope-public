@@ -157,22 +157,33 @@ afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
 
+// why(invariant): later migrations append columns (0241: the work columns; 0258: unpriced tokens); the proof compares the columns the old definition had.
+const APPENDED_SINCE = ['work_item', 'use_case', 'work_source', 'unpriced_tokens']
+
+const columnsOf = (rel: string) =>
+  t.client.unsafe<{ attname: string; type: string }[]>(
+    `SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type
+       FROM pg_attribute a
+      WHERE a.attrelid = '${rel}'::regclass AND a.attnum > 0 AND NOT a.attisdropped
+      ORDER BY a.attnum`,
+  )
+
+async function oldColumnList(): Promise<string> {
+  return (await columnsOf('zz_v_resolved_usage_old')).map((c) => `"${c.attname}"`).join(', ')
+}
+
 async function difference(a: string, b: string): Promise<unknown[]> {
-  return t.client.unsafe(`SELECT * FROM (SELECT * FROM ${a} EXCEPT ALL SELECT * FROM ${b}) d`)
+  const cols = await oldColumnList()
+  return t.client.unsafe(`SELECT * FROM (SELECT ${cols} FROM ${a} EXCEPT ALL SELECT ${cols} FROM ${b}) d`)
 }
 
 describe('v_resolved_usage fast path (issue 814)', () => {
-  it('has the same columns, names, types and order as the definition before it', async () => {
-    const cols = (rel: string) =>
-      t.client.unsafe<{ attname: string; type: string }[]>(
-        `SELECT a.attname, format_type(a.atttypid, a.atttypmod) AS type
-           FROM pg_attribute a
-          WHERE a.attrelid = '${rel}'::regclass AND a.attnum > 0 AND NOT a.attisdropped
-          ORDER BY a.attnum`,
-      )
-    const now = await cols('v_resolved_usage')
+  it('has the same columns, names, types and order as the definition before it, then only appended ones', async () => {
+    const now = await columnsOf('v_resolved_usage')
+    const old = await columnsOf('zz_v_resolved_usage_old')
     expect(now.length).toBeGreaterThan(15)
-    expect(now).toEqual(await cols('zz_v_resolved_usage_old'))
+    expect(now.slice(0, old.length)).toEqual(old)
+    expect(now.slice(old.length).map((c) => c.attname)).toEqual(APPENDED_SINCE)
   })
 
   it('each named case lands on the expected basis, share count and ranks', async () => {
@@ -274,10 +285,11 @@ describe('v_resolved_usage fast path (issue 814)', () => {
   })
 
   it('the comparison can fail: dropping the second share of every split row shows up', async () => {
+    const cols = await oldColumnList()
     const rows = await t.client.unsafe(
-      `SELECT * FROM (SELECT * FROM v_resolved_usage
+      `SELECT * FROM (SELECT ${cols} FROM v_resolved_usage
                       EXCEPT ALL
-                      SELECT * FROM zz_v_resolved_usage_old WHERE share_rank <> 2) d`,
+                      SELECT ${cols} FROM zz_v_resolved_usage_old WHERE share_rank <> 2) d`,
     )
     expect(rows.length).toBeGreaterThan(0)
   })

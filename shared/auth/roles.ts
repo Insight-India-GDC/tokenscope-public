@@ -1,4 +1,4 @@
-export const ROLES = ['developer', 'manager', 'admin', 'finance', 'global-finops', 'platform-admin'] as const
+export const ROLES = ['developer', 'manager', 'finops', 'admin', 'finance', 'global-finops', 'platform-admin'] as const
 export type Role = (typeof ROLES)[number]
 
 export function isRole(value: string): value is Role {
@@ -29,6 +29,13 @@ export function isOrgWideRole(role: string | null | undefined): boolean {
   return !!role && (ORG_WIDE_ROLES as readonly string[]).includes(role)
 }
 
+export const FINOPS_ROLES = ['finops', 'platform-admin'] as const
+
+// why(rbac): the FinOps area is named by this one predicate and writes only its own campaigns and notes, so the role never widens any other gate.
+export function canViewFinops(role: string | null | undefined): boolean {
+  return !!role && (FINOPS_ROLES as readonly string[]).includes(role)
+}
+
 export const REPORTING_ROLES = ['manager', 'admin', 'platform-admin'] as const
 
 export function isReportingRole(role: string | null | undefined): boolean {
@@ -46,6 +53,7 @@ export const SELECTABLE_ROLES: readonly Role[] = ROLES.filter((r) => !isUngranta
 export const ROLE_LABELS: Record<Role, string> = {
   developer: 'Developer',
   manager: 'Manager',
+  finops: 'FinOps',
   admin: 'Region admin (retired)',
   finance: 'Finance (retired)',
   'global-finops': 'Global finance (retired)',
@@ -55,6 +63,8 @@ export const ROLE_LABELS: Record<Role, string> = {
 export const ROLE_CAPABILITIES: Partial<Record<Role, string>> = {
   developer: "A Developer sees their own usage, their projects and their region's report.",
   manager: 'A Manager also sees reports on the people and teams in their part of the organisation.',
+  finops:
+    "FinOps is read-only over usage data and settings: it sees what could be saved across the organisation, by Business Unit and project, with people's names only when the installer turns that on. It creates, edits, annotates and archives campaigns.",
   'platform-admin':
     "An Admin can change anyone's role and placement and every policy, in every region, and sees every report.",
 }

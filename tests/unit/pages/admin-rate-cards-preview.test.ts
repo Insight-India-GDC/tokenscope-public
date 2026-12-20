@@ -26,13 +26,29 @@ const STUBS = {
 const response = (now: number) => ({ month: '2026-11', now_usd: now })
 let pending: { body: { lines: { unit_cost_usd: string }[] }; resolve: (v: unknown) => void }[]
 
+const UNIT_A = '9a1e0000-0000-4000-8000-0000000000b1'
+const UNIT_B = '9a1e0000-0000-4000-8000-0000000000b2'
+const UNIT_C = '9a1e0000-0000-4000-8000-0000000000b3'
+const UNITS = [
+  { id: UNIT_A, display_name: 'Delivery', code: 'apac-delivery', region_id: REGION },
+  { id: UNIT_B, display_name: 'Delivery', code: 'apac-adv-delivery', region_id: REGION },
+  { id: UNIT_C, display_name: 'Advisory', code: 'apac-advisory', region_id: REGION },
+  { id: '9a1e0000-0000-4000-8000-0000000000b4', display_name: 'Elsewhere', code: 'emea-x', region_id: '9a1e0000-0000-4000-8000-00000000000b' },
+]
+
+function lazyData(url: string) {
+  if (url.includes('business-units')) return { units: UNITS }
+  if (url.includes('regions')) return { regions: [{ id: REGION, code: 'apac', display_name: 'APAC' }] }
+  return { rate_cards: [] }
+}
+
 function mountPage(): VueWrapper {
   pending = []
   vi.stubGlobal('definePageMeta', () => {})
   vi.stubGlobal('watch', watch)
   vi.stubGlobal('useSession', () => ({ session: ref({ role: 'platform-admin', regionId: REGION, teammateId: 'x' }) }))
   vi.stubGlobal('useLazyFetch', (url: string) => ({
-    data: ref(String(url).includes('regions') ? { regions: [] } : { rate_cards: [] }),
+    data: ref(lazyData(String(url))),
     error: ref(null),
     refresh: vi.fn(async () => {}),
   }))
@@ -51,6 +67,24 @@ afterEach(() => {
   vi.useRealTimers()
   vi.unstubAllGlobals()
   document.body.innerHTML = ''
+})
+
+describe('rate card Business Unit picker', () => {
+  it("offers the chosen region's units, naming the code only where two share a name", async () => {
+    const w = mountPage()
+    await flushPromises()
+    await w.get('[data-testid="rate-card-new"]').trigger('click')
+    await flushPromises()
+    await w.get('[data-testid="rc-region"]').setValue(REGION)
+    await flushPromises()
+    const options = w.get('[data-testid="rc-bu"]').findAll('option')
+    expect(options.map((o) => [o.attributes('value'), o.text()])).toEqual([
+      ['', 'Whole region'],
+      [UNIT_A, 'Delivery (apac-delivery)'],
+      [UNIT_B, 'Delivery (apac-adv-delivery)'],
+      [UNIT_C, 'Advisory'],
+    ])
+  })
 })
 
 describe('rate card preview requests', () => {

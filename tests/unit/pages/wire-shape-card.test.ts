@@ -54,4 +54,12 @@ describe('the card states what it cannot see', () => {
     expect(CARD).toContain('linksAvailable')
     expect(CARD).toContain('linesCapped')
   })
+
+  it('offers a scoped OpenAI live probe alongside the unchanged provider and stored scans', () => {
+    expect(CARD).toContain('wireOpenaiEnts')
+    expect(CARD).toContain("runWireShape('live', wireOpenaiEntId)")
+    expect(CARD).toContain("runWireShape('both')")
+    expect(CARD).toContain("runWireShape('stored')")
+    expect(SCRIPT).toContain('body: openaiEnterpriseId ? { mode, openaiEnterpriseId } : { mode }')
+  })
 })

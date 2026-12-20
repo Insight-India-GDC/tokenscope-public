@@ -4,7 +4,8 @@ import type * as schema from '../../drizzle/schema'
 import { m365Aggregates, m365DisclosureOf, rollupLive, type M365AggregateRow } from './m365-lane'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
 import { buildBudgetHistory, type BudgetState, type BudgetWho, type PoolAllocationHistory } from '../projects/budget-replay'
-import { oneProjectRowsSql, type OneProjectReadOptions, type SpendWindow } from './complete-spend'
+import { activityKey, activityLabel } from './activity-key'
+import { poolRowsOfMonth, utcMonthsOfDays } from '../projects/pool-month'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -18,7 +19,7 @@ export interface ProjectOutlookFactsRow {
 export async function fetchProjectOutlookFacts(db: AnyDb, projectId: string, nowIso: string): Promise<ProjectOutlookFactsRow> {
   const [row] = await db.execute<{ created_day: string; end_day: string | null; first_spend_day: string | null; ended: boolean }>(sql`
     SELECT (p.created_at AT TIME ZONE 'UTC')::date::text AS created_day,
-           (p.end_date AT TIME ZONE 'UTC')::date::text AS end_day,
+           ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text AS end_day,
            (SELECT MIN(r.day)::text FROM usage_rollup_daily r WHERE r.project_id = p.id) AS first_spend_day,
            (p.end_date IS NOT NULL AND p.end_date <= ${nowIso}::timestamptz) AS ended
       FROM project p
@@ -27,24 +28,29 @@ export async function fetchProjectOutlookFacts(db: AnyDb, projectId: string, now
   return { createdDay: row!.created_day, endDay: row!.end_day, firstSpendDay: row!.first_spend_day, ended: row!.ended }
 }
 
-type BudgetSpan = { fromDay: string; toDay: string } | { at: string }
+export interface ProjectFrameBudget {
+  budgetUsd: number
+  approvalMonths: number
+}
 
-const spanRangeSql = (span: BudgetSpan) =>
-  'at' in span
-    ? sql`tstzrange(${span.at}::timestamptz, ${span.at}::timestamptz, '[]')`
-    : sql`tstzrange(${span.fromDay}::date::timestamptz, (${span.toDay}::date + 1)::timestamptz, '[)')`
-
-// why(invariant): a budget is a period total, so each baseline or top-up that overlaps the frame counts once, however many months the frame spans.
-export async function fetchProjectFrameBudget(db: AnyDb, projectId: string, span: BudgetSpan): Promise<number> {
-  const [row] = await db.execute<{ usd: string }>(sql`
-    SELECT COALESCE(SUM(a.budget_usd), 0)::text AS usd
-      FROM allocation a
-     WHERE a.scope_type = 'project' AND a.scope_id = ${projectId}::uuid
-       AND a.allocation_kind IN ('baseline', 'top-up')
-       AND a.teammate_id IS NULL
-       AND a.effective && ${spanRangeSql(span)}
+// why(invariant): a budget is an amount a month: the frame's budget adds each UTC calendar month's (poolRowsOfMonth: the baseline set last touching that month plus its top-ups), so a one-month top-up counts only in its month and a month frame is the one-month case.
+// why(invariant): approvalMonths is how many of those months the baseline in force at approvalAt overlaps, read with the predicate approval uses (budget-requests.ts), because an approved request becomes a top-up over that baseline's range.
+// why(perf): one statement for both figures, so the outlook's batched read gains no read.
+export async function fetchProjectFrameBudget(db: AnyDb, projectId: string, span: { fromDay: string; toDay: string }, approvalAt: string): Promise<ProjectFrameBudget> {
+  const [row] = await db.execute<{ usd: string; approval_months: number }>(sql`
+    WITH m AS (
+      SELECT ms, tstzrange(ms AT TIME ZONE 'UTC', (ms + interval '1 month') AT TIME ZONE 'UTC', '[)') AS r
+        FROM ${utcMonthsOfDays(span.fromDay, span.toDay)} AS g(ms)
+    )
+    SELECT (SELECT COALESCE(SUM(c.budget_usd), 0) FROM m CROSS JOIN LATERAL (${poolRowsOfMonth(sql`${projectId}::uuid`, sql`m.ms`)}) c)::text AS usd,
+           (SELECT count(*) FROM m
+              JOIN (SELECT b.effective FROM allocation b
+                     WHERE b.scope_type = 'project' AND b.scope_id = ${projectId}::uuid
+                       AND b.teammate_id IS NULL AND b.allocation_kind = 'baseline'
+                       AND b.effective @> ${approvalAt}::timestamptz
+                     LIMIT 1) base ON base.effective && m.r)::int AS approval_months
   `)
-  return Number(row?.usd ?? 0)
+  return { budgetUsd: Number(row?.usd ?? 0), approvalMonths: Number(row?.approval_months ?? 0) }
 }
 
 const isoSql = (expr: ReturnType<typeof sql>) =>
@@ -52,11 +58,12 @@ const isoSql = (expr: ReturnType<typeof sql>) =>
 
 const stateOf = (usd: string | null, from: string | null, to: string | null): BudgetState => ({ amountUsd: Number(usd ?? 0), from, to })
 
-// why(perf): bounded to this project's pool allocations whose current or earlier range overlaps the frame, their update events recorded before the frame end plus each one's first (its "before" is the state at creation), and the creating events those rows name; every read is by id or by the (subject_kind, subject_id, ts_recorded) index.
+// why(perf): bounded to this project's pool allocations whose current or earlier range overlaps the frame's UTC months, their update events recorded before the end of the frame's last month plus each one's first (its "before" is the state at creation), and the creating events those rows name; every read is by id or by the (subject_kind, subject_id, ts_recorded) index.
+// why(invariant): the bounds are the whole UTC months the frame touches, as fetchProjectFrameBudget reads the budget, so a top-up ending 10 Jun counts in June's history for a frame starting 16 Jun as it counts in June's budget, and the month rule can be rebuilt from the history.
 // why(invariant): each allocation is replayed from created_at and its own audit events; the asker and approver come from its creating event, and no state is matched across rows.
 export async function fetchProjectBudgetHistory(db: AnyDb, projectId: string, frame: { from: string; to: string }): Promise<PoolAllocationHistory[]> {
-  const frameStart = sql`(${frame.from}::date::timestamp AT TIME ZONE 'UTC')`
-  const frameEnd = sql`((${frame.to}::date + 1)::timestamp AT TIME ZONE 'UTC')`
+  const frameStart = sql`(date_trunc('month', ${frame.from}::date::timestamp) AT TIME ZONE 'UTC')`
+  const frameEnd = sql`((date_trunc('month', ${frame.to}::date::timestamp) + interval '1 month') AT TIME ZONE 'UTC')`
   const frameRange = sql`tstzrange(${frameStart}, ${frameEnd}, '[)')`
   const rows = await db.execute<{ id: string; kind: string; usd: string; from_at: string | null; to_at: string | null; created_at: string; created_event_id: string | null }>(sql`
     SELECT a.id::text AS id, a.allocation_kind AS kind, a.budget_usd::text AS usd,
@@ -113,54 +120,6 @@ export async function fetchProjectBudgetHistory(db: AnyDb, projectId: string, fr
   )
 }
 
-export async function completeProjectSpendByDay(
-  db: AnyDb,
-  projectId: string,
-  window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<Map<string, number>> {
-  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<{ day: string; cost_usd: string }>(sql`
-    SELECT (u.ts_event AT TIME ZONE 'UTC')::date::text AS day,
-           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${src.rows} u
-     WHERE ${src.where}
-     GROUP BY 1
-  `)
-  return new Map([...rows].map((r) => [r.day, Number(r.cost_usd)]))
-}
-
-export interface ProjectToolBasisRead {
-  rows: { tool: string; basis: string; costUsd: number }[]
-  dollarsIncomplete: string | null
-  unpricedMonths: string[]
-}
-
-export async function completeProjectSpendByToolBasis(
-  db: AnyDb,
-  projectId: string,
-  window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<ProjectToolBasisRead> {
-  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<M365AggregateRow & { tool: string; basis: string; cost_usd: string }>(sql`
-    SELECT u.tool, u.basis,
-           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
-           ${m365Aggregates(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}
-      FROM ${src.rows} u
-     WHERE ${src.where}
-     GROUP BY u.tool, u.basis
-  `)
-  const list = [...rows]
-  const months = new Set<string>()
-  for (const r of list) for (const m of m365DisclosureOf(r)?.unpricedMonths ?? []) months.add(m)
-  return {
-    rows: list.map((r) => ({ tool: r.tool, basis: r.basis, costUsd: Number(r.cost_usd) })),
-    dollarsIncomplete: m365IncompleteNote([...months].sort()),
-    unpricedMonths: [...months].sort(),
-  }
-}
-
 export interface OlderProjectSpend {
   daily: Map<string, number>
   tools: { tool: string; basis: string; costUsd: number }[]
@@ -178,13 +137,15 @@ export async function fetchProjectOlderSpend(
   denseFrom: string,
 ): Promise<OlderProjectSpend> {
   const rows = await db.execute<M365AggregateRow & { day: string; tool: string; basis: string; activity: string | null; cost_usd: string }>(sql`
-    SELECT (CASE WHEN u.day >= ${denseFrom}::date THEN u.day ELSE GREATEST(date_trunc('month', u.day::timestamp)::date, ${fromDay}::date) END)::text AS day, u.tool, u.basis, NULLIF(u.activity, '') AS activity,
+    SELECT g.*, ${activityLabel(sql`g.k`)} AS activity FROM (
+    SELECT (CASE WHEN u.day >= ${denseFrom}::date THEN u.day ELSE GREATEST(date_trunc('month', u.day::timestamp)::date, ${fromDay}::date) END)::text AS day, u.tool, u.basis, ${activityKey(sql`u.activity`)} AS k,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            ${m365Aggregates(sql`u.day`)}
       FROM ${rollupLive} u
      WHERE u.project_id = ${projectId}::uuid
        AND u.day >= ${fromDay}::date AND u.day < ${beforeDay}::date
-     GROUP BY 1, u.tool, u.basis, NULLIF(u.activity, '')
+     GROUP BY 1, u.tool, u.basis, ${activityKey(sql`u.activity`)}
+    ) g
   `)
   const list = [...rows]
   const daily = new Map<string, number>()

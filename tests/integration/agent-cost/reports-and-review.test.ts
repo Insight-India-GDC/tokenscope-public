@@ -278,14 +278,33 @@ describe('the outlook with the source off', () => {
 })
 
 describe('monthly budgets of an allocation that spans months', () => {
-  it('gives each month its share by days covered, and the months add back to the allocation once', async () => {
-    const m = await fetchProjectMonthlyBudgets(t.db, projB, '2026-06', '2026-08')
-    const jun = (300 * 30) / 92
-    const jul = (300 * 31) / 92 + 100
-    const aug = (300 * 31) / 92
-    expect(m.get('2026-06')).toBeCloseTo(jun, 2)
-    expect(m.get('2026-07')).toBeCloseTo(jul, 2)
-    expect(m.get('2026-08')).toBeCloseTo(aug, 2)
-    expect([...m.values()].reduce((a, b) => a + b, 0)).toBeCloseTo(400, 2)
+  it('gives every month the full amount of each allocation that overlaps it, with no share by days', async () => {
+    const m = await fetchProjectMonthlyBudgets(t.db, projB, '2026-05', '2026-09')
+    expect(Object.fromEntries(m)).toEqual({ '2026-05': 0, '2026-06': 300, '2026-07': 400, '2026-08': 300, '2026-09': 0 })
+  })
+
+  it('counts a $1,000 baseline from 16 Jun to 31 Dec as $1,000 in each month from June to December, an open one in every month, and an empty one in none', async () => {
+    const id = await mkProject('RV-MONTHLY')
+    await allocate(id, 1000, '[2026-06-16T00:00:00Z,2027-01-01T00:00:00Z)', 'baseline')
+    await allocate(id, 200, 'empty', 'top-up')
+    const m = await fetchProjectMonthlyBudgets(t.db, id, '2026-05', '2027-01')
+    expect(Object.fromEntries(m)).toEqual({
+      '2026-05': 0, '2026-06': 1000, '2026-07': 1000, '2026-08': 1000, '2026-09': 1000, '2026-10': 1000, '2026-11': 1000, '2026-12': 1000, '2027-01': 0,
+    })
+    const open = await mkProject('RV-OPEN')
+    await allocate(open, 250, '[2026-11-20T00:00:00Z,)', 'baseline')
+    expect(Object.fromEntries(await fetchProjectMonthlyBudgets(t.db, open, '2026-10', '2027-02'))).toEqual({ '2026-10': 0, '2026-11': 250, '2026-12': 250, '2027-01': 250, '2027-02': 250 })
+  })
+
+  it('counts one baseline a month, the one set last: $1,000 changed to $1,500 from 15 May makes May $1,500, and $50 then $50 makes $50', async () => {
+    const changed = await mkProject('RV-CHANGED')
+    await allocate(changed, 1000, '[2026-04-01T00:00:00Z,2026-05-15T00:00:00Z)', 'baseline')
+    await allocate(changed, 1500, '[2026-05-15T00:00:00Z,2026-07-01T00:00:00Z)', 'baseline')
+    await allocate(changed, 100, '[2026-05-20T00:00:00Z,2026-06-01T00:00:00Z)', 'top-up')
+    expect(Object.fromEntries(await fetchProjectMonthlyBudgets(t.db, changed, '2026-04', '2026-07'))).toEqual({ '2026-04': 1000, '2026-05': 1600, '2026-06': 1500, '2026-07': 0 })
+    const same = await mkProject('RV-SAME')
+    await allocate(same, 50, '[2026-05-01T00:00:00Z,2026-05-15T00:00:00Z)', 'baseline')
+    await allocate(same, 50, '[2026-05-15T00:00:00Z,2026-06-01T00:00:00Z)', 'baseline')
+    expect(Object.fromEntries(await fetchProjectMonthlyBudgets(t.db, same, '2026-05', '2026-05'))).toEqual({ '2026-05': 50 })
   })
 })

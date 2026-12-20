@@ -10,6 +10,7 @@
   - [Terminology](Architecture.md#terminology)
 - [Data Flow](Data-Flow.md) — where a dollar comes from
 - [Data Lineage](Data-Lineage.md) — tables, columns, invariants
+- [Spend Read Layer](Spend-Read-Layer.md) — how every figure is read, and what each provider can report
 - [Attributed and Billed](Attributed-and-Billed.md) — the trust model
 - [Design Decisions](Design-Decisions.md) — the decision records, as they stand
 - [Data Model](Data-Model.md)
@@ -21,6 +22,8 @@
 - [Background Workers](Background-Workers.md)
 - [Claude Code Client](Claude-Code-Client.md)
 - [Copilot CLI Client](Copilot-CLI-Client.md)
+- [Codex Client](Codex-Client.md)
+- [Client telemetry filtering](Client-Telemetry-Filtering.md)
 - [Deployment & Operations](Deployment-and-Operations.md)
 
 ## Security & network (for review)

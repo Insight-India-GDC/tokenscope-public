@@ -400,7 +400,7 @@ authenticates with the OAuth `tokenscope.emit` credential; the read joiner gates
 | `teammate_id` | UUID NOT NULL → teammate | resolved principal |
 | `project_code_hash` | TEXT | hashed canonical project code; **nullable** for `unassigned` rows (mig 0014) |
 | `raw_project_code` | TEXT | audit/display only; never crosses the AI-coach boundary |
-| `tool` | TEXT NOT NULL | `claude-code` / `copilot-cli` / future |
+| `tool` | TEXT NOT NULL | `claude-code`, `copilot-cli` or `codex` (mig 0250 adds Codex) |
 | `session_token_hash` | TEXT UNIQUE | **vestigial** and **nullable** — nothing authenticates with it; emit auth is OAuth `tokenscope.emit` |
 | `ts_start` | TIMESTAMPTZ NOT NULL = now() | |
 | `ts_expected_end` | TIMESTAMPTZ | idle-window end: renewed by every `/bearer` mint and re-provision; `session-gc` closes the device once both this and last mint + 90d have passed |
@@ -414,6 +414,7 @@ authenticates with the OAuth `tokenscope.emit` credential; the read joiner gates
 | `identity_state` | TEXT NOT NULL = `confirmed` | identity provenance (mig 0057): `confirmed` = the authenticated `provision_emit` flow or a later confirmed merge; `provisional` = an emit-on-install enroll where the human hasn't signed in yet. Propagated onto `attribution_record` at join time |
 | `claimed_email` | TEXT | the email a provisional enroll request *claimed* (mig 0057); NULL for the authenticated flow, where `principal_email` already carries the verified identity |
 | `deployment_env` | TEXT | cross-environment reuse guard (mig 0060): the `dev`/`sandbox`/`production`/`local` label of the deployment that minted this instance. A re-provision from a different environment is rejected (409); NULL = pre-0060 (treated as same-environment) |
+| `joiner_reread_from` | TIMESTAMPTZ | mig 0248: earliest usage time of a read whose write failed; the joiner reads from here until a full read succeeds. NULL otherwise |
 | `joiner_read_at` | TIMESTAMPTZ | read rotation (mig 0149): when a scheduled `azure-monitor-read` run last attempted this device, success or failure. Stamped once at the end of each scheduled run for every device it attempted; operator-scoped runs, forced deep reads and `telemetry-recovery` do not stamp it. The joiner's selection orders by it least recently read first (after confirmed before provisional, and after each device's rank within its teammate), so its cap and deadline rotate through the fleet. NULL = never attempted by a scheduled run, and sorts first |
 | `client_plugin_version` · `client_cli_version` · `client_version_at` | TEXT · TEXT · TIMESTAMPTZ | client-asserted versions sent on each `/bearer` mint (mig 0092); `client_version_at` stamps the last claim of any `client_*` field. Diagnostic only — nothing gates on them |
 | `client_platform` | TEXT ≤ 40 | client-asserted `<os>-<arch>` in Node vocabulary (`win32-x64`, `darwin-arm64`, `linux-x64`), from `X-TokenScope-Client-Platform` on `/bearer` (mig 0150). Written only when reported, never nulled. Diagnostic only |
@@ -494,6 +495,28 @@ it expected; the manager inbox surfaces unhealthy rows as info-severity items.
 | `resolved_at` | TIMESTAMPTZ | set when the gap clears |
 
 Indexes: `(instance_id)`; `(status, detected_at)`.
+
+### instance_usage_import
+
+Whether a device has imported the usage from before its setup (mig 0261,
+`POST /api/v1/instances/{id}/import`). One row per instance: the row is made by the
+first batch and `completed_at` is set by the batch that sends `final`; a completed
+import refuses another. The counters are running totals of the batches that landed.
+
+| Column | Type | Notes |
+|---|---|---|
+| `instance_id` | UUID PK → instance_attestation | |
+| `teammate_id` | UUID NOT NULL → teammate | the device's owner |
+| `import_id` | UUID NOT NULL | the import in progress; a new id takes over an unfinished one |
+| `window_from`, `window_to` | TIMESTAMPTZ NOT NULL | from the start of the UTC day 31 days before setup up to setup |
+| `batches`, `records_received`, `rows_new` | INTEGER NOT NULL = 0 | |
+| `usd` | NUMERIC(14,6) NOT NULL = 0 | cost of the rows the import wrote |
+| `started_at` | TIMESTAMPTZ NOT NULL = now() | |
+| `completed_at` | TIMESTAMPTZ | set by the final batch |
+
+Rows an import writes into `attribution_record` carry `metadata.backfill = true` and
+`metadata.import = true`, tier-2 and cost basis `telemetry-only`; My usage and the
+session detail show them as "backfilled".
 
 ## Attribution ledger
 
@@ -656,6 +679,126 @@ Constraint: `UNIQUE (scope_type, scope_id, period_start, period_end, tool, model
 The live index also keys on `COALESCE(query_source, '')` (mig 0046), an expression
 the Drizzle def can't render.
 
+### finops_lever_day
+
+The FinOps savings snapshot (mig 0256), written by the `finops-levers` worker
+and read by `/api/v1/finops/**`. One row per person and settled UTC day with
+`project_id` NULL (their whole spend, with the KPI inputs), plus one row per
+project they spent on. Dollars are a month: `r<n>_high_usd` is the detector's
+full arithmetic for that lever and `r<n>_low_usd` half of it. Levers overlap
+(R1 prices all frontier spend, R9 the subagent part of it), so the lever
+columns are never added: `combined_*` counts each spend row once, under the
+lever with the larger saving.
+
+| Column | Type | Notes |
+|---|---|---|
+| `day` | DATE NOT NULL | the settled UTC day the 28-day window ends on |
+| `teammate_id` | UUID NOT NULL | → `teammate`, cascade |
+| `project_id` | UUID | → `project`, cascade; NULL = the person's whole spend |
+| `spend_usd` | NUMERIC(14,6) NOT NULL | spend in the window |
+| `r1_*`, `r2_*`, `r3_*`, `r4_*`, `r5_*`, `r9_*` (`_low_usd`, `_high_usd`) | NUMERIC(14,6) NOT NULL = 0 | each dollar lever's range |
+| `combined_low_usd` / `combined_high_usd` | NUMERIC(14,6) NOT NULL = 0 | all practice levers, overlap removed |
+| `practice_levers` | TEXT[] NOT NULL | levers the person's findings point to, people-only R6 to R8 included (person rows) |
+| `findings` | JSONB NOT NULL = '[]' | the person's findings as shown on their FinOps page: id, headline, levers and range (person rows; project rows keep the default) |
+| `prompt_tokens`, `cache_read_tokens` | BIGINT | cache hit rate inputs: prompt tokens are input, cache write and cache read (person rows) |
+| `classified_usd`, `frontier_usd` | NUMERIC | model fit inputs (person rows) |
+| `active_days`, `day_spends_usd`, `anomaly_usd` | INTEGER, NUMERIC[], NUMERIC | cost per active day and anomaly cost inputs (person rows) |
+| `computed_at` | TIMESTAMPTZ NOT NULL = now() | |
+
+Unique on `(day, teammate_id, COALESCE(project_id, nil uuid))`.
+Revoked from PUBLIC with an admin-scope policy, like the other recent tables; the live gate is `requireFinops`.
+
+### finops_lever_run
+
+One row per settled UTC day the `finops-levers` worker finished (mig 0256). The
+FinOps screens read the latest day here, so a day still being written is never
+shown. `history` holds that day's combined high end, `{"total": n, "regions":
+{"<region id>": n}}`, which the history line reads. `people` counts the day's person
+rows when the day completes. Anyone with usage in the day's window and no person
+row (a failed snapshot, or someone whose first usage in the window arrived after
+the run) is pending, and the screens and the export warn about them; usage added
+later for someone who already has a row is not detected.
+
+| Column | Type | Notes |
+|---|---|---|
+| `day` | DATE PK | the settled UTC day |
+| `completed_at` | TIMESTAMPTZ NOT NULL = now() | the last run that reached the end of the day |
+| `people` | INTEGER NOT NULL | the day's person rows, counted when the day completes |
+| `history` | JSONB NOT NULL | the day's combined high end, total and per region |
+
+Revoked from PUBLIC with the same admin-scope policy as `finops_lever_day`.
+
+### finops_campaign
+
+A FinOps campaign (mig 0259): one dollar lever pushed at one audience from a start
+day, measured against the 56 days before it at checkpoints on day 30, 60 and 90.
+Written only through `/api/v1/finops/campaigns/**` by the FinOps role and Admins;
+each write is audited in the same transaction. A campaign is archived, never
+deleted, so a checkpoint it reached can always be read again. The audience is the
+organisation or exactly one region, Business Unit, project or reporting line;
+membership is read from current placement at each refresh, so no member list is
+stored. Once `start_day` is on or before the server's UTC today, the lever,
+measure, target, start, decision day and audience are locked (409); name, ask and
+owner stay editable.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID PK | `gen_random_uuid()` |
+| `name` | TEXT NOT NULL | 1 to 120 characters |
+| `ask` | TEXT NOT NULL | what the audience is asked to do, 1 to 280 characters |
+| `owner_teammate_id` | UUID NOT NULL | → `teammate`; must hold the FinOps role or be an Admin when set |
+| `lever` | TEXT NOT NULL | `R1`, `R2`, `R3`, `R4`, `R5` or `R9` |
+| `measure` | TEXT NOT NULL | `frontier-share`, `subagent-frontier-share`, `cache-reuse`, `output-share` or `cost-per-active-day`; must be one the lever moves |
+| `target_value` / `target_day` | NUMERIC(14,6) NOT NULL ≥ 0 / SMALLINT NOT NULL | the target and the checkpoint (30, 60 or 90) it is judged at; a share is 0 to 1 |
+| `start_day` / `decision_day` | DATE NOT NULL | UTC days; the decision day is at least 30 days after the start and on or after the target checkpoint |
+| `audience_kind` | TEXT NOT NULL | `organisation`, `region`, `unit`, `project` or `group` (a manager's reporting line) |
+| `audience_region_id`, `audience_unit_id`, `audience_project_id`, `audience_group_oid` | UUID → `region` / `org_unit` / `project`, TEXT | exactly the one the kind names is set; none for the organisation |
+| `archived_at` / `archived_by` | TIMESTAMPTZ / UUID → `teammate` | set together when archived, cleared together on restore |
+| `created_by` | UUID NOT NULL | → `teammate` |
+| `created_at` / `updated_at` | TIMESTAMPTZ NOT NULL = now() | |
+
+Revoked from PUBLIC with the same admin-scope policy as `finops_lever_day`; the live gate is `requireFinops`.
+
+### finops_campaign_result
+
+The last computed result of each campaign (mig 0259): the `CampaignResult` in
+`shared/finops/campaigns.ts`, written when the campaign is created or changed
+before its start, and refreshed by the `finops-levers` worker. A derived cache,
+recomputable from usage, so it is not audited. The campaign page serves it as
+stored; it works a result out (without storing it) only when no row exists, and a
+body that does not match the contract (`server/finops/campaign-result-body.ts`) is
+shown as unknown and is due for the worker. The worker stores a result only while the
+campaign row, locked, is live and unchanged since it was read. My usage reads it and
+never computes, and shows group figures only while the audience has 5 or more people
+today.
+
+| Column | Type | Notes |
+|---|---|---|
+| `campaign_id` | UUID PK | → `finops_campaign`, cascade |
+| `computed_through` | DATE NOT NULL | the last settled UTC day the result covers |
+| `computed_at` | TIMESTAMPTZ NOT NULL = now() | |
+| `body` | JSONB NOT NULL | the result |
+
+Revoked from PUBLIC with the same admin-scope policy.
+
+### finops_annotation
+
+A dated note on the campaign charts (mig 0259): a release, a holiday, a model price
+change. `campaign_id` NULL puts it on every campaign whose chart holds the day.
+Notes may be removed; adding and removing are audited.
+
+| Column | Type | Notes |
+|---|---|---|
+| `id` | UUID PK | `gen_random_uuid()` |
+| `day` | DATE NOT NULL | UTC day; indexed |
+| `title` | TEXT NOT NULL | 1 to 80 characters |
+| `note` | TEXT | 1 to 280 characters |
+| `campaign_id` | UUID | → `finops_campaign`, cascade; NULL = every campaign |
+| `created_by` | UUID NOT NULL | → `teammate` |
+| `created_at` | TIMESTAMPTZ NOT NULL = now() | |
+
+Revoked from PUBLIC with the same admin-scope policy.
+
 ### spend_rollup_daily
 
 The durable enriched spend rollup (mig 0053; ledger-retention epic) — the
@@ -724,7 +867,9 @@ vector.
 | `basis` | TEXT NOT NULL = `'before-basis'` | in the grain (mig 0200/0201). How the usage got its project: `own-tag` (the person, including "not on a project"), `before-basis` (tagged before the basis was recorded), `own-default`, `assigned`, `none` (not broken down yet) |
 | `assignment_id` | UUID | in the grain. The assignment that placed the usage on `assigned` rows; NULL otherwise |
 | `cost_usd` | NUMERIC(14,6) NOT NULL | |
-| `tokens` | BIGINT NOT NULL | |
+| `tokens` | BIGINT NOT NULL | every token type |
+| `cache_read_tokens` | BIGINT NOT NULL = 0 | the cache-read part of `tokens` (mig 0235); zero on provider rows |
+| `unpriced_tokens` | BIGINT NOT NULL = 0 | the part of `tokens` no rate priced, counted per event before the sum (mig 0258), so a partly priced cell is still flagged. An event says so itself (`v_resolved_usage.unpriced_tokens`, from the reader's `cost_availability` record); a zero cost is not that record, because OpenAI's reported dollars sit on one token-type row of the event. A Codex provider row has tokens and no cost when unpriced. Rows written before it read zero; readers also treat a row with tokens and no dollars as unpriced. Existing Codex rows are rebuilt once by the `usage-rollup` worker's handoff (`kv_store` `usage-rollup`/`unpriced-tokens-0258`) |
 | `record_count` | INTEGER NOT NULL | |
 | `refresh_at` | TIMESTAMPTZ NOT NULL = now() | |
 
@@ -776,12 +921,14 @@ window — raw with `ts_event` below it has been exported + dropped and is serve
 The credential-custody / onboarding unit **above** `provider_org` (mig 0038, the
 two-level lane registry). GitHub: one `manage_billing` credential per enterprise
 lives here. Anthropic: the per-org key stays on `provider_org`.
+OpenAI uses one row per workspace, with an optional Admin key reference and a
+configured metering plan.
 
 | Column | Type | Notes |
 |---|---|---|
 | `id` | UUID PK | |
-| `provider` | TEXT NOT NULL | `anthropic` / `github` |
-| `external_id` | TEXT NOT NULL | GitHub enterprise slug / Anthropic org id |
+| `provider` | TEXT NOT NULL | `anthropic` / `github` / `openai` |
+| `external_id` | TEXT NOT NULL | GitHub enterprise slug, Anthropic org ID or OpenAI workspace UUID |
 | `display_name` | TEXT NOT NULL | |
 | `reconciliation_mode` | TEXT NOT NULL = `indicative` | `reconciled` / `indicative` |
 | `billing` | TEXT NOT NULL = `tracked` | `billed` / `tracked` |
@@ -789,11 +936,43 @@ lives here. Anthropic: the per-org key stays on `provider_org`.
 | `flat_seat_price_usd` | NUMERIC(14,6) | Copilot whole-month flat per-seat license (mig 0072); NULL = no flat row. Anthropic leaves NULL (pure metered) |
 | `included_allowance_usd` | NUMERIC(14,6) | per-user AI-credit allowance in USD (mig 0072); NULL = overage disabled |
 | `github_app_id` | TEXT | GitHub App credential opt-in (mig 0078): NULL = classic PAT mode; non-NULL = App mode (a non-secret integer; only the private key is a secret) |
+| `openai_billing_plan` | TEXT | Required for OpenAI. One of `unconfirmed`, `enterprise-usd`, `enterprise-credits`. Other providers use NULL. |
 | `notes` | TEXT | |
 | `created_at` | TIMESTAMPTZ NOT NULL = now() | |
 
 Constraint: authoritative key `UNIQUE (provider, lower(external_id))` (mig 0062) —
 `external_id` is CHECK-constrained lowercase (the canonical enterprise casing).
+The OpenAI settings constraint keeps workspace rows on the `tracked` policy
+and excludes GitHub billing and App settings. The admin API treats the
+workspace UUID as immutable.
+
+### OpenAI workspace usage
+
+Migration 0252 stores provider usage separately from device telemetry and chargeback.
+Every row belongs to a configured `provider_enterprise` connection.
+
+| Table | Key and purpose |
+|---|---|
+| `openai_workspace_user` | Connection and stable OpenAI user ID. Links an unambiguous, verified directory match to a teammate and records whether the roster still lists the user. A previously verified mapping survives a roster departure or email change. |
+| `openai_workspace_usage_day` | Connection and closed UTC day. Records the configured billing plan and pull time after complete reads with a reported workspace aggregate for that day. |
+| `openai_workspace_daily_usage` | Connection, day, provider user and client ID. The empty user key denotes the separate workspace aggregate. Native credits, native USD, estimated USD, token buckets and activity counts stay in separate nullable fields. Mixed product and model totals stay outside the client rows. A missing measure is SQL NULL and an explicit zero stays zero. |
+
+Usage facts carry stable provider IDs. The pull uses roster email for directory
+matching and leaves it out of the stored rows, alongside names and raw payloads.
+Changing a workspace's configured plan preserves days already imported under
+the previous plan. The worker reports those days as held and imports newly
+observed days under the configured plan.
+
+For live Codex telemetry, `attribution_record.metadata.openai_workspace_hash` carries
+the hash of the selected workspace when one is available. For thread-use deltas,
+`query_source` is `codex-thread-usage` and metadata preserves price provenance, the prior
+observation bound and the coverage decision. An OpenAI credit estimate is separate metadata
+and never populates the ledger's GitHub credit quantity. The backend can match workspace and
+usable day evidence to a configured workspace and mark the row `provider-billed` for the
+comparison. Historical replay without that evidence stays `unknown`. The raw pull stays on the OpenAI workspace
+tables. The comparable residual goes into `unaccounted_usage` with tool `codex` and
+provenance `api-reconciled`. The worker preserves manual assignments when a later pull
+corrects the amount.
 
 ### provider_org
 
@@ -853,6 +1032,31 @@ temporal selection within each tier and `version` as the tie-break.
 Constraint: `EXCLUDE USING gist (scope_key WITH =, effective WITH &&)` — no two
 cards for the same scope may overlap in time (the DB-level enforcement of
 COST-1/COST-4). Migration 0004 seeds a default `list`-basis card.
+
+**The default Claude Code card** (`anthropic:claude-code`, organisation-wide).
+Prices are USD per 1M tokens; cache-write is the 5-minute write price. An Admin
+changes prices by creating a new card (Admin > Rate cards). 0004 and 0061 wrote
+to card 0004 only; 0260 adds its lines to every live organisation-wide
+`list`-basis card still in force, so they reach an install that replaced card
+0004. It skips a model the card already prices in any unit, so an Admin's own
+price for a model is never mixed with list prices, and it records one
+`rate-card-lines-added` audit event (actor `migration:0260`) per card it added
+lines to. Region and Business Unit cards keep only the lines their Admin gave
+them.
+
+| model | input | output | cache-read | cache-write | source |
+|---|---|---|---|---|---|
+| any other model (no line of its own) | 3.00 | 15.00 | 0.30 | 3.75 | mig 0004: placeholder pilot prices (Sonnet 4.x), the fallback |
+| `claude-opus-4-8`, `-4-7`, `-4-6` | 5.00 | 25.00 | 0.50 | 6.25 | mig 0061: Anthropic list prices, 2026-06 |
+| `claude-sonnet-4-6` | 3.00 | 15.00 | 0.30 | 3.75 | mig 0061: Anthropic list prices, 2026-06 |
+| `claude-haiku-4-5` | 1.00 | 5.00 | 0.10 | 1.25 | mig 0061: Anthropic list prices, 2026-06 |
+| `claude-opus-5-5` | 4.00 | 20.00 | 0.20 | 5.00 | mig 0260: Anthropic pricing page, read 2026-12-18 |
+| `claude-sonnet-5-5` | 2.00 | 10.00 | 0.10 | 2.50 | mig 0260: Anthropic pricing page, read 2026-12-18 |
+| `claude-haiku-5-5` | 0.10 | 0.50 | 0.01 | 0.125 | mig 0260: Anthropic pricing page, read 2026-12-18; the price for prompts up to 100,000 tokens (over that: 0.50 / 2.50 / 0.05 / 0.625, not on the card) |
+| `claude-fable-5-2` | 8.00 | 40.00 | 0.20 | 10.00 | mig 0260: Anthropic pricing page, read 2026-12-18 |
+
+The pricing page is <https://platform.claude.com/docs/en/about-claude/pricing>
+(Model pricing table).
 
 ### rate_line
 
@@ -1106,10 +1310,15 @@ Constraints and indexes:
 - `provider_usage_fact_shape_chk` (+ `provider_usage_fact_web_search_chk`,
   mig 0122; `provider_usage_fact_context_window_shape_chk`, mig 0127) — no
   blank `tool`/`model`/`cost_type`/`context_window`, no negative measures.
-- `provider_usage_fact_github_money_grain_chk` (mig 0120) — a `github` row never
-  carries both a `model` and a `cost_usd`: Copilot money is **day grain**
-  (the wire sends no per-model dollars), so the arm writes the day's money on a
-  `model IS NULL` row and the model dimension on separate activity rows.
+- `provider_usage_fact_github_money_grain_chk` (mig 0120, relaxed by mig 0263) — a
+  `github` row carries both a `model` and a `cost_usd` only when its `cost_type`
+  is `ai-credits-billed:<surface>` (`interactive`, `code-review`, `coding-agent`),
+  the money GitHub billing priced per model. Otherwise Copilot money is **day
+  grain** (the metrics report sends no per-model dollars): the arm writes the
+  day's money on a `model IS NULL`, `ai-credits` row and the model dimension on
+  separate activity rows. A billed person-day writes billed rows in place of the
+  day row, summing to the ledger amount exactly; its per-model tokens ride a
+  costless row per model.
 - Indexes: the grain uidx (leads on `source`, serving the transform's prune),
   plus the partial `provider_usage_fact_teammate_date_tool_idx`
   `(teammate_id, date, tool) WHERE teammate_id IS NOT NULL` (mig 0121) — the
@@ -1184,10 +1393,13 @@ is the unit of the needs-tagging worklist: one row, one tagging decision.
 | `tagged_at` / `tagged_by` | TIMESTAMPTZ / UUID → teammate | |
 | `dismissed_at` | TIMESTAMPTZ | worklist state (mig 0094): the teammate decided to leave the day unallocated; the spend stays in every total |
 | `dismissed_cost_usd` | NUMERIC(14,6) | the delta at the moment of dismissal; a materially-grown day is handed back to the queue (`sweepStaleDismissals`) |
-| `model_gap_reason` | TEXT | why the row has no `unaccounted_usage_model` children (mig 0123), stamped by the writer on every recompute: `provider-day-grain` = only github money backs the key (Copilot sends no per-model dollars, mig 0120); `awaiting-provider-detail` = no cost-bearing provider facts have landed yet (transient — the fact lane refreshes hourly against this writer's 2-hour cadence); NULL = children exist, or there is nothing to explain |
+| `surface` | TEXT | `interactive` (CLI / IDE; every non-Copilot tool), `code-review` or `coding-agent` (mig 0242): a Copilot day is one row per surface, each taggable on its own |
+| `surfaces_used` | TEXT[] | a metrics-line App day: the surfaces the person used, from the metrics report; labels only, never a price split. NULL for a day priced per surface (a classic-PAT row or an App day read from GitHub billing; mig 0263) |
+| `pre_surface_split` | BOOLEAN | true for rows written before the split, and for a day's CLI / IDE row when GitHub billing later split a one-line day (the reconciliation engine marks it); a surface first written beside a decided such row inherits that decision once, the coding agent from the day's CLI / IDE row |
+| `model_gap_reason` | TEXT | why the row has no `unaccounted_usage_model` children (mig 0123), stamped by the writer on every recompute: `provider-day-grain` = only day-grain github money backs the key (a day read from the metrics report, not GitHub billing); `awaiting-provider-detail` = no cost-bearing provider facts have landed yet (transient — the fact lane refreshes hourly against this writer's 2-hour cadence); NULL = children exist, or there is nothing to explain |
 
-Constraints: **`UNIQUE (teammate_id, day, tool)`**
-(`unaccounted_usage_teammate_day_tool_unique`) — the upsert key; recompute
+Constraints: **`UNIQUE (teammate_id, day, tool, surface)`**
+(`unaccounted_usage_teammate_day_tool_surface_unique`, mig 0242) — the upsert key; recompute
 updates amounts only and never touches `project_id` / `activity` / `tagged_*`
 (tag-preserving). **Tagged XOR dismissed**
 (`unaccounted_usage_tagged_xor_dismissed`, mig 0094, validated 0095):
@@ -1352,6 +1564,15 @@ effective window. Carries the provenance triple.
 | `effective_from` | TIMESTAMPTZ NOT NULL = now() | |
 | `effective_to` | TIMESTAMPTZ | NULL = currently effective |
 | `source` / `is_pinned` / `last_sync_at` | provenance triple | |
+| `repo_fingerprint` | TEXT | SHA-256 hex of lower-cased `host/owner/name` (scheme, user, port and `.git` removed). A partial unique index allows one live row (`effective_to IS NULL`) per fingerprint. NULL only on rows from before migration 0246 that are not GitHub |
+| `bound_by` / `unbound_by` | UUID -> teammate | Who bound and who removed it |
+
+`effective_from` is the exact instant the repository was bound and `effective_to` the exact instant it was removed. The
+Manage card and the `bind_repo` / `unbind_repo` MCP tools write it, audited as `project-repo-bound` / `project-repo-unbound`.
+A project member binds a repository nobody has bound ("bind for everyone"); only managers and admins change or remove one. A binding made from Home
+has only the fingerprint: `repo_full_name` is NULL and `repo_provider` is `unknown` until someone binds the same repository by name, which fills both.
+`copilot_repo_spend.repo_fingerprint` hashes the billing row's `github.com/<org>/<repo>` the same way, and the By repository
+card joins the two on it.
 
 ### project_assignment
 
@@ -1394,7 +1615,7 @@ Carries the provenance triple. Every allocation row references an
 | `scope_type` | TEXT NOT NULL | `teammate` / `project` / `cou` / `region` — CHECKed to that domain (mig 0131, `NOT VALID`). `cou` is in the CHECK domain; nothing writes it today |
 | `scope_id` | UUID NOT NULL | no FK: the column is shared across scope axes |
 | `teammate_id` | UUID → teammate | per-dev cap (mig 0008); NULL = shared-pool baseline. CHECKed to `project`/`cou` rows |
-| `budget_usd` | NUMERIC(14,2) NOT NULL | |
+| `budget_usd` | NUMERIC(14,2) NOT NULL | amount a month while in force: every UTC calendar month the range touches counts the whole amount (issue 1208). A project's month budget is the latest-starting pool baseline touching the month plus every pool top-up touching it (`server/projects/pool-month.ts`) |
 | `effective` | TSTZRANGE NOT NULL | monthly emission computed at query time |
 | `allocation_kind` | TEXT NOT NULL = `baseline` | `baseline` / `top-up` / `burst` |
 | `created_by` | UUID → teammate | |
@@ -1425,8 +1646,8 @@ with `teammate_id` set and exactly the `effective` range of the pool baseline it
 sits under:
 
 - `POST /allocations/{id}/split` writes every cap with the pool's range, and
-  refuses (422) caps that sum above the pool: the baseline plus the pool
-  top-ups that overlap its period.
+  refuses (422) caps that sum above the pool: the largest UTC month of its
+  period, the baseline plus the pool top-ups in force in that month.
 - `PATCH /allocations/{id}` on a pool baseline moves the caps that share its old
   range to the new one. A cap row itself is refused there (400).
 - Approving a budget request on a `per_dev_fixed` project raises the
@@ -1480,7 +1701,7 @@ request's region (`platform-admin`, or that region's `admin`).
 | `cost_owning_unit_id` | UUID NOT NULL → org_unit | the proposed Business Unit |
 | `wbs_code` / `end_date` | TEXT / TIMESTAMPTZ | optional |
 | `proposed_pm_teammate_id` | UUID NOT NULL → teammate | defaults to the requester |
-| `budget_usd` | NUMERIC(14,2) NOT NULL | > 0 (CHECK) |
+| `budget_usd` | NUMERIC(14,2) NOT NULL | > 0 (CHECK); an amount a month |
 | `budget_from` / `budget_to` | TIMESTAMPTZ NOT NULL | the baseline's period; `budget_from < budget_to` (CHECK) |
 | `justification` | TEXT NOT NULL | |
 | `created_at` | TIMESTAMPTZ NOT NULL = now() | |
@@ -1568,10 +1789,11 @@ The migrations seed one platform row per key, and a missing one is an error, not
 a default. Keys (`server/utils/governance-settings.ts`):
 `velocity.spike_threshold`, `reconciliation.gap_threshold`,
 `reconciliation.epsilon_usd`, `reconciliation.lag_buffer_hours`,
-`placement.default_unit_warn_threshold`, and `projects.pm_own_region_only`.
+`placement.default_unit_warn_threshold`, `projects.pm_own_region_only`, and the
+two work-source switches `work.assistant_source` and `work.detection_source`.
 
-Only `velocity.spike_threshold` and `placement.default_unit_warn_threshold` take
-a region row. The three `reconciliation.*` dials are company-wide: no worker
+Only `velocity.spike_threshold`, `placement.default_unit_warn_threshold` and the
+two `work.*` switches take a region row. The three `reconciliation.*` dials are company-wide: no worker
 reads a region value for them, so the PUT refuses one and the editor offers
 company scope only. A region row saved for them before that rule stays in the
 table, inert: find them with
@@ -1582,6 +1804,52 @@ only 0 or 1, and only at platform scope. 0 lets a Project managers list holder
 create projects in any region; 1 limits them to the region they are placed in
 now, and refuses a holder with no region. It applies to `POST /projects` only:
 admins and request approvals keep their own region scope.
+
+`work.assistant_source` and `work.detection_source` (mig 0241, seeded 0) are
+switches too (0 or 1), but a region row is allowed: an Admin turns one on for
+their region, an Admin of all regions for the company. Each switches on one
+automatic source of the kind of work (the assistant records it, or the plugin
+detects it from git and commands); off until an admin turns it on, and each
+person can still opt out for their own sessions. Shown on Admin, Detection
+thresholds under "Kind of work".
+
+`work.detection_on_from` (mig 0247, platform only) is the epoch second from
+which the detection switch counts as on, 0 for no date. A new install has the
+switch on with no date; an install that existed at 0247 has it on from seven
+days after the upgrade, unless its admin had already switched it on. The
+organisation switch is `work.detection_source = 1 AND now >= work.detection_on_from`
+(`server/work/settings.ts`, `detectionOrgOn`); while it is off the server refuses
+detection stretches. Admin, Settings, Classification (`/admin/policies/classification`,
+`server/api/v1/admin/classification/*`) turns it on now or keeps it off, edits the
+organisation's classification rules (`classification_rule`, at most 200, exact,
+prefix or glob) and shows the last 30 settled days' health per tool. A detection
+stretch older than 24 hours is refused and counted in `classification_late_drop`.
+
+### activity_use_case
+
+A second level under each activity (mig 0241): `activity_type_id`, `region_id`
+(NULL = standard), `label` (1 to 64 characters), `is_standard`, `sort_order`,
+`is_active`. Labels are unique per activity and scope, ignoring case. A region
+admin adds, renames and deactivates the use cases of their own region on Admin,
+Activity tags; the standard ones change only for an Admin of all regions.
+
+### activity_preset and activity_preset_item
+
+A preset (mig 0261) is a short, named list of activity tags that one budget can use in place of
+the organisation's and region's list. `activity_preset`: `key` (unique), `name`, `description`,
+`is_standard`. `activity_preset_item`: `preset_id`, `label` (unique per preset, ignoring case),
+`description`, `sort_order`, `rolls_up_to` (an `activity_type`). `project.activity_preset_id` is the
+budget's pick; NULL means the organisation's list, as before.
+
+Spend stores the tag as text, so a preset tag is stored as written ("Bug Fix"). An item whose name
+is a standard tag rolls up to it; the others roll up to the standard tag of the same kind
+(Bug Fix to Development, Operations to Support and operations). Reports that add budgets
+together (Business Unit, region and enterprise, Kind of work) read a tag as the tag it rolls up to
+through the budget's own preset; a project's own reports show the tags as written. The migration
+seeds one preset, **Software delivery**: Design, Development, Bug Fix, Review, Testing, Release,
+Operations, Coordination, Rework. An item's use cases are those of the tag it rolls up to. Admins pick a preset in the
+project edit dialog (`PATCH /api/v1/admin/projects/{id}` with `activity_preset_id`); there is no
+preset editor yet.
 
 ### limit_policy
 
@@ -1613,8 +1881,8 @@ dialog tells developers to install for this deployment. One row
 | `marketplace_source` | TEXT | `owner/repo` or an `https://` git URL; no whitespace, shell metacharacters or `%` (it ends up in a command the user pastes, and `cmd.exe` expands `%`) |
 | `marketplace_ref` | TEXT | optional pinned ref (Claude only; the Copilot CLI cannot pin) |
 | `marketplace_name` | TEXT | the marketplace's name in `<plugin>@<marketplace>` |
-| `claude_plugin` · `copilot_plugin` | TEXT | plugin names, `[a-z0-9-]{1,64}` |
-| `enabled_clients` | TEXT[] | non-empty subset of `claude-code`, `copilot-cli`; a disabled client's connect buttons are hidden. `claude-code` covers both Claude guides, **Claude Desktop** and **Claude Code CLI**: one tool, two installs |
+| `claude_plugin` · `copilot_plugin` · `codex_plugin` | TEXT | plugin names, `[a-z0-9-]{1,64}` |
+| `enabled_clients` | TEXT[] | non-empty subset of `claude-code`, `copilot-cli`, `codex`; a disabled client's connect buttons are hidden. `claude-code` covers both Claude guides, **Claude Desktop** and **Claude Code CLI**: one tool, two installs |
 | `support_url` | TEXT | optional `https://` link shown in the dialog |
 | `updated_by` · `updated_at` | UUID → teammate · TIMESTAMPTZ | last writer; every write is also an `audit_event` |
 
@@ -1720,8 +1988,9 @@ project shortens what it receives.
 ### Columns on existing tables
 
 - `attribution_record.project_basis` and `unaccounted_usage.project_basis`: how
-  the row got its project (`person-tag`, `repo-claim`, `session-fallback`,
-  `person-none`, `dropped-by-gate`), written where the project is written. NULL
+  the row got its project (`person-tag`, `repo-claim`, `person-none`,
+  `dropped-by-gate`, `repo-binding`, `launch`; older rows may say
+  `session-fallback`), written where the project is written. NULL
   on rows written before the column existed; nothing is guessed.
 - `session_assignment.no_project`: the person's own "not on a project" for a
   session. It excludes a project and a dismissal. No default or assignment

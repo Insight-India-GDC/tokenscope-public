@@ -23,7 +23,7 @@ export interface ScopeHeroReport {
     momDeltaPct: number | null
     chargeMomDeltaPct: number | null
   }
-  copilot: { pending: boolean; partialMonthUnavailable?: boolean }
+  copilot: { pending: boolean; noChargeableOrg?: string | null; partialMonthUnavailable?: boolean; chargeableUsd?: number | null }
   forecast: Forecast | null
   dailyMetrics?: DailyMetric[]
   chargeDaily?: ChargeDailyPoint[]

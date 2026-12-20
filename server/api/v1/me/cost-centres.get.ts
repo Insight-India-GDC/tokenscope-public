@@ -211,7 +211,7 @@ export default defineEventHandler(async (event) => {
     const [spendByProject, residualByCou, allocByProject, totalsFresh] = await Promise.all([
       timePhase('cc-spend', () => completeProjectSpend(tx, monthWindow, { projectIds, rollup })),
       timePhase('cc-residuals', () => completeCostCentreProjectResiduals(tx, couIds, monthWindow, rollup)),
-      timePhase('cc-alloc', () => fetchProjectAllocations(tx, projectIds)),
+      timePhase('cc-alloc', () => fetchProjectAllocations(tx, projectIds, monthWindow)),
       rollup
         ? timePhase('cc-fresh', () => projectTotalsFreshness(tx, projectIds, monthWindow, couIds))
         : Promise.resolve(new Map<string, ProjectAssignedFreshness>()),

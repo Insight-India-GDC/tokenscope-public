@@ -6,6 +6,8 @@ import { allocationScopePredicate } from '../../../auth/allocation-scope'
 import { withRequestRls } from '../../../db/request-rls'
 import { parseTstzrangeText } from '../../../utils/allocation-validation'
 import { fetchProjectAllocations } from '../../../usage/consumption'
+import { requestClock } from '../../../utils/request-clock'
+import { calendarMonthWindow } from '../../../utils/period'
 
 const Query = z.object({
   limit: z.coerce.number().int().positive().max(200).default(100),
@@ -28,6 +30,8 @@ interface Row extends Record<string, unknown> {
 export default defineEventHandler(async (event) => {
   await requireRole(event, 'manager', 'admin')
   const query = await getValidatedQuery(event, (data) => Query.parse(data))
+  // why(invariant): project_budget_now is the budget of this UTC month on the server clock.
+  const thisMonth = calendarMonthWindow(new Date(requestClock(event).now))
 
   const { rows, total, totalLines, budgetNow } = await withRequestRls(event, async (tx) => {
     const dataRows = await tx.execute<Row>(sql`
@@ -74,7 +78,7 @@ export default defineEventHandler(async (event) => {
     const projectIds = [
       ...new Set([...dataRows].filter((r) => r.scope_type === 'project').map((r) => r.scope_id)),
     ]
-    const budgets = await fetchProjectAllocations(tx, projectIds)
+    const budgets = await fetchProjectAllocations(tx, projectIds, thisMonth)
     const c = [...counts][0]
     return {
       rows: [...dataRows],

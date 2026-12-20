@@ -108,7 +108,42 @@ describe('buildOutlook', () => {
     const two = build(r, '2026-07-03', [request(1, '100.00'), request(2, '50.00')])
     expect(two.sentence.endsWith('2 requests wait for you.')).toBe(true)
     expect(two.requests?.leaves_usd).toBe('-250.00')
-    expect(two.requests?.leaves_line).toBe('Approving all requests as asked adds $150, and the project is still $250 over budget.')
+    expect(two.requests?.leaves_line).toBe('Approving all requests as asked adds $150 a month, and the project is still $250 over budget.')
+  })
+
+  it('over a project of several months, a request adds its amount in each month and the prefill spreads the overshoot over the months', () => {
+    const facts = { ...TIMED, endDay: '2026-09-30' }
+    const r = reads({ daily: { '2026-07-01': 300, '2026-07-02': 300 }, budget: 3000 })
+    const o = build(r, '2026-07-03', [request(1, '100.00')], facts)
+    expect(o.requests?.leaves_usd).toBe('2700.00')
+    expect(o.requests?.leaves_line).toBe('Approving the request as asked adds $100 a month and leaves $2,700 to spend to the end.')
+    expect(o.forecast_end_usd).toBe('27300.00')
+    expect(o.budget_request_prefill?.amount_usd).toBe('8100')
+    expect(o.budget_request_prefill?.reason).toBe('Spent $600 of the $3,000 budget by day 3 of 92. At this pace the project ends at $27,300, $24,300 over. Over its 3 months that is $8,100 a month.')
+  })
+
+  it('adds a request only in the frame months the baseline in force now covers, and spreads the prefill over those months', () => {
+    // why(invariant): created 1 Mar with a baseline from 16 Jun to 1 Jan, the frame is Mar to Dec (10 months) and the baseline covers Jun to Dec (7), so $100 a month adds $700.
+    const facts = { createdDay: '2026-03-01', endDay: '2026-12-31', firstSpendDay: null, ended: false }
+    const r = { ...reads({ daily: { '2026-08-09': 3500, '2026-08-10': 3500 }, budget: 7000 }), approvalMonths: 7 }
+    const o = build(r, '2026-08-11', [request(1, '100.00')], facts)
+    expect(o.requests?.leaves_usd).toBe('700.00')
+    expect(o.requests?.leaves_line).toBe('Approving the request as asked adds $100 a month and leaves $700 to spend to the end.')
+    expect(o.forecast_end_usd).toBe('78000.00')
+    expect(o.budget_request_prefill?.amount_usd).toBe('10150')
+    expect(o.budget_request_prefill?.reason).toBe(
+      'Spent $7,000 of the $7,000 budget by day 164 of 306. At this pace the project ends at $78,000, $71,000 over. The budget in force now covers 7 of its 10 months, so that is $10,150 a month.',
+    )
+  })
+
+  it('claims nothing for a request when the baseline in force now does not reach the frame', () => {
+    const facts = { createdDay: '2026-03-01', endDay: '2026-12-31', firstSpendDay: null, ended: false }
+    const r = { ...reads({ daily: { '2026-08-09': 3500, '2026-08-10': 3500 }, budget: 7000 }), approvalMonths: 0 }
+    const o = build(r, '2026-08-11', [request(1, '100.00')], facts)
+    expect(o.requests?.total_usd).toBe('100.00')
+    expect(o.requests?.leaves_usd).toBeNull()
+    expect(o.requests?.leaves_line).toBeNull()
+    expect(o.budget_request_prefill).toBeNull()
   })
 
   it('has no leaves line when there is no budget to add to', () => {

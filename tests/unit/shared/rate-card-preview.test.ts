@@ -15,6 +15,8 @@ import {
 
 const R1 = '9a1e0000-0000-4000-8000-000000000001'
 const R2 = '9a1e0000-0000-4000-8000-000000000002'
+const BU = '9a1e0000-0000-4000-8000-0000000000b1'
+const BU_OTHER = '9a1e0000-0000-4000-8000-0000000000b2'
 const line = (unit: string, cost: number, model: string | null = null): PreviewRateLine => ({ unit, unitQty: 1_000_000, unitCostUsd: cost, model })
 const card = (over: Partial<PreviewCard>): PreviewCard => ({
   regionId: null, version: 1, fromTs: '2026-01-01T00:00:00Z', toTs: null, lines: [line('input', 3)], ...over,
@@ -100,6 +102,28 @@ describe('buildPreview', () => {
     expect(g.newUsd).toBe(6)
     const reg = buildPreview({ month: '2026-11', usage, cards, draft: { regionId: R1, lines: draftLines } })
     expect(reg.newUsd).toBe(6)
+  })
+
+  it('a Business Unit card prices its unit before the region card; a region draft leaves that unit on its own card', () => {
+    const cards = [card({ regionId: R1, version: 4, lines: [line('input', 3)] }), card({ regionId: R1, couId: BU, version: 1, lines: [line('input', 8)] })]
+    const usage = [use({ couId: BU }), use({ couId: BU_OTHER }), use({ couId: null })]
+    expect(cardInForce(cards, '2026-11-10', R1, BU)).toBe(cards[1])
+    expect(cardInForce(cards, '2026-11-10', R1, BU_OTHER)).toBe(cards[0])
+    expect(cardInForce(cards, '2026-11-10', R2, BU)).toBe(cards[1])
+    const reg = buildPreview({ month: '2026-11', usage, cards, draft: { regionId: R1, lines: draftLines } })
+    expect(reg.nowUsd).toBe(8 + 3 + 3)
+    expect(reg.newUsd).toBe(8 + 5 + 5)
+    const bu = buildPreview({ month: '2026-11', usage, cards, draft: { regionId: R1, couId: BU_OTHER, lines: draftLines } })
+    expect(bu.newUsd).toBe(8 + 5 + 3)
+  })
+
+  it('a token type the winning card leaves out is priced by the next card down, as the costing worker prices it', () => {
+    const cards = [card({ lines: [line('input', 3), line('output', 15)] })]
+    const usage = [use({}), use({ tokenType: 'output' })]
+    const r = buildPreview({ month: '2026-11', usage, cards, draft: { regionId: R1, lines: [line('input', 1)] } })
+    expect(r.nowUsd).toBe(18)
+    expect(r.newUsd).toBe(16)
+    expect(r.unpricedNew).toBe(false)
   })
 
   it('flags usage a card cannot price, and reports no usage', () => {

@@ -32,6 +32,7 @@ import {
 import { refreshLanded } from '../scripts/landed-check.mjs'
 import { checkRepoProjectBillable } from '../scripts/project-check.mjs'
 import { readHookInput, reportSessionInstance } from '../scripts/session-report.mjs'
+import { refreshWorkSettings } from '../scripts/work-session.mjs'
 import { enrollIfNeeded } from '../scripts/enroll.mjs'
 import { assertSafeEndpoint, isLoopbackHostname } from '../scripts/endpoint-guard.mjs'
 import { configuredServerUrl } from '../scripts/api-base.mjs'
@@ -652,8 +653,19 @@ async function main() {
     const [, projectResult] = await Promise.all([
       hasBearer ? refreshLanded({ env: globalSettingsEnv() }).catch(() => null) : Promise.resolve(null),
       hasBearer ? checkRepoProjectBillable({ env, cwd }).catch(() => null) : Promise.resolve(null),
+      // why(security): the work settings are refreshed first, so the session report sends the placement hashes only when the organisation switch is on now.
       hasBearer
-        ? reportSessionInstance({ sessionId: hookInput?.session_id, env: globalSettingsEnv() }).catch(() => null)
+        ? refreshWorkSettings({ sessionId: hookInput?.session_id, env: globalSettingsEnv(), dir: claudeInstallStateDir() })
+            .catch(() => null)
+            .then(() =>
+              reportSessionInstance({
+                sessionId: hookInput?.session_id,
+                env: globalSettingsEnv(),
+                cwd: typeof hookInput?.cwd === 'string' ? hookInput.cwd : cwd,
+                launchProject: process.env.TOKENSCOPE_PROJECT,
+              }),
+            )
+            .catch(() => null)
         : Promise.resolve(null),
     ])
     projectWarning = projectBillabilityWarning(projectResult)

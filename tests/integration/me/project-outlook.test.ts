@@ -12,6 +12,7 @@ import { createCapturingDb, type CapturingDb } from '../volume/harness'
 import outlookHandler from '../../../server/api/v1/me/projects/[code]/outlook.get'
 import reportsOutlookHandler from '../../../server/api/v1/reports/project/[code]/outlook.get'
 import type { ProjectOutlookResponse } from '../../../shared/schemas/project-outlook'
+import { fetchProjectFrameBudget } from '../../../server/usage/project-outlook-reads'
 
 const hoisted = vi.hoisted(() => ({ db: undefined as unknown }))
 vi.mock('../../../server/db/index', async (importOriginal) => {
@@ -191,7 +192,8 @@ beforeAll(async () => {
   })
 
   timed = 'OUT-TIMED'
-  timedId = await mkProject(timed, '2026-07-01T08:00:00Z', { endDate: '2026-10-31T00:00:00Z' })
+  // why(invariant): end_date is exclusive (the project has ended from that instant), so a project whose last day is 31 Oct ends at 1 Nov 00:00Z.
+  timedId = await mkProject(timed, '2026-07-01T08:00:00Z', { endDate: '2026-11-01T00:00:00Z' })
   monthly = 'OUT-MONTH'
   const monthlyId = await mkProject(monthly, '2026-03-01T08:00:00Z')
   unbudgeted = 'OUT-NOBUDGET'
@@ -199,7 +201,7 @@ beforeAll(async () => {
   ended = 'OUT-ENDED'
   const endedId = await mkProject(ended, '2026-05-01T08:00:00Z', { endDate: '2026-06-30T00:00:00Z' })
   foreign = 'OUT-FOREIGN'
-  const foreignId = await mkProject(foreign, '2026-07-01T08:00:00Z', { endDate: '2026-10-31T00:00:00Z', region: 'other' })
+  const foreignId = await mkProject(foreign, '2026-07-01T08:00:00Z', { endDate: '2026-11-01T00:00:00Z', region: 'other' })
 
   for (const p of [timedId, monthlyId, unbudgetedId, endedId]) {
     await assign(p, DEV, 'member')
@@ -238,17 +240,17 @@ describe('project outlook route', () => {
   it('answers a member with a project that has an end date: figures, sentence, chart and breakdowns come from one frame', async () => {
     const o = await get(DEV, timed)
     expect(o.frame).toMatchObject({ kind: 'project', from: '2026-07-01', to: '2026-10-31', today: '2026-08-11', days_total: 123, days_gone: 42 })
-    expect(o.budget_usd).toBe('1000.00')
+    expect(o.budget_usd).toBe('4000.00')
     expect(o.used_usd).toBe('650.00')
-    expect(o.used_pct).toBe(65)
+    expect(o.used_pct).toBe(16)
     expect(o.time_gone_pct).toBe(34)
     expect(o.forecast_end_usd).toBe('2964.29')
-    expect(o.sentence).toBe('OUT-TIMED name has used 65% of its AI budget with 34% of its time gone. At this pace it ends at $2,964, $1,964 over the $1,000 budget.')
+    expect(o.sentence).toBe('OUT-TIMED name has used 16% of its AI budget with 34% of its time gone. At this pace it ends at $2,964 of $4,000.')
     expect(o.chart.actual[0]).toEqual({ x: 0, usd: 0, partial: false })
     expect(o.chart.actual.at(-1)).toEqual({ x: 42, usd: 650, partial: true })
     expect(o.chart.actual.at(-2)).toMatchObject({ x: 41, usd: 600, partial: false })
     expect(o.chart.forecast).toEqual({ from: { x: 42, usd: 650 }, to: { x: 123, usd: 2964.29 } })
-    expect(o.chart.pace_end_usd).toBe(1000)
+    expect(o.chart.pace_end_usd).toBe(4000)
     expect(o.chart.table.length).toBeGreaterThan(1)
     expect(o.chart.aria_label).toContain('$650')
   })
@@ -286,8 +288,8 @@ describe('project outlook route', () => {
     expect(boss.viewer.can_decide).toBe(true)
     expect(boss.requests?.items.map((r) => r.reason)).toEqual(['Cutover week', 'Extra research'])
     expect(boss.requests?.total_usd).toBe('500.00')
-    expect(boss.requests?.leaves_usd).toBe('850.00')
-    expect(boss.requests?.leaves_line).toBe('Approving all requests as asked adds $500 and leaves $850 to spend to the end.')
+    expect(boss.requests?.leaves_usd).toBe('5350.00')
+    expect(boss.requests?.leaves_line).toBe('Approving all requests as asked adds $500 a month and leaves $5,350 to spend to the end.')
     expect(boss.sentence.endsWith('2 requests wait for you.')).toBe(true)
   })
 
@@ -320,8 +322,9 @@ describe('project outlook route', () => {
     expect(o.project.ended).toBe(true)
     expect(o.forecast_end_usd).toBeNull()
     expect(o.chart.forecast).toBeNull()
-    expect(o.frame).toMatchObject({ from: '2026-05-01', to: '2026-06-30' })
-    expect(o.sentence).toBe('OUT-ENDED name ended on Jun 30, 2026 having used 50% of its AI budget ($500 of $1,000).')
+    // why(invariant): end_date 30 Jun 00:00Z is exclusive, so the project's last day, and the frame's, is 29 Jun.
+    expect(o.frame).toMatchObject({ from: '2026-05-01', to: '2026-06-29' })
+    expect(o.sentence).toBe('OUT-ENDED name ended on Jun 29, 2026 having used 25% of its AI budget ($500 of $2,000).')
   })
 
   it('starts a project at its first day of spend when that is earlier than its creation', async () => {
@@ -358,7 +361,7 @@ describe('project outlook route', () => {
     const o = await getReports(GRANT_HOLDER, timed)
     expect(o.used_usd).toBe('650.00')
     expect(o.sentence).toBe(
-      'OUT-TIMED name has used 65% of its AI budget with 34% of its time gone. At this pace it ends at $2,964, $1,964 over the $1,000 budget.',
+      'OUT-TIMED name has used 16% of its AI budget with 34% of its time gone. At this pace it ends at $2,964 of $4,000.',
     )
     expect(o.requests).toBeNull()
     expect(o.viewer.can_decide).toBe(false)
@@ -375,7 +378,7 @@ describe('project outlook route', () => {
     const [p] = await t.client<{ id: string }[]>`
       INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id, created_at, end_date)
       VALUES ('OUT-LONG', 'h-OUT-LONG', 'OUT-LONG name', 'billable', ${regionId}::uuid, ${unitId}::uuid,
-              '2025-11-11T08:00:00Z', '2026-12-31T00:00:00Z') RETURNING id::text AS id`
+              '2025-11-11T08:00:00Z', '2027-01-01T00:00:00Z') RETURNING id::text AS id`
     await assign(p!.id, DEV, 'member')
     await spend(p!.id, DEV, '2025-11-15T10:00:00Z', '5.000000', 'Feature work')
     await spend(p!.id, DEV, '2025-12-05T10:00:00Z', '111.000000', 'Feature work')
@@ -395,6 +398,7 @@ describe('project outlook route', () => {
     const statements = capture.drain()
     await capture.end()
 
+    // why(invariant): an end of 1 Jan 00:00Z is exclusive, so the last day is 31 Dec and January is not one of the frame's months.
     expect(o.frame).toMatchObject({ from: '2025-11-11', to: '2026-12-31' })
     expect(o.used_usd).toBe('371.00')
     expect(Object.fromEntries(o.by_kind.map((k) => [k.label, k.cost_usd]))).toEqual({
@@ -408,8 +412,79 @@ describe('project outlook route', () => {
     expect(statements.length).toBeLessThanOrEqual(9)
     const horizon = '2026-06-10T00:00:00.000Z'
     const isInstant = (x: unknown) => typeof x === 'string' && /^[0-9]{4}-[0-9]{2}-[0-9]{2}T00:00:00[.]000Z$/.test(x)
-    const liveStarts = statements.flatMap((st) => st.params.filter(isInstant) as string[])
+    // why(invariant): the two small corrections of the older months read the per-day ledger from the project's start (one row per person, tool and day), never the usage view; every other instant a statement carries starts at the horizon.
+    const corrections = '2025-11-11T00:00:00.000Z'
+    const liveStarts = statements.flatMap((st) => st.params.filter(isInstant) as string[]).filter((x) => x !== corrections)
     expect(liveStarts.every((x) => x >= horizon)).toBe(true)
     expect(statements.some((st) => st.text.includes('usage_rollup_daily') && st.params.includes('2025-11-11'))).toBe(true)
+  })
+})
+
+describe('the frame budget reads every project budget as an amount a month', () => {
+  let monthlyProject = ''
+  const allocate = async (usd: number, range: string, kind: 'baseline' | 'top-up') => {
+    const [evt] = await t.client<{ id: string }[]>`
+      INSERT INTO audit_event (event_type, subject_kind, subject_id, payload)
+      VALUES ('allocation-created', 'project', ${monthlyProject}::uuid, '{}'::jsonb) RETURNING id::text AS id`
+    await t.client`
+      INSERT INTO allocation (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, audit_event_id)
+      VALUES ('project', ${monthlyProject}::uuid, NULL, ${usd}, ${range}::tstzrange, ${kind}, ${evt!.id}::uuid)`
+  }
+
+  beforeAll(async () => {
+    monthlyProject = await mkProject('OUT-MONTHLY-READ', '2026-06-01T08:00:00Z', { endDate: '2026-12-31T00:00:00Z' })
+    await allocate(1000, '[2026-06-16T00:00:00Z,2027-01-01T00:00:00Z)', 'baseline')
+    await allocate(500, '[2026-11-01T00:00:00Z,2026-12-01T00:00:00Z)', 'top-up')
+  })
+
+  const usdOf = async (fromDay: string, toDay: string) => (await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay, toDay }, NOW)).budgetUsd
+
+  it('counts a $1,000 baseline from 16 Jun to 31 Dec once in every month the dates touch, and a one-month top-up only in its month', async () => {
+    expect(await usdOf('2026-10-01', '2026-10-31')).toBe(1000)
+    expect(await usdOf('2026-10-01', '2026-12-31')).toBe(3500)
+    expect(await usdOf('2026-06-01', '2026-12-31')).toBe(7500)
+    expect(await usdOf('2026-10-20', '2026-11-05')).toBe(2500)
+  })
+
+  it('reads a month by overlap: a baseline starting mid-month counts for that whole month, and a month before it has none', async () => {
+    expect(await usdOf('2026-06-01', '2026-06-30')).toBe(1000)
+    expect(await usdOf('2026-11-01', '2026-11-30')).toBe(1500)
+    expect(await usdOf('2026-05-01', '2026-05-31')).toBe(0)
+  })
+
+  it('counts the frame months the baseline in force at approval covers: 7 of Mar to Dec, none of a frame before it', async () => {
+    const at = '2026-08-11T12:00:00.000Z'
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-12-31' }, at)).approvalMonths).toBe(7)
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-05-31' }, at)).approvalMonths).toBe(0)
+    expect((await fetchProjectFrameBudget(t.db, monthlyProject, { fromDay: '2026-03-01', toDay: '2026-12-31' }, '2026-05-15T00:00:00.000Z')).approvalMonths).toBe(0)
+  })
+})
+
+describe('the frame budget counts one baseline a month, the one set last', () => {
+  const allocate = async (projectId: string, usd: number, range: string, kind: 'baseline' | 'top-up') => {
+    const [evt] = await t.client<{ id: string }[]>`
+      INSERT INTO audit_event (event_type, subject_kind, subject_id, payload)
+      VALUES ('allocation-created', 'project', ${projectId}::uuid, '{}'::jsonb) RETURNING id::text AS id`
+    await t.client`
+      INSERT INTO allocation (scope_type, scope_id, teammate_id, budget_usd, effective, allocation_kind, audit_event_id)
+      VALUES ('project', ${projectId}::uuid, NULL, ${usd}, ${range}::tstzrange, ${kind}, ${evt!.id}::uuid)`
+  }
+  const usdOf = async (projectId: string, fromDay: string, toDay: string) => (await fetchProjectFrameBudget(t.db, projectId, { fromDay, toDay }, NOW)).budgetUsd
+
+  it('$1,000 changed to $1,500 from 15 May makes May $1,500, not $2,500, and a May top-up still adds on top', async () => {
+    const projectId = await mkProject('OUT-CHANGED-MID', '2026-04-01T08:00:00Z')
+    await allocate(projectId, 1000, '[2026-04-01T00:00:00Z,2026-05-15T00:00:00Z)', 'baseline')
+    await allocate(projectId, 1500, '[2026-05-15T00:00:00Z,2026-08-01T00:00:00Z)', 'baseline')
+    expect(await usdOf(projectId, '2026-05-01', '2026-05-31')).toBe(1500)
+    expect(await usdOf(projectId, '2026-04-01', '2026-06-30')).toBe(4000)
+    await allocate(projectId, 200, '[2026-05-01T00:00:00Z,2026-06-01T00:00:00Z)', 'top-up')
+    expect(await usdOf(projectId, '2026-05-01', '2026-05-31')).toBe(1700)
+  })
+
+  it('$50 to 15 May then $50 from 15 May is a $50 May', async () => {
+    const projectId = await mkProject('OUT-SAME-MID', '2026-05-01T08:00:00Z')
+    await allocate(projectId, 50, '[2026-05-01T00:00:00Z,2026-05-15T00:00:00Z)', 'baseline')
+    await allocate(projectId, 50, '[2026-05-15T00:00:00Z,2026-06-01T00:00:00Z)', 'baseline')
+    expect(await usdOf(projectId, '2026-05-01', '2026-05-31')).toBe(50)
   })
 })

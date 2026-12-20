@@ -2,7 +2,7 @@ import { describe, it, expect, beforeEach, afterEach } from 'vitest'
 import { mkdtempSync, writeFileSync, existsSync, rmSync, mkdirSync, readFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { spawnSync, spawn } from 'node:child_process'
+import { spawnSync } from 'node:child_process'
 
 const dir = mkdtempSync(join(tmpdir(), 'ts-fwd-life-'))
 const pidFile = join(dir, 'copilot-forwarder.pid')
@@ -16,6 +16,7 @@ const {
   readNewSpans, readAndForward, postWithRetry, _resetStateForTest,
   resolveProjectCodeHash, extractCodeHash,
 } = await import('../../../plugin/scripts/copilot-forwarder.mjs')
+const { markCaptured, isCaptured } = await import('../../../plugin/scripts/copilot-capture-marker.mjs')
 
 const chatLine = (spanId: string) =>
   JSON.stringify({
@@ -92,6 +93,69 @@ describe('R4 — readAndForward rolls back the offset on forward failure', () =>
     const ok = async (spans: unknown[]) => spans.length
     expect(await readAndForward(spanFile, 'test', ok)).toBe(2)
     expect(readNewSpans(spanFile)).toHaveLength(0)
+  })
+})
+
+describe('capture marker — the forwarder stands down only for sessions the extension really sends', () => {
+  const chatFor = (spanId: string, session: string) =>
+    JSON.stringify({
+      type: 'span', name: 'chat m', spanId, endTime: [1780825137, 0],
+      attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.request.model': 'm', 'gen_ai.conversation.id': session, 'gen_ai.usage.input_tokens': 10 },
+    }) + '\n'
+
+  it('settings on, no marker for the session: the spans are forwarded', async () => {
+    const state = mkdtempSync(join(tmpdir(), 'ts-fwd-marker-'))
+    try {
+      const spanFile = join(dir, 'marker-none.ndjson')
+      writeFileSync(spanFile, chatFor('a1', 'sess-a') + chatFor('a2', 'sess-a'))
+      _resetStateForTest()
+      const seen: unknown[][] = []
+      const n = await readAndForward(spanFile, 'test', async (spans: unknown[]) => (seen.push(spans), spans.length), { dir: state })
+      expect(n).toBe(2)
+      expect(seen[0]).toHaveLength(2)
+    } finally {
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('a marker for the session: those spans are not forwarded and the offset still advances; another session is forwarded', async () => {
+    const state = mkdtempSync(join(tmpdir(), 'ts-fwd-marker-'))
+    try {
+      expect(markCaptured('sess-a', { dir: state })).toBe(true)
+      const spanFile = join(dir, 'marker-some.ndjson')
+      writeFileSync(spanFile, chatFor('b1', 'sess-a') + chatFor('b2', 'sess-b') + chatFor('b3', 'sess-a'))
+      _resetStateForTest()
+      const seen: { spanId: string }[][] = []
+      const n = await readAndForward(spanFile, 'test', async (spans: unknown[]) => (seen.push(spans as { spanId: string }[]), spans.length), { dir: state })
+      expect(n).toBe(1)
+      expect(seen[0].map((x) => x.spanId)).toEqual(['b2'])
+      expect(readNewSpans(spanFile)).toHaveLength(0)
+
+      writeFileSync(spanFile, chatFor('b1', 'sess-a') + chatFor('b2', 'sess-b') + chatFor('b3', 'sess-a') + chatFor('b4', 'sess-a'))
+      let called = 0
+      expect(await readAndForward(spanFile, 'test', async () => (called++, 1), { dir: state })).toBe(0)
+      expect(called).toBe(0)
+      expect(readNewSpans(spanFile)).toHaveLength(0)
+    } finally {
+      rmSync(state, { recursive: true, force: true })
+    }
+  })
+
+  it('markers are per session id, refuse unsafe ids, and old ones are pruned', () => {
+    const state = mkdtempSync(join(tmpdir(), 'ts-fwd-marker-'))
+    try {
+      expect(isCaptured('sess-x', { dir: state })).toBe(false)
+      expect(markCaptured('../escape', { dir: state })).toBe(false)
+      expect(markCaptured('', { dir: state })).toBe(false)
+      expect(markCaptured('sess-x', { dir: state })).toBe(true)
+      expect(isCaptured('sess-x', { dir: state })).toBe(true)
+      expect(isCaptured('sess-y', { dir: state })).toBe(false)
+      expect(isCaptured('../sess-x', { dir: state })).toBe(false)
+      expect(markCaptured('sess-new', { dir: state, now: () => Date.now() + 30 * 24 * 3600 * 1000 })).toBe(true)
+      expect(isCaptured('sess-x', { dir: state })).toBe(false)
+    } finally {
+      rmSync(state, { recursive: true, force: true })
+    }
   })
 })
 
@@ -215,52 +279,20 @@ describe('lane: the forwarder decides by the span file, not the environment', ()
       const ch = join(root, 'copilot-home')
       mkdirSync(ch)
       writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
-      const migrated = run(project, state, ch)
-      expect(migrated.status).toBe(0)
-      expect(migrated.stderr).toMatch(/extensions are enabled.*forwarder idle/)
-      expect(existsSync(join(project, '.tokenscope.local', 'copilot-otel.jsonl'))).toBe(true)
-      writeFileSync(join(project, '.tokenscope.local', 'copilot-otel.jsonl'), '{"type":"span"}\n')
-      run(project, state, ch)
+      const span = JSON.stringify({ type: 'span', spanId: 's1', endTime: [1780825137, 0], attributes: { 'gen_ai.operation.name': 'chat', 'gen_ai.conversation.id': 'sess-live', 'gen_ai.usage.input_tokens': 1 } }) + '\n'
+      writeFileSync(join(project, '.tokenscope.local', 'copilot-otel.jsonl'), span)
+      const unmarked = run(project, state, ch)
+      expect(unmarked.stderr).not.toMatch(/forwarder idle|extensions are enabled/)
+      expect(unmarked.stderr).toMatch(/final-forward/)
+      rmSync(join(project, '.tokenscope.local', 'forwarder-offset'), { force: true })
+      mkdirSync(join(state, 'copilot-capture'))
+      writeFileSync(join(state, 'copilot-capture', 'sess-live'), '1')
+      const marked = run(project, state, ch)
+      expect(marked.stderr).not.toMatch(/final-forward|error/)
       const saved = JSON.parse(readFileSync(join(project, '.tokenscope.local', 'forwarder-offset'), 'utf8'))
-      expect(saved.offset).toBe('{"type":"span"}\n'.length)
+      expect(saved.offset).toBe(span.length)
     } finally {
       rmSync(root, { recursive: true, force: true })
     }
   })
-})
-
-describe('a forwarder daemon started before migration stops once setup migrates the device', () => {
-  const FWD = join(__dirname, '../../../plugin/scripts/copilot-forwarder.mjs')
-
-  it('exits on its next tick after extensions are enabled, removing its lock', async () => {
-    const root = mkdtempSync(join(tmpdir(), 'ts-fwd-migrate-'))
-    const state = join(root, 'state')
-    const project = join(root, 'project')
-    const ch = join(root, 'copilot-home')
-    for (const d of [state, ch, join(project, '.tokenscope.local')]) mkdirSync(d, { recursive: true })
-    writeFileSync(join(state, 'config.copilot-cli.json'), JSON.stringify({ instance_id: 'i', logs_endpoint: 'https://127.0.0.1:9/v1/logs' }))
-    writeFileSync(join(project, '.tokenscope.local', 'copilot-otel.jsonl'), '')
-    const env = { ...process.env, TOKENSCOPE_STATE_DIR: state, COPILOT_HOME: ch, TOKENSCOPE_FORWARD_INTERVAL_MS: '1000' }
-    delete env.COPILOT_OTEL_FILE_EXPORTER_PATH
-    delete env.TOKENSCOPE_FWD_PID_FILE
-    delete env.TOKENSCOPE_FWD_OFFSET_FILE
-    const child = spawn(process.execPath, [FWD, 'start'], { cwd: project, env, stdio: ['ignore', 'ignore', 'pipe'] })
-    let stderr = ''
-    child.stderr.on('data', (d) => (stderr += d))
-    const exited = new Promise<number | null>((r) => child.on('exit', (code) => r(code)))
-    try {
-      const pid = join(project, '.tokenscope.local', 'copilot-forwarder.pid')
-      for (let i = 0; i < 100 && !existsSync(pid); i++) await new Promise((r) => setTimeout(r, 100))
-      expect(existsSync(pid)).toBe(true)
-
-      writeFileSync(join(ch, 'settings.json'), JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
-      const code = await Promise.race([exited, new Promise((r) => setTimeout(() => r('still running'), 8000))])
-      expect(code).toBe(0)
-      expect(stderr).toMatch(/forwarder exiting/)
-      expect(existsSync(pid)).toBe(false)
-    } finally {
-      child.kill('SIGKILL')
-      rmSync(root, { recursive: true, force: true })
-    }
-  }, 20_000)
 })

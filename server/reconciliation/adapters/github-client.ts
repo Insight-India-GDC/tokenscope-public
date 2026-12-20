@@ -71,7 +71,54 @@ const AiCreditUsageSchema = z.object({
   timePeriod: z.record(z.string(), z.number()).optional(),
   usageItems: z.array(UsageItemSchema).default([]),
 })
-export type GithubAiCreditUsage = z.infer<typeof AiCreditUsageSchema>
+export type GithubAiCreditUsage = z.infer<typeof AiCreditUsageSchema> & {
+  complete?: boolean
+}
+
+function isNonNegativeNumber(v: unknown): boolean {
+  return typeof v === 'number' && Number.isFinite(v) && v >= 0
+}
+
+// why(provider): the parse defaults absent fields to [] and 0, so completeness is judged on the body before parsing, or a malformed day would read as a day of no usage.
+export function aiCreditUsageComplete(body: unknown, date: { year: number; month: number; day: number }): boolean {
+  if (!body || typeof body !== 'object') return false
+  const b = body as { usageItems?: unknown; timePeriod?: unknown }
+  if (!Array.isArray(b.usageItems)) return false
+  if (b.timePeriod !== undefined && b.timePeriod !== null) {
+    if (typeof b.timePeriod !== 'object') return false
+    const tp = b.timePeriod as Record<string, unknown>
+    if (tp.year !== date.year || tp.month !== date.month || tp.day !== date.day) return false
+  }
+  return b.usageItems.every((item) => {
+    if (!item || typeof item !== 'object') return false
+    const i = item as Record<string, unknown>
+    return isNonNegativeNumber(i.grossQuantity) && isNonNegativeNumber(i.grossAmount)
+  })
+}
+
+// why(provider): money by surface is booked only from a body whose every item names a model and carries finite, non-negative credits and dollars, for the asked day and person.
+export function appBillingDayComplete(
+  body: unknown,
+  date: { year: number; month: number; day: number },
+  login: string | null,
+): boolean {
+  if (!aiCreditUsageComplete(body, date)) return false
+  const b = body as { timePeriod?: unknown; user?: unknown; usageItems: unknown[] }
+  if (!b.timePeriod || typeof b.timePeriod !== 'object') return false
+  if (login !== null && typeof b.user === 'string' && b.user.toLowerCase() !== login.toLowerCase()) return false
+  if (login === null && b.user !== undefined && b.user !== null) return false
+  return b.usageItems.every((item) => {
+    const i = item as Record<string, unknown>
+    const model = typeof i.model === 'string' && i.model.trim() !== ''
+    const optional = (v: unknown) => v === undefined || v === null || isNonNegativeNumber(v)
+    return model && optional(i.discountQuantity) && optional(i.discountAmount) && optional(i.netQuantity) && optional(i.netAmount)
+  })
+}
+
+export interface GithubAppBillingDay {
+  usageItems: GithubUsageItem[]
+  complete: boolean
+}
 
 // why(provider): netAmount has no default: an absent or renamed field must throw, never book a silent $0.
 const BillingUsageItemSchema = z
@@ -228,12 +275,17 @@ const UserMetricsRecordSchema = z
       .catch(undefined),
   })
   .passthrough()
-type UserMetricsRecord = z.infer<typeof UserMetricsRecordSchema>
 
 export interface UserDailyCredits {
   login: string
+  // why(provider): a record without a usable ai_credits_used is NaN, unknown and never zero, so its login stays unasserted.
   credits: number
   raw: unknown
+}
+
+export interface UserDailyReport {
+  rows: UserDailyCredits[]
+  complete: boolean
 }
 
 export interface RawNdjsonRead {
@@ -395,7 +447,8 @@ export class GithubCopilotClient {
       this.fetchOpts,
     )
     if (!res.ok) this.fail('ai_credit/usage', res.status)
-    return AiCreditUsageSchema.parse(await res.json())
+    const body: unknown = await res.json()
+    return { ...AiCreditUsageSchema.parse(body), complete: aiCreditUsageComplete(body, date) }
   }
 
   async rawAiCreditUsagePage(
@@ -423,6 +476,50 @@ export class GithubCopilotClient {
       params: paramPairsOf(url),
       page: await readRawPage(res, { secrets: [this.pat] }),
     }
+  }
+
+  // why(provider): the Enterprise installation's enterprise_billing: read reads per-person ai_credit/usage with an App token (measured); a missing permission keeps its own status so the setup page can name it.
+  private failBilling(status: number): never {
+    const denied = status === 401 || status === 403
+    throw createError({
+      statusCode: denied || status === 404 || status === 429 ? status : 502,
+      statusMessage: denied ? 'Forbidden' : 'Bad Gateway',
+      data: {
+        type: 'https://tokenscope.example.com/errors/github-upstream',
+        title: 'GitHub billing read failed',
+        status,
+        upstreamStatus: status,
+        detail: denied
+          ? `ai_credit/usage returned HTTP ${status}: the GitHub App needs the Enterprise permission "enterprise_billing: read" to read money by surface`
+          : `ai_credit/usage returned HTTP ${status}`,
+      },
+    })
+  }
+
+  private async appBillingDay(login: string | null, date: { year: number; month: number; day: number }): Promise<GithubAppBillingDay> {
+    const app = this.requireApp()
+    const installationId = await app.enterpriseInstallationId(this.enterpriseSlug)
+    if (installationId == null) this.fail('enterprises/{ent}/installation (no install)', 404)
+    const token = await app.installationToken(installationId)
+    const qs = `${login === null ? '' : `user=${encodeURIComponent(login)}&`}year=${date.year}&month=${date.month}&day=${date.day}`
+    const res = await resilientFetch(
+      `${githubApiBase()}/enterprises/${encodeURIComponent(this.enterpriseSlug)}/settings/billing/ai_credit/usage?${qs}`,
+      { headers: this.appHeaders(token) },
+      this.fetchOpts,
+    )
+    if (!res.ok) this.failBilling(res.status)
+    const body: unknown = await res.json()
+    const complete = appBillingDayComplete(body, date, login)
+    const parsed = AiCreditUsageSchema.safeParse(body)
+    return { usageItems: parsed.success ? parsed.data.usageItems : [], complete: complete && parsed.success }
+  }
+
+  async getUserDayBilling(login: string, date: { year: number; month: number; day: number }): Promise<GithubAppBillingDay> {
+    return this.appBillingDay(login, date)
+  }
+
+  async getEnterpriseDayBilling(date: { year: number; month: number; day: number }): Promise<GithubAppBillingDay> {
+    return this.appBillingDay(null, date)
   }
 
   async getAiCreditUsageMonth(login: string, year: number, month: number): Promise<GithubAiCreditUsage> {
@@ -502,9 +599,13 @@ export class GithubCopilotClient {
     return out
   }
 
-  // why(provider): Per-user ai_credit/usage is unreachable with any App token on enterprise-owned orgs, so App mode reads consumption from the metrics report.
+  // why(provider): the metrics report is the App's day total per person; its money by surface comes from getUserDayBilling.
 
   async getUserDailyCredits(day: string): Promise<UserDailyCredits[]> {
+    return (await this.getUserDailyReport(day)).rows
+  }
+
+  async getUserDailyReport(day: string): Promise<UserDailyReport> {
     const app = this.requireApp()
     const installationId = await app.enterpriseInstallationId(this.enterpriseSlug)
     if (installationId == null) this.fail('enterprises/{ent}/installation (no install)', 404)
@@ -523,6 +624,7 @@ export class GithubCopilotClient {
       this.fail(`copilot metrics users-1-day (report_day ${report.report_day} != requested ${day})`, res.status)
     }
     const out: UserDailyCredits[] = []
+    let complete = true
     for (const link of report.download_links) {
       if (!link.startsWith('https://')) this.fail('copilot metrics report download (non-HTTPS link)', 0)
       // why(provider): Signed blob URL: send no auth header, a bearer breaks the pre-signed signature.
@@ -537,18 +639,32 @@ export class GithubCopilotClient {
       for (const raw of (await dl.text()).split('\n')) {
         const line = raw.trim()
         if (!line) continue
-        let parsed: UserMetricsRecord
+        // why(provider): a record nobody can be named for could be anyone's usage, so it makes the whole day incomplete; a named record that fails the schema makes only that login unknown.
+        let json: unknown
         try {
-          parsed = UserMetricsRecordSchema.parse(JSON.parse(line))
+          json = JSON.parse(line)
         } catch {
+          complete = false
           continue
         }
-        const login = parsed.user_login
-        if (!login) continue
-        out.push({ login, credits: parsed.ai_credits_used ?? 0, raw: parsed })
+        const named = json && typeof json === 'object' ? (json as { user_login?: unknown; day?: unknown }) : null
+        const login = typeof named?.user_login === 'string' ? named.user_login.trim() : ''
+        if (!login) {
+          complete = false
+          continue
+        }
+        if (typeof named?.day === 'string' && named.day !== day) complete = false
+        const parsed = UserMetricsRecordSchema.safeParse(json)
+        if (!parsed.success) {
+          out.push({ login, credits: Number.NaN, raw: json })
+          continue
+        }
+        const credits = parsed.data.ai_credits_used
+        // why(provider): GitHub documents ai_credits_used as non-nullable, so a missing or negative value is malformed: unknown, not zero.
+        out.push({ login, credits: typeof credits === 'number' && credits >= 0 ? credits : Number.NaN, raw: parsed.data })
       }
     }
-    return out
+    return { rows: out, complete }
   }
 
   private userDailyCreditsUrl(day: string): string {

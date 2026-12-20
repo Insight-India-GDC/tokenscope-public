@@ -6,6 +6,8 @@ import {
   measureUsageViewDay,
   rebuildM365Rollup,
   seedAlertVolume,
+  seedFinopsSnapshot,
+  seedFinopsCampaign,
   seedAssignedVolume,
   setHeavyDefault,
   seedM365Volume,
@@ -21,6 +23,8 @@ import { SUGGESTION_MIN_TAGGED } from '#shared/schemas/worklist'
 import {
   ASSIGNED_FIRST_LOAD,
   ASSIGNED_GATE_ROUTES,
+  CAMPAIGN_FIRST_LOAD,
+  CAMPAIGN_GATE_ROUTES,
   DEFAULT_GATE_ROUTES,
   OPERATOR_GATE_ROUTES,
   TODAY_HEAVY_GATE_ROUTES,
@@ -37,6 +41,8 @@ import {
   createCapturingDb,
   explainText,
   loadRelationSizes,
+  onRunner,
+  overTargetNote,
   planFacts,
   readText,
   replayAnalyzed,
@@ -110,7 +116,7 @@ beforeAll(async () => {
   fx = await seedVolume(t, { ...CI_VOLUME, todayHeavyRows: TODAY_HEAVY_ROWS, todayHeavyPastDays: TODAY_HEAVY_PAST_DAYS, weekends: 'anchor' })
   viewDay = await measureUsageViewDay(t, fx.lastUsageDay)
   const sizes = await loadRelationSizes(capture.client)
-  for (const route of GATE_ROUTES.filter((r) => !r.alertVolume && !r.endedProject)) {
+  for (const route of GATE_ROUTES.filter((r) => !r.alertVolume && !r.endedProject && !r.finopsSnapshot && !r.finopsCampaign)) {
     results.set(route.id, await runGateRouteTimed(capture, route, fx, sizes))
   }
   // why(invariant): a close-out answers only for an ended project, so the heavy person's project is ended for these routes alone and put back after.
@@ -129,6 +135,23 @@ beforeAll(async () => {
   }
   for (const route of TODAY_HEAVY_GATE_ROUTES) {
     results.set(route.id, await runGateRouteTimed(capture, route, fx, sizes))
+  }
+  const snapshot = await seedFinopsSnapshot(t)
+  try {
+    for (const route of GATE_ROUTES.filter((r) => r.finopsSnapshot)) {
+      results.set(route.id, await runGateRouteTimed(capture, route, fx, sizes))
+    }
+    const campaign = await seedFinopsCampaign(t, fx)
+    fx.campaignId = campaign.id
+    try {
+      for (const route of [...GATE_ROUTES.filter((r) => r.finopsCampaign), ...CAMPAIGN_GATE_ROUTES]) {
+        results.set(route.id, await runGateRouteTimed(capture, route, fx, sizes))
+      }
+    } finally {
+      await campaign.cleanup()
+    }
+  } finally {
+    await snapshot.cleanup()
   }
   const alerts = await seedAlertVolume(t, fx)
   fx.alertManager = alerts.manager
@@ -504,24 +527,28 @@ function describeRoutes(routes: readonly GateRoute[]): void {
       )
 
       if (route.timeCeilingMs) {
-        const cap = route.timeCeilingMs
+        const cap = onRunner(route.timeCeilingMs)
         const timed = route.pending?.time ? it.fails : it
-        timed(route.pending?.time ? `still answers in more than ${cap} ms (until ${route.pending.time})` : `answers in at most ${cap} ms (held while it is over 1.5 s)`, () => {
+        timed(route.pending?.time ? `still answers in more than ${cap} ms on a CI runner (until ${route.pending.time})` : `answers in at most ${cap} ms on a CI runner, its ${route.timeCeilingMs} ms target with the runner margin (held while it is over 1.5 s)`, () => {
           const r = resultOf(route.id)
           expect(r.error).toBeNull()
           expect(r.ms, r.firstMs ? `timed twice: ${r.firstMs} ms, then ${r.ms} ms` : undefined).toBeLessThanOrEqual(cap)
+          const note = overTargetNote(route.id, r.ms, route.timeCeilingMs)
+          if (note) console.warn(note)
         })
       }
 
       if (route.exportCeiling) {
         const cap = route.exportCeiling
-        it(`exports at most ${cap.rows} rows, ${cap.bytes} bytes, in ${cap.ms} ms`, () => {
+        it(`exports at most ${cap.rows} rows, ${cap.bytes} bytes, in ${onRunner(cap.ms)} ms on a CI runner`, () => {
           const r = resultOf(route.id)
           expect(r.error).toBeNull()
           expect(r.largestList).toBeGreaterThan(0)
           expect(r.largestList).toBeLessThanOrEqual(cap.rows)
           expect(r.bytes).toBeLessThanOrEqual(cap.bytes)
-          expect(r.ms, r.firstMs ? `timed twice: ${r.firstMs} ms, then ${r.ms} ms` : undefined).toBeLessThanOrEqual(cap.ms)
+          expect(r.ms, r.firstMs ? `timed twice: ${r.firstMs} ms, then ${r.ms} ms` : undefined).toBeLessThanOrEqual(onRunner(cap.ms))
+          const note = overTargetNote(`${route.id} export`, r.ms, cap.ms)
+          if (note) console.warn(note)
         })
       }
 
@@ -566,6 +593,15 @@ describe('volume gate: routes', () => {
 
 describe('volume gate: pages', () => {
   describePages(GATE_ROUTES, PAGE_FIRST_LOAD)
+})
+
+describe('volume gate: a FinOps campaign with no stored result', () => {
+  describe('routes', () => {
+    describeRoutes(CAMPAIGN_GATE_ROUTES)
+  })
+  describe('pages', () => {
+    describePages(CAMPAIGN_GATE_ROUTES, CAMPAIGN_FIRST_LOAD)
+  })
 })
 
 describe('volume gate: the fleet operator (issue 762): routes', () => {

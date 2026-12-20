@@ -50,7 +50,7 @@ export default defineEventHandler(async (event) => {
       UNION ALL
       SELECT 'repos_mapped' AS entity, COUNT(*)::text AS count
         FROM repo_project_map rpm JOIN project p ON p.id = rpm.project_id
-       WHERE p.region_id = ${regionId}::uuid
+       WHERE p.region_id = ${regionId}::uuid AND rpm.effective_to IS NULL
       UNION ALL
       SELECT 'admins' AS entity, COUNT(*)::text AS count
         FROM teammate WHERE region_id = ${regionId}::uuid AND role = 'admin' AND is_active = TRUE

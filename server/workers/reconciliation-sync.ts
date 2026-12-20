@@ -45,10 +45,32 @@ export interface ReconcileSyncResult {
   copilotSeatPageShort: number
   copilotSeatOrgsUnavailable: number
   copilotSeatRosterIncomplete: number
+  copilotRowsSuperseded: number
+  copilotGroupsHeld: number
+  copilotLoginDaysUnasserted: number
+  copilotBillingSplitDays: number
+  copilotBillingHeldDays: number
+  copilotBillingFallbackDays: number
+  copilotBillingCallsDeferred: number
+  copilotBillingPermissionDenied: number
+  copilotBillingUnresolvedDays: number
+  copilotBillingUnresolvedUsd: number
 }
 
 function utcDay(d: Date): string {
   return d.toISOString().slice(0, 10)
+}
+
+function daysBefore(now: Date, n: number): string {
+  const d = new Date(now)
+  d.setUTCDate(d.getUTCDate() - n)
+  return utcDay(d)
+}
+
+// why(provider): GitHub settles a day within two full UTC days after it closes, so the 06 UTC run re-reads from D-4.
+export function githubSyncWindow(now: Date): { startDate: string; endDate: string } {
+  // why(provider): D-4 rather than D-3, so one missed 06:00 run still pulls every day settled.
+  return { startDate: daysBefore(now, now.getUTCHours() === 6 ? 4 : 1), endDate: utcDay(now) }
 }
 
 export async function runReconciliationSync(
@@ -58,9 +80,7 @@ export async function runReconciliationSync(
   const now = opts?.now ?? new Date()
   const runId = opts?.runId ?? null
   const endDate = utcDay(now)
-  const y = new Date(now)
-  y.setUTCDate(y.getUTCDate() - 1)
-  const startDate = utcDay(y)
+  const startDate = daysBefore(now, 1)
 
   const dials = await resolveGovernanceSettings(db, [
     GOV_RECONCILIATION_EPSILON_USD,
@@ -93,6 +113,16 @@ export async function runReconciliationSync(
     copilotSeatPageShort: 0,
     copilotSeatOrgsUnavailable: 0,
     copilotSeatRosterIncomplete: 0,
+    copilotRowsSuperseded: 0,
+    copilotGroupsHeld: 0,
+    copilotLoginDaysUnasserted: 0,
+    copilotBillingSplitDays: 0,
+    copilotBillingHeldDays: 0,
+    copilotBillingFallbackDays: 0,
+    copilotBillingCallsDeferred: 0,
+    copilotBillingPermissionDenied: 0,
+    copilotBillingUnresolvedDays: 0,
+    copilotBillingUnresolvedUsd: 0,
   }
 
   const orgs = await db.execute<{ external_org_id: string }>(sql`
@@ -171,9 +201,32 @@ export async function runReconciliationSync(
     if (credential.appKeyMirrorWarning) result.githubCredentialMirrorWarnings += 1
     try {
       const adapter = factory(db, { externalRef: e.external_id, credential })
-      const lines = await adapter.pull({ startDate, endDate })
-      const r = await runReconcileEngine(db, lines, { now, runId, epsilonUsd, lagBufferHours })
-      if (pullCoversRecentWindow({ startingAt: startDate, endingAt: endDate }, GITHUB_USAGE_PULL_REACH_DAYS)) {
+      const window = { ...githubSyncWindow(now), now }
+      // why(invariant): the adapter states which login-days it fetched whole, so the engine replaces only those and holds the rest (copilot-day-correction.md).
+      const pulled = adapter.pullWithAssertions
+        ? await adapter.pullWithAssertions(window)
+        : { lines: await adapter.pull(window), assertions: undefined }
+      const r = await runReconcileEngine(db, pulled.lines, {
+        now,
+        runId,
+        epsilonUsd,
+        lagBufferHours,
+        assertions: pulled.assertions,
+      })
+      result.copilotRowsSuperseded += r.superseded
+      result.copilotGroupsHeld += r.held
+      result.copilotLoginDaysUnasserted += r.unasserted
+      const billing = 'billing' in pulled ? pulled.billing : undefined
+      if (billing) {
+        result.copilotBillingSplitDays += billing.splitPersonDays
+        result.copilotBillingHeldDays += billing.heldPersonDays
+        result.copilotBillingFallbackDays += billing.fallbackPersonDays
+        result.copilotBillingCallsDeferred += billing.deferredCalls
+        if (billing.permissionDenied) result.copilotBillingPermissionDenied += 1
+        result.copilotBillingUnresolvedDays += billing.unresolved.length
+        result.copilotBillingUnresolvedUsd += billing.unresolved.reduce((n, u) => n + u.usd, 0)
+      }
+      if (pullCoversRecentWindow({ startingAt: window.startDate, endingAt: window.endDate }, GITHUB_USAGE_PULL_REACH_DAYS)) {
         await recordSourceObserved(db, 'pull', githubUsageSource(e.external_id))
       }
       result.rowsWritten += r.recordsWritten

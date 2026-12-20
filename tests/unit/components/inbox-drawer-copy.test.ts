@@ -382,4 +382,10 @@ describe('the budget-ending drawer', () => {
     expect(text).toContain('no later budget is set')
     expect(primaryAction({ ...withTargets('budget-ending') } as never)?.label).toBe('Open project')
   })
+
+  it('for a project with no end date, names the last budget day and no project end', () => {
+    const text = JSON.stringify(drawerCopy({ ...withTargets('budget-ending'), body: { projectName: 'Harbour', lastBudgetDay: '2026-12-31', projectLastDay: null } } as never))
+    expect(text).toContain('no later budget is set.')
+    expect(text).not.toContain('the project itself runs to')
+  })
 })

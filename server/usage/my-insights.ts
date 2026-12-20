@@ -75,7 +75,7 @@ export async function loadMyInsights(tx: Tx, teammateId: string, clock: ServerCl
     fetchInsightCellsFromWindow(tx, teammateId, window),
     fetchSignalCells(tx, teammateId, window),
     fetchCatalog(tx),
-    fetchRateLines(tx),
+    fetchRateLines(tx, { teammateId }),
     ackAndTrialRows(tx, teammateId, clock),
   ])
   return composeInsights(tx, teammateId, clock, { cells, signals, catalog, lines, rows, window })

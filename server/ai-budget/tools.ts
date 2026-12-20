@@ -4,13 +4,14 @@ import type { BudgetToolKey } from '../../shared/schemas/ai-budget'
 import type {
   AiBudgetTools,
   ClaudePanel,
+  CodexPanel,
   GithubPanel,
   MicrosoftPanel,
   ToolPanelBase,
 } from '../../shared/ai-budget/types'
 import { readCompanyBudgets, sumBudget } from './budget-reader'
-import { GITHUB_IDLE_DAYS, MICROSOFT_IDLE_DAYS, loadForecastContext, type ToolRun } from './forecast-loader'
-import { clockOf, monthTotal, round2, statusOf } from './summary'
+import { GITHUB_IDLE_DAYS, MICROSOFT_IDLE_DAYS, loadForecastContext, type ForecastContext, type ToolRun } from './forecast-loader'
+import { clockOf, codexMonth, codexOf, codexStatus, monthTotal, round2, statusOf, NO_FORECAST_WORDS } from './summary'
 import { claudePeopleActive } from './usage-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -37,6 +38,7 @@ function base(
     budget_year_usd: budget,
     spent_year_usd: run.spentUsd,
     no_bill: run.noBill,
+    not_chargeable_note: run.notChargeable,
     forecast_year_usd: run.forecast.year_usd,
     status: st.status,
     over_by_usd: st.over_by_usd,
@@ -52,6 +54,41 @@ function base(
       spent_usd: run.noBill ? null : round2(monthTotal(run, m.month)),
       budget_usd: budgets[i] ?? null,
     })),
+  }
+}
+
+function codexPanel(ctx: ForecastContext, budgets: (number | null)[], year: number): CodexPanel {
+  const cur = ctx.today.slice(0, 7)
+  const inYear = cur.startsWith(`${year}-`)
+  const month = inYear ? cur : `${year}-12`
+  const budget = sumBudget(budgets)
+  const codex = codexOf(ctx)
+  return {
+    tool: 'openai',
+    label: 'OpenAI Codex',
+    shape: 'indicative-usage',
+    indicative: true,
+    codex,
+    budget_year_usd: budget,
+    spent_year_usd: ctx.codex.yearUsd,
+    no_bill: false,
+    forecast_year_usd: null,
+    ...codexStatus(budget, ctx.codex.yearUsd),
+    forecast: {
+      tool: 'openai', label: 'OpenAI Codex', estimated: true, status: 'none', reason: 'indicative-only',
+      settled_day_count: 0, settled_through: null, daily_mean_usd: null, months: [], year_usd: null,
+      basis_current: NO_FORECAST_WORDS['indicative-only'], basis_later: '', incomplete: [],
+    },
+    month: {
+      month,
+      budget_usd: budgets[inYear ? Number(cur.slice(5, 7)) - 1 : 11] ?? null,
+      spent_usd: codexMonth(ctx, month),
+      days_left: inYear ? utcDaysInMonth(`${cur}-01`) - utcDayOfMonth(ctx.today) + 1 : 0,
+    },
+    chart: Array.from({ length: 12 }, (_, i) => {
+      const m = `${year}-${String(i + 1).padStart(2, '0')}`
+      return { month: m, spent_usd: codexMonth(ctx, m), budget_usd: budgets[i] ?? null }
+    }),
   }
 }
 
@@ -133,8 +170,10 @@ export async function buildTools(
     }
   }
 
+  panels.push(codexPanel(ctx, budgets.tools.openai ?? none, args.year))
+
   const companyBudget = sumBudget(budgets.company)
-  const toolBudgets = ctx.runs.map((r) => ({ tool: r.tool, label: r.label, budget_usd: sumBudget(budgets.tools[r.tool] ?? none) }))
+  const toolBudgets = [...ctx.runs, { tool: 'openai' as const, label: 'OpenAI Codex' }].map((r) => ({ tool: r.tool, label: r.label, budget_usd: sumBudget(budgets.tools[r.tool] ?? none) }))
   const toolSum = round2(toolBudgets.reduce((a, t) => a + (t.budget_usd ?? 0), 0))
   const diff = companyBudget === null ? null : round2(companyBudget - toolSum)
   const companyForecast = ctx.company.year_usd
@@ -153,7 +192,8 @@ export async function buildTools(
       direction: diff === null ? 'not-comparable' : diff === 0 ? 'equal' : diff > 0 ? 'company-not-given-to-tools' : 'tools-exceed-company',
       spent_usd: spent,
       forecast_usd: companyForecast,
-      left_out: ctx.runs.filter((r) => r.noBill).map((r) => r.label),
+      left_out: ctx.runs.filter((r) => r.noBill && !r.notChargeable).map((r) => r.label),
+      not_chargeable: ctx.runs.flatMap((r) => (r.notChargeable ? [{ tool: r.tool, label: r.label, note: r.notChargeable }] : [])),
       over_by_usd: companyBudget !== null && companyForecast !== null && companyForecast > companyBudget && ctx.company.excluded.length === 0
         ? round2(companyForecast - companyBudget)
         : null,

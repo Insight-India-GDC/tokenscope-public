@@ -1,6 +1,7 @@
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import { conversationKeysMatchSql } from '../db/conversation-key'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -64,8 +65,7 @@ export async function sessionDays(tx: Tx, teammateId: string, keys: readonly str
   const rows = await tx.execute<{ day: string }>(sql`
     SELECT DISTINCT (ar.ts_event AT TIME ZONE 'UTC')::date::text AS day
       FROM attribution_record ar
-     WHERE ar.teammate_id = ${teammateId}::uuid
-       AND COALESCE(ar.claude_session_id, ar.instance_id::text) = ANY(${sql.param([...keys])}::text[])`)
+     WHERE ar.teammate_id = ${teammateId}::uuid AND ${conversationKeysMatchSql(keys)}`)
   return [...rows].map((r) => r.day)
 }
 

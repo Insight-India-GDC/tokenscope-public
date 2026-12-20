@@ -1,3 +1,4 @@
+import { modelDisplay } from '../format/model-display'
 import { isProviderUsageProvenance } from '../usage/provenance'
 
 export const MODEL_GAP_REASONS = [
@@ -65,6 +66,13 @@ function reasonOfKey(key: string): string | null {
   return idx === -1 ? null : key.slice(idx + 1)
 }
 
+// why(invariant): a named model shows the family label the page knows; a key the family table does not know (a surface such as Copilot code review) keeps the label the server gave it, which is canonical, so the id never shows.
+export function modelRowLabel(key: string, serverLabel: string): string {
+  if (modelBucketKind(key) !== 'model') return serverLabel
+  const shown = modelDisplay(key)
+  return shown.family === 'other' ? serverLabel : shown.label
+}
+
 export function modelBucketNote(key: string): string | null {
   if (modelBucketKind(key) === 'model') return null
   if (key === BILLED_NO_MODEL_KEY) {
@@ -72,7 +80,7 @@ export function modelBucketNote(key: string): string | null {
   }
   switch (reasonOfKey(key)) {
     case 'provider-day-grain':
-      return 'Copilot reports this money per day, with no per-model dollars. Splitting it across models would be a ratio, not a measurement.'
+      return 'TokenScope has only the day\'s total for this money. Splitting it across models would be a ratio, not a measurement.'
     case 'awaiting-provider-detail':
       return 'No per-model provider facts have landed for this day yet. The fact lane refreshes on its own cadence; this heals itself.'
     case 'provider-revision-drift':

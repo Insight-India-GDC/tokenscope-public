@@ -1,7 +1,7 @@
 // why(perf): reads issued in one event-loop wave go to Postgres as one statement; results come back through JSON, so batch only helpers whose row handling reads numerics, dates and arrays the same either way.
 import { sql, type SQL, type SQLWrapper } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
-import { currentPhaseName, nextReadLabel, recordReadTiming } from '../observability/request-timing'
+import { currentPhaseName, nextReadLabel, recordReadTiming, recordWaveTiming } from '../observability/request-timing'
 import { shareRequestAllowance } from '../utils/base-allowance'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
@@ -33,25 +33,37 @@ export function batchedReads<T extends Db>(db: T): T {
     const timed = wave.some((p) => p.label !== undefined)
     const clock = (name: string) =>
       sql`(extract(epoch FROM clock_timestamp()) * 1000)::float8 AS ${sql.identifier(name)}`
+    // why(perf): each result leaves as text and is parsed here, so its rendering is timed inside its own read and the wave can say how large the results were and how long parsing them took.
     const cols = wave.flatMap((p, i) => {
-      const read = sql`(SELECT COALESCE(jsonb_agg(to_jsonb(q)), '[]'::jsonb) FROM (${p.query}) q) AS ${sql.identifier(`r${i}`)}`
+      const read = sql`(SELECT COALESCE(jsonb_agg(to_jsonb(q)), '[]'::jsonb)::text FROM (${p.query}) q) AS ${sql.identifier(`r${i}`)}`
       return timed ? [read, clock(`t${i}`)] : [read]
     })
     if (timed) cols.unshift(clock('t_start'))
     try {
+      const t0 = performance.now()
       const [row] = [...(await db.execute(sql`SELECT ${sql.join(cols, sql`, `)}`))] as Record<string, unknown>[]
+      const t1 = performance.now()
+      const results = wave.map((_, i) => {
+        const v = row?.[`r${i}`]
+        return (typeof v === 'string' ? JSON.parse(v) : v) as Record<string, unknown>[]
+      })
       if (timed && row) {
-        let prev = Number(row.t_start)
+        const parseMs = performance.now() - t1
+        const sizes = wave.map((_, i) => {
+          const v = row[`r${i}`]
+          return typeof v === 'string' ? Buffer.byteLength(v) : undefined
+        })
+        const start = Number(row.t_start)
+        let prev = start
         wave.forEach((p, i) => {
           const at = Number(row[`t${i}`])
-          if (p.label !== undefined) recordReadTiming(p.label, at - prev)
+          if (p.label !== undefined) recordReadTiming(p.label, at - prev, sizes[i])
           prev = at
         })
+        const bytes = sizes.reduce<number>((sum, n) => sum + (n ?? 0), 0)
+        recordWaveTiming(performance.now() - t0, prev - start, wave.length, { parseMs, bytes })
       }
-      wave.forEach((p, i) => {
-        const v = row?.[`r${i}`]
-        p.resolve((typeof v === 'string' ? JSON.parse(v) : v) as Record<string, unknown>[])
-      })
+      wave.forEach((p, i) => p.resolve(results[i]!))
     } catch (err) {
       for (const p of wave) p.reject(err)
     }

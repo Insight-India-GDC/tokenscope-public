@@ -191,6 +191,7 @@ export interface ProviderSplitEntry {
 }
 
 export interface ProviderSplit {
+  codex?: ProviderSplitEntry
   claudeCode: ProviderSplitEntry
   copilotCli: ProviderSplitEntry
   copilotAgent: ProviderSplitEntry
@@ -233,7 +234,7 @@ export interface ChargeDowBucket {
 
 export interface AcrossTrendPoint {
   day: string
-  key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'other'
+  key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'codex' | 'other'
   value: number
 }
 
@@ -260,6 +261,7 @@ export interface Seasonality {
 
 export interface ActiveTrendPoint {
   day: string
+  codex?: number
   claudeCode: number
   copilot: number
 }
@@ -378,6 +380,7 @@ export interface ReportMeta {
 export function vendorLabel(vendor: string | null | undefined): string {
   const v = (vendor ?? '').toLowerCase()
   if (v.includes('anthropic') || v === 'claude') return 'Anthropic'
+  if (v === 'openai' || v === 'codex') return 'OpenAI Codex'
   if (v.includes('github') || v.includes('copilot')) return 'GitHub Copilot'
   return vendor ? vendor.charAt(0).toUpperCase() + vendor.slice(1) : 'Provider'
 }

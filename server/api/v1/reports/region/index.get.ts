@@ -42,6 +42,7 @@ import { providerStatesForWindow } from '../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { copilotChargebackEnabled, copilotFinanceMode } from '../../../../reports/copilot-mode'
 import { resolveVelocitySpikeThreshold } from '../../../../reports/velocity'
+import { githubChargeability, githubNotChargeableNote } from '../../../../billed/github-chargeability'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
 import { requestClock } from '../../../../utils/request-clock'
 import type { ReportMeta } from '../../../../../shared/reports/types'
@@ -93,6 +94,7 @@ export default defineEventHandler(async (event) => {
         chargeDaily,
         chargebackLanes,
         coverage,
+        copilotChargeability,
       ] = await Promise.all([
         fetchAcrossKpis(tx, win, { copilotChargeback, momMonthRange, now }),
         fetchAcrossRegionCards(tx, win, { copilotChargeback }),
@@ -109,6 +111,7 @@ export default defineEventHandler(async (event) => {
         ),
         fetchAcrossChargebackLanes(tx, win, { copilotChargeback }),
         reportCoverageMeta(tx),
+        githubChargeability(tx),
       ])
       const perPerson = await fetchAcrossPerPerson(tx, win, {
         momMonthRange,
@@ -158,6 +161,7 @@ export default defineEventHandler(async (event) => {
         copilot: {
           mode: copilotFinanceMode(),
           pending: !copilotChargeback,
+          noChargeableOrg: githubNotChargeableNote(copilotChargeability),
           partialMonthUnavailable: kpis.copilotPartialMonthUnavailable,
           chargeableUsd:
             copilotChargeback && !kpis.copilotPartialMonthUnavailable
@@ -198,6 +202,7 @@ export default defineEventHandler(async (event) => {
       chargebackLanes,
       threshold,
       coverage,
+      copilotChargeability,
     ] = await Promise.all([
       fetchRegionalKpis(tx, scope, win, { copilotChargeback, momMonthRange, now }),
       scope.ou ? [] : fetchRegionalPractices(tx, scope, win),
@@ -216,6 +221,7 @@ export default defineEventHandler(async (event) => {
       fetchRegionalChargebackLanes(tx, scope, win, { copilotChargeback }),
       resolveVelocitySpikeThreshold(tx, scope.effectiveRegionId),
       reportCoverageMeta(tx),
+      githubChargeability(tx),
     ])
 
     const asOf = kpis.asOfDate ? new Date(`${kpis.asOfDate}T00:00:00.000Z`) : null
@@ -266,6 +272,7 @@ export default defineEventHandler(async (event) => {
       copilot: {
         mode: copilotFinanceMode(),
         pending: !copilotChargeback,
+        noChargeableOrg: githubNotChargeableNote(copilotChargeability),
         partialMonthUnavailable: kpis.copilotPartialMonthUnavailable,
         chargeableUsd:
           copilotChargeback && !kpis.copilotPartialMonthUnavailable

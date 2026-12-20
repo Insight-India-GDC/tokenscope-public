@@ -12,6 +12,7 @@ import {
   uniqueIndex,
 } from 'drizzle-orm/pg-core'
 import { teammate, region, orgUnit } from './identity'
+import type { OpenaiBillingPlan } from '../../scripts/openai-billing-plan'
 
 const tstzrange = customType<{ data: string }>({
   dataType() {
@@ -106,6 +107,7 @@ export const providerEnterprise = pgTable(
     flatSeatPriceUsd: numeric('flat_seat_price_usd', { precision: 14, scale: 6 }),
     includedAllowanceUsd: numeric('included_allowance_usd', { precision: 14, scale: 6 }),
     githubAppId: text('github_app_id'),
+    openaiBillingPlan: text('openai_billing_plan').$type<OpenaiBillingPlan>(),
     overageAllocationPolicy: text('overage_allocation_policy').notNull().default('consumption-share'),
     notes: text('notes'),
     createdAt: timestamp('created_at', { withTimezone: true }).notNull().defaultNow(),

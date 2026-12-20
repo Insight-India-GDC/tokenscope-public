@@ -4,6 +4,8 @@ import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runBudgetAlert } from '../../../server/workers/budget-alert'
 import { fetchProjectAllocations } from '../../../server/usage/consumption'
+import { calendarMonthWindow } from '../../../server/utils/period'
+import { fetchProjectBudgets } from '../../../server/reporting/engine/budget-axis'
 import { countsForViewer } from '../../../server/alerts'
 import { withRlsContext, type RlsContext } from '../../../server/db/rls'
 import * as schema from '../../../drizzle/schema'
@@ -18,6 +20,7 @@ let rateCardVersion: number
 
 const NOW = new Date('2026-05-15T12:00:00Z')
 const MONTH = '2026-05'
+const monthOf = (iso: string) => calendarMonthWindow(new Date(iso))
 
 type Kind = 'over-budget' | 'budget-nearly-used'
 
@@ -381,15 +384,49 @@ describe('runBudgetAlert: which projects are over, and the facts the condition c
     expect(await episodes('budget-nearly-used', projectId)).toHaveLength(0)
   })
 
-  it('SUCCESSIVE BASELINES do not double the cap (only the one in force now counts)', async () => {
+  it('SUCCESSIVE BASELINES in one month: only the one set last counts, so $50 then $50 from 15 May is a $50 May cap', async () => {
     const projectId = await createProject('BA-SUCCESSIVE')
     await createBaselineAllocation(projectId, '50.00', '[2026-05-01T00:00:00+00,2026-05-15T00:00:00+00)')
     await createBaselineAllocation(projectId, '50.00', '[2026-05-15T00:00:00+00,2026-06-01T00:00:00+00)')
-    await recordSpend(projectId, '80.00', new Date('2026-05-10T10:00:00Z'))
+    await recordSpend(projectId, '60.00', new Date('2026-05-10T10:00:00Z'))
 
     await runBudgetAlert(t.db, { now: NOW })
     const row = await openCondition('over-budget', projectId)
     expect(row!.facts.capUsd).toBe(50)
+  })
+
+  it('A BUDGET CHANGED MID-MONTH: $1,000 changed to $1,500 from 15 May makes May $1,500, top-ups still added on top', async () => {
+    const projectId = await createProject('BA-CHANGED')
+    await createBaselineAllocation(projectId, '1000.00', '[2026-04-01T00:00:00+00,2026-05-15T00:00:00+00)')
+    await createBaselineAllocation(projectId, '1500.00', '[2026-05-15T00:00:00+00,2026-08-01T00:00:00+00)')
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf(NOW.toISOString()))).get(projectId)).toBe(1500)
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf('2026-04-15T00:00:00.000Z'))).get(projectId)).toBe(1000)
+    await addTopUp(projectId, '200.00', '[2026-05-01T00:00:00+00,2026-05-10T00:00:00+00)')
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf(NOW.toISOString()))).get(projectId)).toBe(1700)
+  })
+
+  it("THE PROJECT PAGE'S MONTH: a baseline starting later in the month counts for that whole month, and a top-up that ended earlier in it still counts after it ends", async () => {
+    const projectId = await createProject('BA-MONTH-OVERLAP')
+    await createBaselineAllocation(projectId, '200.00', '[2026-05-20T00:00:00+00,2026-08-01T00:00:00+00)')
+    await addTopUp(projectId, '30.00', '[2026-05-01T00:00:00+00,2026-05-10T00:00:00+00)')
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf(NOW.toISOString()))).get(projectId)).toBe(230)
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf('2026-05-31T23:59:59.999Z'))).get(projectId)).toBe(230)
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf('2026-06-15T00:00:00.000Z'))).get(projectId)).toBe(200)
+    expect((await fetchProjectAllocations(t.db, [projectId], monthOf('2026-04-30T23:59:59.999Z'))).get(projectId)).toBeUndefined()
+  })
+
+  it('A CHOSEN PERIOD: a window over May and June adds both months (the page reader and the report reader alike), a window ending at 1 June is May alone, and a month-to-date window is its month', async () => {
+    const projectId = await createProject('BA-WINDOW')
+    await createBaselineAllocation(projectId, '200.00', '[2026-05-20T00:00:00+00,2026-08-01T00:00:00+00)')
+    await addTopUp(projectId, '30.00', '[2026-05-01T00:00:00+00,2026-05-10T00:00:00+00)')
+    const read = async (startIso: string, endIso: string) => (await fetchProjectAllocations(t.db, [projectId], { startIso, endIso })).get(projectId)
+    expect(await read('2026-05-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z')).toBe(430)
+    expect(await read('2026-05-16T00:00:00.000Z', '2026-06-11T00:00:00.000Z')).toBe(430)
+    expect(await read('2026-05-01T00:00:00.000Z', '2026-06-01T00:00:00.000Z')).toBe(230)
+    expect(await read('2026-05-01T00:00:00.000Z', NOW.toISOString())).toBe(230)
+    expect(await read('2026-07-01T00:00:00.000Z', '2026-07-01T00:00:00.000Z')).toBe(200)
+    const report = await fetchProjectBudgets(t.db as never, [projectId], { startIso: '2026-05-01T00:00:00.000Z', endIso: '2026-07-01T00:00:00.000Z' })
+    expect(report.get(projectId)).toBe(430)
   })
 
   it('MID-MONTH BASELINE: the cap is the budget the project page shows, baseline and top-up together', async () => {
@@ -397,7 +434,7 @@ describe('runBudgetAlert: which projects are over, and the facts the condition c
     await createBaselineAllocation(projectId, '1000.00', '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)')
     await addTopUp(projectId, '25.00', '[2026-05-10T00:00:00+00,2026-06-01T00:00:00+00)')
     await recordSpend(projectId, '30.00', new Date('2026-05-12T10:00:00Z'))
-    const page = await fetchProjectAllocations(t.db, [projectId], NOW.toISOString())
+    const page = await fetchProjectAllocations(t.db, [projectId], monthOf(NOW.toISOString()))
     expect(page.get(projectId)).toBe(1025)
 
     await runBudgetAlert(t.db, { now: NOW })

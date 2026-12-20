@@ -26,6 +26,7 @@ export default defineEventHandler(async (event) => {
     marketplaceName: body.marketplace_name,
     claudePlugin: body.claude_plugin,
     copilotPlugin: body.copilot_plugin,
+    codexPlugin: body.codex_plugin,
     enabledClients: body.enabled_clients,
     supportUrl: body.support_url,
   }

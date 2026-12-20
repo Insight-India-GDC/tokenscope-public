@@ -3,6 +3,8 @@ import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { m365Aggregates, m365DisclosureOf, rollupLive, type M365AggregateRow } from './m365-lane'
 import { oneProjectRowsSql, type OneProjectReadOptions, type SpendWindow } from './complete-spend'
+import { activityKey, activityLabel } from './activity-key'
+import { projectMonthBudget } from '../projects/pool-month'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -29,12 +31,14 @@ export async function completeProjectSpendByMonthActivity(
 ): Promise<MonthActivitySpend> {
   const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
   const rows = await db.execute<M365AggregateRow & { month: string; activity: string | null; cost_usd: string }>(sql`
-    SELECT to_char(u.ts_event AT TIME ZONE 'UTC', 'YYYY-MM') AS month, NULLIF(u.activity, '') AS activity,
+    SELECT g.*, ${activityLabel(sql`g.k`)} AS activity FROM (
+    SELECT to_char(u.ts_event AT TIME ZONE 'UTC', 'YYYY-MM') AS month, ${activityKey(sql`u.activity`)} AS k,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            ${m365Aggregates(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}
       FROM ${src.rows} u
      WHERE ${src.where}
-     GROUP BY 1, NULLIF(u.activity, '')
+     GROUP BY 1, ${activityKey(sql`u.activity`)}
+    ) g
   `)
   return monthActivityOf([...rows])
 }
@@ -42,37 +46,24 @@ export async function completeProjectSpendByMonthActivity(
 // why(perf): days before the refresh horizon come from the daily rollup, one row per month and kind of work.
 export async function fetchProjectOlderMonthActivity(db: AnyDb, projectId: string, fromDay: string, beforeDay: string): Promise<MonthActivitySpend> {
   const rows = await db.execute<M365AggregateRow & { month: string; activity: string | null; cost_usd: string }>(sql`
-    SELECT to_char(u.day, 'YYYY-MM') AS month, NULLIF(u.activity, '') AS activity,
+    SELECT g.*, ${activityLabel(sql`g.k`)} AS activity FROM (
+    SELECT to_char(u.day, 'YYYY-MM') AS month, ${activityKey(sql`u.activity`)} AS k,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
            ${m365Aggregates(sql`u.day`)}
       FROM ${rollupLive} u
      WHERE u.project_id = ${projectId}::uuid
        AND u.day >= ${fromDay}::date AND u.day < ${beforeDay}::date
-     GROUP BY 1, NULLIF(u.activity, '')
+     GROUP BY 1, ${activityKey(sql`u.activity`)}
+    ) g
   `)
   return monthActivityOf([...rows])
 }
 
-// why(invariant): an allocation is a period total, so each month gets the share of it that the days in that month make of the days it covers; the months of one allocation add back to it once. An allocation with no end is counted whole, as the frame budget does.
+// why(invariant): a budget is an amount a month, so each UTC calendar month gets that month's budget in full (poolRowsOfMonth), with no share by days; one with no end counts in every month from its start, and an empty range touches no month.
 export async function fetchProjectMonthlyBudgets(db: AnyDb, projectId: string, firstMonth: string, lastMonth: string): Promise<Map<string, number>> {
   const rows = await db.execute<{ month: string; usd: string }>(sql`
-    SELECT to_char(m, 'YYYY-MM') AS month,
-           COALESCE(SUM(CASE
-             WHEN a.id IS NULL THEN 0
-             WHEN upper_inf(a.effective) THEN a.budget_usd
-             WHEN upper(a.effective) = lower(a.effective) THEN 0
-             ELSE a.budget_usd
-                  * extract(epoch FROM (upper(x.overlap) - lower(x.overlap)))
-                  / extract(epoch FROM (upper(a.effective) - lower(a.effective)))
-           END), 0)::text AS usd
-      FROM generate_series(${`${firstMonth}-01`}::date, ${`${lastMonth}-01`}::date, interval '1 month') m
-      LEFT JOIN allocation a
-        ON a.scope_type = 'project' AND a.scope_id = ${projectId}::uuid
-       AND a.allocation_kind IN ('baseline', 'top-up')
-       AND a.teammate_id IS NULL
-       AND a.effective && tstzrange(m::timestamptz, (m + interval '1 month')::timestamptz, '[)')
-      LEFT JOIN LATERAL (SELECT a.effective * tstzrange(m::timestamptz, (m + interval '1 month')::timestamptz, '[)') AS overlap) x ON TRUE
-     GROUP BY 1
+    SELECT to_char(m.mstart, 'YYYY-MM') AS month, COALESCE(${projectMonthBudget(sql`${projectId}::uuid`, sql`m.mstart`)}, 0)::text AS usd
+      FROM generate_series(${`${firstMonth}-01`}::date::timestamp, ${`${lastMonth}-01`}::date::timestamp, interval '1 month') AS m(mstart)
   `)
   return new Map([...rows].map((r) => [r.month, Number(r.usd)]))
 }

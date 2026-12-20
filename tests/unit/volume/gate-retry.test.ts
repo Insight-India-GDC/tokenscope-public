@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { routeTimeLimitMs, runGateRouteTimed, type RouteResult } from '../../integration/volume/harness'
+import { RUNNER_TIME_MARGIN, onRunner, overTargetNote, routeTimeLimitMs, runGateRouteTimed, type RouteResult } from '../../integration/volume/harness'
 import type { GateRoute } from '../../volume/routes'
 
 const route = (extra: Partial<GateRoute> = {}) => ({ id: 'r', page: 'p', timeCeilingMs: 1_500, ...extra }) as GateRoute
@@ -113,5 +113,28 @@ describe('runGateRouteTimed', () => {
     expect(routeTimeLimitMs(route({ timeCeilingMs: undefined, exportCeiling: { rows: 1, bytes: 1, ms: 4_000 } }))).toBe(4_000)
     expect(routeTimeLimitMs(route({ exportCeiling: { rows: 1, bytes: 1, ms: 1_000 } }))).toBe(1_000)
     expect(routeTimeLimitMs(route({ timeCeilingMs: undefined }))).toBeUndefined()
+  })
+})
+
+describe('the time caps on a CI runner', () => {
+  it('block at the target times the runner margin, so a 1046 ms answer passes a 1000 ms target and a 1600 ms one fails it', () => {
+    expect(RUNNER_TIME_MARGIN).toBe(1.5)
+    expect(onRunner(1_000)).toBe(1_500)
+    expect(1_046).toBeLessThanOrEqual(onRunner(1_000))
+    expect(1_600).toBeGreaterThan(onRunner(1_000))
+    expect(onRunner(800)).toBe(1_200)
+  })
+})
+
+describe('the note for a time over its target', () => {
+  it('names a route over its target but inside the runner margin, as a CI warning', () => {
+    expect(overTargetNote('reports/teammate/[id]', 1_100, 1_000)).toBe(
+      '::warning title=Volume gate::reports/teammate/[id] took 1100 ms, over its 1000 ms target but inside the runner margin',
+    )
+  })
+
+  it('says nothing at or under the target, or past the margin where the test fails instead', () => {
+    expect(overTargetNote('r', 1_000, 1_000)).toBeNull()
+    expect(overTargetNote('r', 1_501, 1_000)).toBeNull()
   })
 })

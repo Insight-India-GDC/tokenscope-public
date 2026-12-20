@@ -1,11 +1,7 @@
-import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import {
   TIER_BANDS,
-  bandForModel,
   type ContextWindowExposure,
-  type ExposureKind,
-  type ExposureUnit,
   type TierBand,
   type TierExposure,
   type TierExposureArm,
@@ -13,40 +9,22 @@ import {
   type TierExposureCell,
 } from '../../../shared/reports/tier-exposure'
 import { compareContextBands } from '../../../shared/reports/context-window'
-import { fetchCatalog, resolveTier, type CatalogEntry } from '../../usage/insights'
+import {
+  KNOWN_EXPOSURE_PROVIDERS,
+  exposureContextWindow,
+  exposureKind,
+  exposureNote,
+  exposureUnit,
+  isIndicativeProvider,
+} from '../../../shared/usage/provider-capabilities'
+import { tierExposure, type CodexSource } from '../../usage/spend'
+import type { TierExposureRow } from '../../usage/spend/types'
 import type { UsageWindow } from '../params'
-import { clipToDetailFloor } from '../../../shared/reports/provider-detail-floor'
-import { providerRetentionMonths } from '../../usage/provider-retention'
-import { scopeSql, type FinanceScope } from './scope'
+import type { FinanceScope } from './scope'
+
+export { codexSourceOf, type CodexSource } from '../../usage/spend'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
-
-const KNOWN_PROVIDERS = ['anthropic', 'github'] as const
-
-// why(provider): github ai_credits_used sits at the record root at day grain, so Copilot money cannot be banded by model.
-function kindFor(provider: string): ExposureKind {
-  return provider === 'github' ? 'mix-only' : 'cost-and-tokens'
-}
-
-function unitFor(provider: string): ExposureUnit {
-  return provider === 'github' ? 'interactions' : 'tokens'
-}
-
-const UNBANDED_NOTE: Record<string, string> = {
-  github: 'No model split exists for Copilot credits.',
-}
-
-export interface TierExposureFactRow extends Record<string, unknown> {
-  provider: string
-  model: string | null
-  context_window: string | null
-  day: string
-  spend: string
-  tokens: string
-  token_rows: number
-  interactions: string
-  interaction_rows: number
-}
 
 interface Acc {
   spendUsd: number
@@ -62,81 +40,32 @@ export async function fetchTierExposure(
   tx: Tx,
   scope: FinanceScope,
   window: UsageWindow,
+  codex?: CodexSource,
 ): Promise<TierExposure> {
-  const windowStart = window.startIso.slice(0, 10)
-  const windowEnd = window.endIso.slice(0, 10)
-
-  // why(invariant): the floor, the rows and the presence flags come back from ONE statement, one snapshot, and the rows are clamped to that same floor (in the aggregate, so the date bounds stay constants for the planner), so a retirement cannot land between them and a late row below the floor is never read.
-  // why(perf): MIN(date) IS NOT NULL, not EXISTS; an EXISTS on a common value plans as a sequential scan of the whole lane.
-  const [facts] = [
-    ...(await tx.execute<{ floor: string | null; anthropic: boolean; github: boolean; facts: TierExposureFactRow[] }>(sql`
-    WITH f AS (SELECT archived_through AS floor FROM provider_usage_archive_state WHERE id = 'singleton')
-    SELECT (SELECT floor::text FROM f) AS floor,
-           (SELECT MIN(date) FROM provider_usage_fact WHERE provider = 'anthropic') IS NOT NULL AS anthropic,
-           (SELECT MIN(date) FROM provider_usage_fact WHERE provider = 'github')    IS NOT NULL AS github,
-           COALESCE((
-             SELECT json_agg(q ORDER BY q.day) FILTER (WHERE q.day >= COALESCE((SELECT floor::text FROM f), '0000-00-00'))
-             FROM (
-               SELECT provider,
-                      model,
-                      context_window::text AS context_window,
-                      to_char(date, 'YYYY-MM-DD') AS day,
-                      COALESCE(SUM(cost_usd), 0)::text                                       AS spend,
-                      COALESCE(SUM(COALESCE(input_tokens, 0) + COALESCE(output_tokens, 0)), 0)::text AS tokens,
-                      COUNT(*) FILTER (WHERE input_tokens IS NOT NULL
-                                          OR output_tokens IS NOT NULL)::int                 AS token_rows,
-                      COALESCE(SUM(COALESCE(requests, 0)), 0)::text                          AS interactions,
-                      COUNT(*) FILTER (WHERE requests IS NOT NULL)::int                      AS interaction_rows
-               FROM v_provider_usage_fact_current
-               WHERE ${scopeSql(scope)}
-                 AND date >= ${windowStart}::date
-                 AND date <  ${windowEnd}::date
-               GROUP BY provider, model, context_window, date
-             ) q
-           ), '[]'::json) AS facts`)),
-  ]
-  const catalog = await fetchCatalog(tx)
-  const rows = facts?.facts ?? []
-  // why(invariant): tier bands need the model and token detail the lane keeps for the retention window; below the archive floor the window is clipped, never partly answered, and the card's window says the clipped period.
-  const detail = clipToDetailFloor(windowStart, windowEnd, facts?.floor ?? null, providerRetentionMonths())
-  const { startDate, endDate } = detail
-  const everWritten = new Set<string>()
-  if (facts?.anthropic) everWritten.add('anthropic')
-  if (facts?.github) everWritten.add('github')
-
-  const lastDay = new Date(Date.parse(`${endDate}T00:00:00.000Z`) - 86_400_000).toISOString().slice(0, 10)
-  const built = buildTierExposure([...rows], catalog, everWritten, {
-    from: startDate,
-    to: lastDay < startDate ? startDate : lastDay,
-  })
-  return detail.detailFrom
-    ? { ...built, detailFrom: detail.detailFrom, detailNote: detail.detailNote, detailRetired: detail.retired }
+  const read = await tierExposure(tx, { finance: scope, window, ...(codex ? { codex } : {}) })
+  const built = buildTierExposure(read.rows, new Set(read.everWritten), read.window)
+  return read.detail.detailFrom
+    ? { ...built, detailFrom: read.detail.detailFrom, detailNote: read.detail.detailNote, detailRetired: read.detail.retired }
     : built
 }
 
 export function buildTierExposure(
-  rows: readonly TierExposureFactRow[],
-  catalog: readonly CatalogEntry[],
+  rows: readonly TierExposureRow[],
   everWritten: ReadonlySet<string>,
   window: { from: string; to: string },
 ): TierExposure {
-  const providers = new Set<string>([...KNOWN_PROVIDERS, ...rows.map((r) => r.provider)])
-
-  const bandCache = new Map<string, TierBand>()
-  const bandOf = (model: string | null): TierBand => {
-    if (!model) return 'no-model'
-    const hit = bandCache.get(model)
-    if (hit) return hit
-    const band = bandForModel(model, resolveTier(model, [...catalog]))
-    bandCache.set(model, band)
-    return band
-  }
+  const providers = new Set<string>([...KNOWN_EXPOSURE_PROVIDERS, ...rows.map((r) => r.provider)])
 
   const arms: TierExposureArm[] = []
   for (const provider of providers) {
-    const kind = kindFor(provider)
-    const unit = unitFor(provider)
     const mine = rows.filter((r) => r.provider === provider)
+    const indicative = isIndicativeProvider(provider)
+    // why(invariant): a source that prices a model only on a billed day bands its money only where the window holds a row priced by model; a window of day totals alone is reported whole.
+    const kind = exposureKind(provider, mine.some((r) => r.dims.model != null && r.usd !== 0))
+    const unit = exposureUnit(provider)
+    const contextGrain = exposureContextWindow(provider)
+    let unbandedTokens = 0
+    let dayGrainUsd = 0
 
     const periodTotals = new Map<TierBand, Acc>()
     const dayTotals = new Map<string, Map<TierBand, Acc>>()
@@ -146,20 +75,28 @@ export function buildTierExposure(
     let ctxUnbandedSpendUsd = 0
 
     for (const r of mine) {
-      const band = bandOf(r.model)
-      const spend = Number(r.spend)
+      const spend = r.usd
+      const day = r.dims.day ?? ''
+      // why(invariant): indicative usage is banded only where model AND price are both known; the mixed-model carrier and unpriced rows sit outside every tier.
+      if (indicative && !r.measured) {
+        unbandedSpendUsd += spend
+        unbandedTokens += r.tokens + r.unpricedTokens
+        continue
+      }
+      const band = (r.tier ?? 'no-model') as TierBand
       const banded = kind === 'cost-and-tokens' ? spend : 0
       if (kind === 'mix-only') unbandedSpendUsd += spend
+      dayGrainUsd += r.gaps.filter((g) => g.reason === 'provider-day-grain').reduce((a, g) => a + g.usd, 0)
 
-      const consumption = unit === 'interactions' ? Number(r.interactions) : Number(r.tokens)
-      const counted = unit === 'interactions' ? r.interaction_rows > 0 : r.token_rows > 0
+      const consumption = unit === 'interactions' ? r.interactions : r.tokens
+      const counted = unit === 'interactions' ? r.interactionsMeasured : r.tokensMeasured
 
-      if (kind === 'cost-and-tokens') {
-        if (r.context_window !== null) {
-          const ctx = ctxBands.get(r.context_window) ?? { spendUsd: 0, tokens: null }
+      if (kind === 'cost-and-tokens' && !indicative && contextGrain !== 'none') {
+        if (r.contextWindow !== null && contextGrain === 'banded') {
+          const ctx = ctxBands.get(r.contextWindow) ?? { spendUsd: 0, tokens: null }
           ctx.spendUsd += spend
-          if (r.token_rows > 0) ctx.tokens = (ctx.tokens ?? 0) + Number(r.tokens)
-          ctxBands.set(r.context_window, ctx)
+          if (r.tokensMeasured) ctx.tokens = (ctx.tokens ?? 0) + r.tokens
+          ctxBands.set(r.contextWindow, ctx)
         } else {
           ctxUnbandedSpendUsd += spend
         }
@@ -170,15 +107,15 @@ export function buildTierExposure(
       addConsumption(period, consumption, counted)
       periodTotals.set(band, period)
 
-      let byBand = dayTotals.get(r.day)
+      let byBand = dayTotals.get(day)
       if (!byBand) {
         byBand = new Map<TierBand, Acc>()
-        dayTotals.set(r.day, byBand)
+        dayTotals.set(day, byBand)
       }
-      const day = byBand.get(band) ?? { spendUsd: 0, consumption: null }
-      day.spendUsd += banded
-      addConsumption(day, consumption, counted)
-      byBand.set(band, day)
+      const dayAcc = byBand.get(band) ?? { spendUsd: 0, consumption: null }
+      dayAcc.spendUsd += banded
+      addConsumption(dayAcc, consumption, counted)
+      byBand.set(band, dayAcc)
     }
 
     const bandedSpendUsd = [...periodTotals.values()].reduce((a, b) => a + b.spendUsd, 0)
@@ -214,7 +151,7 @@ export function buildTierExposure(
     }
 
     let contextWindow: ContextWindowExposure | null = null
-    if (kind === 'cost-and-tokens') {
+    if (kind === 'cost-and-tokens' && !indicative && contextGrain !== 'none') {
       const ctxBandedSpendUsd = [...ctxBands.values()].reduce((a, b) => a + b.spendUsd, 0)
       const ctxCountedTokens = [...ctxBands.values()].reduce<number | null>(
         (a, b) => (b.tokens === null ? a : (a ?? 0) + b.tokens),
@@ -246,7 +183,8 @@ export function buildTierExposure(
       unit,
       bandedSpendUsd,
       unbandedSpendUsd,
-      unbandedNote: unbandedSpendUsd > 0 ? (UNBANDED_NOTE[provider] ?? null) : null,
+      unbandedNote: exposureNote(provider, { dayGrain: dayGrainUsd > 0, unplaced: indicative && (unbandedSpendUsd > 0 || unbandedTokens > 0) }),
+      ...(indicative ? { basis: 'indicative' as const, unbandedTokens } : {}),
       totalConsumption,
       consumptionCoveredSpendUsd,
       bands,
@@ -256,8 +194,8 @@ export function buildTierExposure(
   }
 
   const rank = (p: string) => {
-    const i = (KNOWN_PROVIDERS as readonly string[]).indexOf(p)
-    return i === -1 ? KNOWN_PROVIDERS.length : i
+    const i = KNOWN_EXPOSURE_PROVIDERS.indexOf(p)
+    return i === -1 ? KNOWN_EXPOSURE_PROVIDERS.length : i
   }
   arms.sort((a, b) => rank(a.provider) - rank(b.provider) || a.provider.localeCompare(b.provider))
 

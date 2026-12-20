@@ -276,7 +276,7 @@ describe('GET /api/v1/ai-budget/budgets', () => {
     expect(out.default_year).toBe(new Date().getUTCFullYear())
     expect(out.can_set_company).toBe(true)
     expect(out.company.total).toBe('35.50')
-    expect(out.tools.map((x) => x.key)).toEqual(['anthropic', 'github'])
+    expect(out.tools.map((x) => x.key)).toEqual(['anthropic', 'github', 'openai'])
     expect(out.tools.find((x) => x.key === 'anthropic')!.total).toBe('600.00')
     expect(out.units.map((u) => u.id).sort()).toEqual([unit.a, unit.b].sort())
     const dflt = (await get('platform', 'platform-admin')) as { year: number }

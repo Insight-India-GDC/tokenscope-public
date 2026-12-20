@@ -277,7 +277,8 @@ describe('decideAttributionStall (A2.2, ar-H2 — the UNIFIED streak semantic + 
   it.each([
     ['inside the window (14:59 after)', 15 * MIN - 1000, null],
     ['exactly one window after (inclusive)', 15 * MIN, null],
-    ['one second past the window', 15 * MIN + 1000, 'source-backlog'],
+    ['a run that started a few seconds late (15:03 after)', 15 * MIN + 3000, null],
+    ['past the window and the start allowance', 16 * MIN + 1000, 'source-backlog'],
   ])('window boundary: a rows-arrived run %s the landing', (_l, afterMs, basis) => {
     const landingAgo = 120 * MIN
     const runs = [

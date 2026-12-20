@@ -25,7 +25,7 @@ describe('residual placement freezes at first write', () => {
   it('unaccounted_usage does not refresh region_id or org_unit_id', async () => {
     const setList = await updateSetList(
       'server/usage/unaccounted-reconciliation.ts',
-      'ON CONFLICT (teammate_id, day, tool)',
+      'ON CONFLICT (teammate_id, day, tool, surface)',
     )
     expect(setList).toContain('cost_usd = EXCLUDED.cost_usd')
     expect(setList).not.toContain('region_id')

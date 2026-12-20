@@ -27,7 +27,14 @@ const FILES = [
   { name: 'trusted-git.mjs', type: 'js' },
   { name: 'copilot-emit.mjs', type: 'js' },
   { name: 'copilot-usage.mjs', type: 'js' },
+  { name: 'copilot-capture-marker.mjs', type: 'js' },
   { name: 'is-main.mjs', type: 'js' },
+  { name: 'work-rules.mjs', type: 'js' },
+  { name: 'work-detect.mjs', type: 'js' },
+  { name: 'work-client.mjs', type: 'js' },
+  { name: 'work-feed.mjs', type: 'js' },
+  { name: 'work-status.mjs', type: 'js' },
+  { name: 'repo-fingerprint.mjs', type: 'js' },
 ]
 
 const JS_NOTE = (name) =>

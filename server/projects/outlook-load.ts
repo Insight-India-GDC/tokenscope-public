@@ -1,10 +1,20 @@
 import { sql as sqlRaw } from 'drizzle-orm'
-import { ONE_PROJECT_PAGE, completeProjectSpendByActivity, type SpendWindow } from '../usage/complete-spend'
+import { ONE_PROJECT_PAGE, type SpendWindow } from '../usage/complete-spend'
+import {
+  archivedThroughOnce,
+  applyDefaultActivityMove,
+  defaultProjectMoney,
+  moveDefaultPlaced,
+  spendByActivity,
+  spendByToolBasis,
+  spendDaily,
+  spendDefaultActivityMove,
+  toKindRows,
+  type SpendQuery,
+} from '../usage/spend'
 import { resolveProjectOwnGate } from '../usage/rollup-gate'
 import { REFRESH_DAYS } from '../workers/usage-rollup'
 import {
-  completeProjectSpendByDay,
-  completeProjectSpendByToolBasis,
   fetchProjectBudgetHistory,
   fetchProjectFrameBudget,
   fetchProjectOlderSpend,
@@ -36,6 +46,12 @@ export interface OutlookProject {
   code: string
   display_name: string
   region_id: string
+}
+
+const dayTotals = (rows: readonly { dims: { day?: string | null }; usd: number }[]): Map<string, number> => {
+  const out = new Map<string, number>()
+  for (const r of rows) out.set(r.dims.day!, (out.get(r.dims.day!) ?? 0) + r.usd)
+  return out
 }
 
 async function fetchFirstAgentCostDay(tx: Reads, projectId: string, settledThrough: string): Promise<string | null> {
@@ -77,21 +93,33 @@ export async function loadProjectOutlook(
   const window: SpendWindow = { startIso: `${recentFrom}T00:00:00.000Z`, endIso: `${afterThrough}T00:00:00.000Z` }
   const olderBefore = hasRecent ? recentFrom : afterThrough
   const denseFrom = shiftUtcDay(clock.today, -OUTLOOK_DENSE_DAYS)
-  // why(invariant): a closed month's budget is the one in force on its last day, as this month's is the one in force now.
-  const budgetSpan = closedMonth ? { at: `${frame.to}T23:59:59.999Z` } : frame.kind === 'month' ? { at: clock.now } : { fromDay: frame.from, toDay: frame.to }
+  // why(invariant): every frame, a month included, reads the allocations that overlap its UTC months, so a baseline that starts or a top-up that ends mid-month counts for that whole month.
+  const budgetSpan = { fromDay: frame.from, toDay: frame.to }
 
   const own = hasRecent
     ? await timePhase('mpo-gate', () => resolveProjectOwnGate(tx, clock.now, projectId, [window.startIso]))
     : null
   const page = { ...ONE_PROJECT_PAGE, own }
   const none = Promise.resolve(null)
+  const archivedThrough = archivedThroughOnce(tx)
+  const spendQuery = (w: SpendWindow): SpendQuery => ({ scope: { projectIds: [projectId], read: page }, window: w, clock, archivedThrough })
+  // why(invariant): the older months come from the daily rollup in one statement, and read the same two rules as the recent days: a day the person's default placed is the default's, and review money no one gave a kind of work is Review.
+  const olderRead = async () => {
+    const olderQuery = spendQuery({ startIso: `${frame.from}T00:00:00.000Z`, endIso: `${olderBefore}T00:00:00.000Z` })
+    const [o, placed, review] = await Promise.all([
+      fetchProjectOlderSpend(tx, projectId, frame.from, olderBefore, denseFrom),
+      defaultProjectMoney(tx, olderQuery),
+      spendDefaultActivityMove(tx, olderQuery),
+    ])
+    return { ...o, tools: moveDefaultPlaced(o.tools, placed), kinds: applyDefaultActivityMove(o.kinds, review) }
+  }
   const agentWin = agentCheckWindow(frame.from, frame.through, clock.settledThrough)
-  const [recentDaily, recentTools, recentKinds, older, budgetUsd, budgetHistory, pending, agentRead] = await Promise.all([
-    hasRecent ? timePhase('mpo-daily', () => completeProjectSpendByDay(tx, projectId, window, page)) : none,
-    hasRecent ? timePhase('mpo-tools', () => completeProjectSpendByToolBasis(tx, projectId, window, page)) : none,
-    hasRecent ? timePhase('mpo-kinds', () => completeProjectSpendByActivity(tx, projectId, window, page)) : none,
-    frame.from < olderBefore ? timePhase('mpo-older', () => fetchProjectOlderSpend(tx, projectId, frame.from, olderBefore, denseFrom)) : none,
-    timePhase('mpo-budgets', () => fetchProjectFrameBudget(tx, projectId, budgetSpan)),
+  const [recentDaily, recentTools, recentKinds, older, frameBudget, budgetHistory, pending, agentRead] = await Promise.all([
+    hasRecent ? timePhase('mpo-daily', async () => dayTotals((await spendDaily(tx, spendQuery(window))).rows)) : none,
+    hasRecent ? timePhase('mpo-tools', () => spendByToolBasis(tx, spendQuery(window))) : none,
+    hasRecent ? timePhase('mpo-kinds', async () => toKindRows((await spendByActivity(tx, spendQuery(window))).rows)) : none,
+    frame.from < olderBefore ? timePhase('mpo-older', olderRead) : none,
+    timePhase('mpo-budgets', () => fetchProjectFrameBudget(tx, projectId, budgetSpan, clock.now)),
     timePhase('mpo-budget-changes', () => fetchProjectBudgetHistory(tx, projectId, frame)),
     canDecide ? timePhase('mpo-requests', () => listPendingBudgetRequests(tx as never, projectId)) : none,
     // why(invariant): with the source off no agent query runs and the response is what it was before the feature.
@@ -124,7 +152,8 @@ export async function loadProjectOutlook(
     settledThrough: clock.settledThrough,
     reads: {
       daily,
-      budgetUsd,
+      budgetUsd: frameBudget.budgetUsd,
+      approvalMonths: frameBudget.approvalMonths,
       budgetHistory,
       denseFrom,
       kinds: [...kinds.values()].sort((a, b) => b.costUsd - a.costUsd),

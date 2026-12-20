@@ -1,5 +1,6 @@
 // @vitest-environment node
 import { createServer, type Server } from 'node:http'
+import { randomUUID } from 'node:crypto'
 import { describe, it, expect, beforeAll, afterAll, afterEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -15,6 +16,7 @@ import entPost from '../../../server/api/v1/admin/reconciliation/enterprises.pos
 import entPatch from '../../../server/api/v1/admin/reconciliation/enterprises/[id].patch'
 import entDelete from '../../../server/api/v1/admin/reconciliation/enterprises/[id].delete'
 import discoverPost from '../../../server/api/v1/admin/reconciliation/anthropic/discover.post'
+import verifyOpenAiPost from '../../../server/api/v1/admin/reconciliation/openai/verify.post'
 import { computeOrgHealth } from '../../../server/anthropic/org-health'
 
 vi.mock('../../../server/anthropic/org-health', async (importOriginal) => {
@@ -260,6 +262,112 @@ describe('provider_enterprise CRUD + lowercase + UNIQUE', () => {
     expect(gh.provider).toBe('github')
     expect(gh.keyPresent).toBe(false)
     expect(gh.orgCount).toBe(0)
+  })
+})
+
+describe('OpenAI workspace settings', () => {
+  it('restricts verification to platform admins and reports pending before a key exists', async () => {
+    const workspace = await entPost(ev({ method: 'POST', session: finops(), body: {
+      provider: 'openai', externalId: randomUUID(), displayName: 'OpenAI before verification',
+    } }))
+    const body = { enterpriseId: workspace.id }
+    await expect(verifyOpenAiPost(ev({ method: 'POST', session: finops(), body }))).resolves.toEqual({
+      usage: 'pending', members: 'pending',
+    })
+    await expect(verifyOpenAiPost(ev({ method: 'POST', session: finops(), body: { enterpriseId: randomUUID() } })))
+      .rejects.toMatchObject({ statusCode: 404 })
+    await expect(verifyOpenAiPost(ev({ method: 'POST', session: dev(), body })))
+      .rejects.toMatchObject({ statusCode: 403 })
+    await expect(verifyOpenAiPost(ev({ method: 'POST', session: finops(), origin: 'https://other.test', body })))
+      .rejects.toMatchObject({ statusCode: 403 })
+  })
+
+  beforeAll(clearProviders)
+
+  const workspaceA = '9a1e0000-0000-4000-8000-000000000001'
+  const workspaceB = '9a1e0000-0000-4000-8000-000000000002'
+
+  function createWorkspace(externalId: string, extras = {}) {
+    return entPost(ev({
+      method: 'POST',
+      session: finops(),
+      body: { provider: 'openai', externalId, displayName: externalId, ...extras },
+    }))
+  }
+
+  it('creates a workspace before its key exists, and audits isolated edits to its contract plan', async () => {
+    const a = await createWorkspace(workspaceA)
+    const b = await createWorkspace(workspaceB, { openaiBillingPlan: 'enterprise-credits' })
+    expect(a).toMatchObject({ provider: 'openai', openaiBillingPlan: 'unconfirmed', billing: 'tracked' })
+    expect(b).toMatchObject({ provider: 'openai', openaiBillingPlan: 'enterprise-credits' })
+    await entPatch(ev({
+      method: 'PATCH',
+      session: finops(),
+      params: { id: a.id },
+      body: { openaiBillingPlan: 'enterprise-usd', credentialSecretName: 'codex-a' },
+    }))
+    expect(await auditCount('provider-enterprise-updated', a.id)).toBe(1)
+    expect(await auditCount('provider-enterprise-updated', b.id)).toBe(0)
+    const list = await entGet(ev({ method: 'GET', session: finops() }))
+    expect(list.enterprises).toEqual(expect.arrayContaining([
+      expect.objectContaining({ externalId: workspaceA, openaiBillingPlan: 'enterprise-usd', credentialKind: 'openai-admin-key', credentialSecretName: 'codex-a', keyPresent: false }),
+      expect.objectContaining({ externalId: workspaceB, openaiBillingPlan: 'enterprise-credits', keyPresent: false }),
+    ]))
+    await t.client`
+      INSERT INTO openai_workspace_usage_day (connection_id, usage_day, billing_plan, pulled_at)
+      VALUES (${a.id}::uuid, '2026-10-15', 'enterprise-usd', '2026-10-16T05:20:00Z')
+    `
+    const fixtureKey = randomUUID()
+    vi.stubEnv('NUXT_OPENAI_ADMIN_KEY_CODEX_A', fixtureKey)
+    try {
+      const connected = await entGet(ev({ method: 'GET', session: finops() }))
+      expect(connected.enterprises).toContainEqual(expect.objectContaining({
+        id: a.id,
+        keyPresent: true,
+        openaiUsageCoverage: { lastPulledAt: '2026-10-16T05:20:00.000Z', latestDay: '2026-10-15' },
+      }))
+      expect(connected.enterprises).toContainEqual(expect.objectContaining({
+        id: b.id,
+        keyPresent: false,
+        openaiUsageCoverage: { lastPulledAt: null, latestDay: null },
+      }))
+      expect(JSON.stringify(connected)).not.toContain(fixtureKey)
+    } finally {
+      vi.unstubAllEnvs()
+    }
+    await entPatch(ev({
+      method: 'PATCH', session: finops(), params: { id: a.id }, body: { displayName: 'Workspace renamed' },
+    }))
+    const [updated] = await t.client`SELECT openai_billing_plan FROM provider_enterprise WHERE id = ${a.id}::uuid`
+    expect(updated?.openai_billing_plan).toBe('enterprise-usd')
+    const picker = await entGet(ev({ method: 'GET', session: adminA() }))
+    expect(picker.enterprises).not.toContainEqual(expect.objectContaining({ provider: 'openai' }))
+  })
+
+  it('rejects unsupported plans, mismatched fields and a regional write', async () => {
+    for (const plan of ['business', 'business-standard', 'business-premium', 'business-legacy-codex']) {
+      await expect(createWorkspace('9a1e0000-0000-4000-8000-000000000003', { openaiBillingPlan: plan })).rejects.toMatchObject({ statusCode: 400 })
+    }
+    await expect(createWorkspace('9a1e0000-0000-4000-8000-000000000003', { flatSeatPriceUsd: 10 })).rejects.toMatchObject({ statusCode: 400 })
+    await expect(entPost(ev({
+      method: 'POST', session: finops(), body: {
+        provider: 'github', externalId: 'github-workspace', displayName: 'GitHub',
+        openaiBillingPlan: 'enterprise-usd',
+      },
+    }))).rejects.toMatchObject({ statusCode: 400 })
+    await expect(entPost(ev({
+      method: 'POST', session: adminA(), body: { provider: 'openai', externalId: workspaceA, displayName: 'Owned' },
+    }))).rejects.toMatchObject({ statusCode: 403 })
+    const workspace = await createWorkspace('9a1e0000-0000-4000-8000-000000000003')
+    await expect(entPatch(ev({
+      method: 'PATCH', session: finops(), params: { id: workspace.id }, body: { openaiBillingPlan: 'business' },
+    }))).rejects.toMatchObject({ statusCode: 400 })
+    await expect(entPatch(ev({
+      method: 'PATCH', session: finops(), params: { id: workspace.id },
+      body: { externalId: '9a1e0000-0000-4000-8000-000000000004' },
+    }))).rejects.toMatchObject({ statusCode: 400 })
+    await expect(t.client`UPDATE provider_enterprise SET openai_billing_plan = NULL WHERE id = ${workspace.id}::uuid`)
+      .rejects.toMatchObject({ code: '23514' })
   })
 })
 

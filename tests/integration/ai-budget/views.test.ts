@@ -179,6 +179,76 @@ describe('screens say only what is true (issue 849)', () => {
   })
 })
 
+describe('billed copy follows who can be billed (no billed figure moves)', () => {
+  async function withoutGithubBill<T>(orgs: string[], run: () => Promise<T>): Promise<T> {
+    await t.client`DELETE FROM billed_unit_daily WHERE tool = 'copilot-usage'`
+    for (const o of orgs) {
+      await t.client`INSERT INTO provider_org (provider, external_org_id, display_name, billing) VALUES ('github', ${o}, ${o}, 'billed')`
+    }
+    try {
+      return await run()
+    } finally {
+      await t.client`DELETE FROM provider_org WHERE provider = 'github'`
+      for (let m = 1; m <= 11; m++) {
+        const d = `2026-${String(m).padStart(2, '0')}-01`
+        await billed(d, 'month', 'copilot-usage', 'metered', unitA, 300)
+        await billed(d, 'month', 'copilot-usage', 'metered', unitB, 200)
+        await billed(d, 'month', 'copilot-usage', 'metered', null, 100)
+      }
+    }
+  }
+  const read = async () => ({
+    summary: (await summaryGet(as.platform({ year: '2026' }))) as AiBudgetSummary,
+    tools: (await toolsGet(as.platform({ year: '2026' }))) as AiBudgetTools,
+  })
+  const figures = (r: { summary: AiBudgetSummary; tools: AiBudgetTools }) => ({
+    spent: r.summary.spent, months: r.summary.months, forecast: r.summary.forecast.year_usd, chart: r.summary.chart.days,
+    panels: r.tools.panels.map((p) => [p.tool, p.spent_year_usd, p.forecast_year_usd, p.no_bill]),
+  })
+
+  it('every connected organisation NFR: the copy says no chargeable organisation is connected, and the figures are the no-bill figures', async () => {
+    const before = await withoutGithubBill([], read)
+    const after = await withoutGithubBill(['acme-nfr', 'demo-sandbox'], read)
+    const gh = after.summary.tools.find((x) => x.tool === 'github')!
+    expect(gh.no_bill).toBe(true)
+    expect(gh.not_chargeable_note).toMatch(/No chargeable Copilot organisation is connected/)
+    expect(after.summary.incomplete).not.toContain('GitHub Copilot: no bill received for 2026')
+    expect(after.summary.incomplete).toContain('GitHub Copilot: No chargeable Copilot organisation is connected, so there is no billed Copilot amount.')
+    expect(after.tools.footer.left_out).toEqual([])
+    expect(after.summary.forecast.excluded.find((e) => e.tool === 'github')?.reason).toBe('GitHub Copilot: ' + gh.not_chargeable_note)
+    expect(after.tools.footer.not_chargeable).toEqual([{ tool: 'github', label: 'GitHub Copilot', note: gh.not_chargeable_note }])
+    const panel = after.tools.panels.find((p) => p.tool === 'github')!
+    expect(panel.not_chargeable_note).toBe(gh.not_chargeable_note)
+    expect(panel.forecast.incomplete).toEqual(['GitHub Copilot: ' + gh.not_chargeable_note])
+    expect(after.summary.chart.notes.join(' ')).toContain('GitHub Copilot: No chargeable Copilot organisation is connected')
+    expect(after.summary.chart.notes.join(' ')).not.toContain('no bill received for 2026')
+    expect(figures(after)).toEqual(figures(before))
+  })
+
+  it('one chargeable organisation among NFR ones, or none connected: the copy is the no-bill copy', async () => {
+    for (const orgs of [['acme-nfr', 'acme-billed'], []]) {
+      const r = await withoutGithubBill(orgs, read)
+      const gh = r.summary.tools.find((x) => x.tool === 'github')!
+      expect(gh.no_bill).toBe(true)
+      expect(gh.not_chargeable_note ?? null).toBeNull()
+      expect(r.summary.incomplete).toContain('GitHub Copilot: no bill received for 2026')
+      expect(r.tools.footer.left_out).toEqual(['GitHub Copilot'])
+      expect(r.tools.footer.not_chargeable ?? []).toEqual([])
+    }
+  })
+
+  it('an NFR organisation does not change the copy of a tool that has its bill', async () => {
+    await t.client`INSERT INTO provider_org (provider, external_org_id, display_name, billing) VALUES ('github', 'acme-nfr', 'acme-nfr', 'billed')`
+    try {
+      const r = await read()
+      expect(r.summary.tools.find((x) => x.tool === 'github')!.not_chargeable_note ?? null).toBeNull()
+      expect(r.tools.footer.not_chargeable ?? []).toEqual([])
+    } finally {
+      await t.client`DELETE FROM provider_org WHERE provider = 'github'`
+    }
+  })
+})
+
 describe('role gates', () => {
   it('summary and tools: platform admin and a finance grant read; owner, region admin and developer get 403', async () => {
     for (const h of [summaryGet, toolsGet]) {
@@ -264,7 +334,7 @@ describe('summary (s1)', () => {
     expect(s.forecast.year_usd).toBeGreaterThan(forecastSpent)
     const includedForecasts = s.tools.filter((x) => s.forecast.included.includes(x.tool)).reduce((a, x) => a + (x.forecast_year_usd ?? 0), 0)
     expect(s.forecast.year_usd).toBeCloseTo(includedForecasts, 2)
-    expect(s.forecast.excluded.map((x) => x.tool).sort()).toEqual(s.tools.map((x) => x.tool).filter((k) => !s.forecast.included.includes(k)).sort())
+    expect(s.forecast.excluded.map((x) => x.tool).sort()).toEqual(s.tools.filter((x) => !x.indicative).map((x) => x.tool).filter((k) => !s.forecast.included.includes(k)).sort())
   })
 
   it('a year with no budget says so, and a year with no history gives no forecast', async () => {
@@ -394,5 +464,43 @@ describe('alert evaluation after the rollup (issue 683)', () => {
     } finally {
       await t.client`UPDATE preview_feature_setting SET ai_budget = true WHERE key = 'policy'`
     }
+  })
+})
+
+describe('project budgets for a unit with no budget of its own are amounts a month', () => {
+  it('a year view counts a $1,000 baseline from 16 Jun to 31 Dec in each of its 7 months, a month view that month, and a one-month top-up only in its month', async () => {
+    const [seed] = await t.client<{ id: string }[]>`
+      INSERT INTO audit_event (event_type, actor_system, payload) VALUES ('seed', 'test', '{}'::jsonb) RETURNING id::text AS id`
+    const [p] = await t.client<{ id: string }[]>`
+      INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+      VALUES ('AV-MONTHLY', 'h-AV-MONTHLY', 'Monthly', 'billable', ${regionId}::uuid, ${unitB}::uuid) RETURNING id::text AS id`
+    await t.client`
+      INSERT INTO allocation (scope_type, scope_id, budget_usd, effective, allocation_kind, audit_event_id)
+      VALUES ('project', ${p!.id}::uuid, 1000, '[2026-06-16T00:00:00Z,2027-01-01T00:00:00Z)', 'baseline', ${seed!.id}::uuid),
+             ('project', ${p!.id}::uuid, 500, '[2026-10-01T00:00:00Z,2026-11-01T00:00:00Z)', 'top-up', ${seed!.id}::uuid)`
+    const b = async (q: Record<string, string>) => ((await unitsGet(as.platform(q))) as AiBudgetUnits).units.find((x) => x.unit_id === unitB)!
+    expect((await b({ year: '2026' })).project_budgets_usd).toBe(7500)
+    expect((await b({ year: '2026', month: '2026-10' })).project_budgets_usd).toBe(1500)
+    expect((await b({ year: '2026', month: '2026-06' })).project_budgets_usd).toBe(1000)
+    expect((await b({ year: '2026', month: '2026-05' })).project_budgets_usd).toBeNull()
+    expect((await b({ year: '2026' })).project_budgets_label).toBe('project budgets (usage)')
+  })
+
+  it('counts one baseline a month, the one set last: $1,000 changed to $1,500 from 15 May makes May $1,500 plus its top-up, and the year adds each month once', async () => {
+    const [seed] = await t.client<{ id: string }[]>`
+      INSERT INTO audit_event (event_type, actor_system, payload) VALUES ('seed', 'test', '{}'::jsonb) RETURNING id::text AS id`
+    const [p] = await t.client<{ id: string }[]>`
+      INSERT INTO project (code, code_hash, display_name, type, region_id, cost_owning_unit_id)
+      VALUES ('AV-CHANGED', 'h-AV-CHANGED', 'Changed', 'billable', ${regionId}::uuid, ${unitB}::uuid) RETURNING id::text AS id`
+    const b = async (q: Record<string, string>) => ((await unitsGet(as.platform(q))) as AiBudgetUnits).units.find((x) => x.unit_id === unitB)!
+    const yearBefore = (await b({ year: '2026' })).project_budgets_usd ?? 0
+    await t.client`
+      INSERT INTO allocation (scope_type, scope_id, budget_usd, effective, allocation_kind, audit_event_id)
+      VALUES ('project', ${p!.id}::uuid, 1000, '[2026-04-01T00:00:00Z,2026-05-15T00:00:00Z)', 'baseline', ${seed!.id}::uuid),
+             ('project', ${p!.id}::uuid, 1500, '[2026-05-15T00:00:00Z,2026-07-01T00:00:00Z)', 'baseline', ${seed!.id}::uuid),
+             ('project', ${p!.id}::uuid, 100, '[2026-05-20T00:00:00Z,2026-06-01T00:00:00Z)', 'top-up', ${seed!.id}::uuid)`
+    expect((await b({ year: '2026', month: '2026-05' })).project_budgets_usd).toBe(1600)
+    expect((await b({ year: '2026', month: '2026-04' })).project_budgets_usd).toBe(1000)
+    expect((await b({ year: '2026' })).project_budgets_usd).toBe(yearBefore + 1000 + 1600 + 1500)
   })
 })

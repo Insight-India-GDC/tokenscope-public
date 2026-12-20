@@ -240,7 +240,10 @@ async function main() {
         ('reconciliation.epsilon_usd',      'platform', NULL, 0.01),
         ('reconciliation.lag_buffer_hours', 'platform', NULL, 48),
         ('placement.default_unit_warn_threshold', 'platform', NULL, 20),
-        ('projects.pm_own_region_only',     'platform', NULL, 0)
+        ('projects.pm_own_region_only',     'platform', NULL, 0),
+        ('work.assistant_source',           'platform', NULL, 0),
+        ('work.detection_source',           'platform', NULL, 0),
+        ('finops.named_people',             'platform', NULL, 0)
       ON CONFLICT DO NOTHING
     `)
 

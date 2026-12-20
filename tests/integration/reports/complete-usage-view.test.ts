@@ -235,7 +235,7 @@ describe('migration 0101 — v_complete_usage third arm (ingest-only completenes
     expect(rows[0]!.cost_owning_unit_id).toBe(unitId2)
   })
 
-  it('arms 1 and 2 EXCLUDE an ingest-only tool even if a data anomaly puts a row directly into attribution_record / unaccounted_usage', async () => {
+  it('arm 1 excludes an ingest-only tool when a data anomaly puts a row into attribution_record, and the coding agent is taggable so its unaccounted row counts once', async () => {
     const [inst] = await t.client<{ instance_id: string }[]>`
       INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, project_code_hash, raw_project_code)
       VALUES (gen_random_uuid(), 'oid-cu3-anomaly', ${teammateId2}::uuid, 'claude-code', ${regionId2}::uuid, ${unitId2}::uuid, 'h', 'P')
@@ -244,8 +244,8 @@ describe('migration 0101 — v_complete_usage third arm (ingest-only completenes
         (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
       VALUES (${inst!.instance_id}::uuid, ${teammateId2}::uuid, ${regionId2}::uuid, ${unitId2}::uuid,
               'claude-slack', 'claude-sonnet-4-6', 'input', 1000, 500, 'tier-1', 'estimated', now(), 'anomaly-conv-arm1')`
-    await t.client`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, cost_usd, tokens, source)
-      VALUES (${teammateId2}::uuid, ${regionId2}::uuid, ${unitId2}::uuid, '2026-06-15'::date, 'copilot-agent', 700, 0, 'api-reconciled')`
+    await t.client`INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source)
+      VALUES (${teammateId2}::uuid, ${regionId2}::uuid, ${unitId2}::uuid, '2026-06-15'::date, 'copilot-agent', 'coding-agent', 700, 0, 'api-reconciled')`
 
     const slack = await t.client<{ n: string }[]>`
       SELECT count(*)::text AS n FROM v_complete_usage WHERE teammate_id = ${teammateId2}::uuid AND tool = 'claude-slack' AND cost_usd = 500`
@@ -253,16 +253,19 @@ describe('migration 0101 — v_complete_usage third arm (ingest-only completenes
 
     const agent = await t.client<{ n: string }[]>`
       SELECT count(*)::text AS n FROM v_complete_usage WHERE teammate_id = ${teammateId2}::uuid AND tool = 'copilot-agent' AND cost_usd = 700`
-    expect(Number(agent[0]!.n)).toBe(0)
+    expect(Number(agent[0]!.n)).toBe(1)
   })
 
-  it('every v_complete_usage row is EITHER (ingest-only tool, provider-usage) OR (ordinary tool, otel-emitted/api-reconciled) — never crossed', async () => {
+  // why(invariant): since 0243 the coding agent is taggable, so it is in both lanes: an ordinary api-reconciled row once its day has an unaccounted row, a provider-usage row (arm 3) where it has none; the ingest-only tools stay provider-usage only.
+  it('every v_complete_usage row is EITHER (ingest-only tool, provider-usage) OR (ordinary tool, otel-emitted/api-reconciled) OR (the coding agent, either) — never crossed', async () => {
     const crossed = await t.client<{ n: string }[]>`
       SELECT count(*)::text AS n FROM v_complete_usage
-      WHERE (usage_provenance = 'provider-usage') != (tool IN (
-        'copilot-agent', 'claude-ai', 'claude-cowork', 'claude-office',
-        'claude-chrome', 'claude-design', 'claude-slack', 'claude-other'
-      ))`
+      WHERE (usage_provenance = 'provider-usage' AND tool NOT IN (
+              'claude-ai', 'claude-cowork', 'claude-office',
+              'claude-chrome', 'claude-design', 'claude-slack', 'claude-other', 'copilot-agent'))
+         OR (usage_provenance <> 'provider-usage' AND tool IN (
+              'claude-ai', 'claude-cowork', 'claude-office',
+              'claude-chrome', 'claude-design', 'claude-slack', 'claude-other'))`
     expect(Number(crossed[0]!.n)).toBe(0)
   })
 })

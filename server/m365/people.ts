@@ -19,7 +19,8 @@ export function m365RowBuiltSql(tool: SQL): SQL {
 }
 
 export function hasAmountSql(alias: SQL): SQL {
-  return sql`(${alias}.cost_usd > 0 OR COALESCE(${alias}.credits, 0) > 0)`
+  return sql`(${alias}.cost_usd > 0 OR COALESCE(${alias}.credits, 0) > 0
+    OR (${alias}.tool = 'codex' AND ${alias}.tokens > 0))`
 }
 
 export interface M365PeopleSettings {
@@ -73,7 +74,7 @@ export function writeRestOfDaySql(pairs: SQL): SQL {
     SELECT teammate_id, region_id, org_unit_id, day, ${M365_TOOL},
            COALESCE(round(rest * public.m365_credit_usd(day), 6), 0), 0, rest, 'api-reconciled', 'provider-day-grain', now()
       FROM src
-    ON CONFLICT (teammate_id, day, tool) DO UPDATE
+    ON CONFLICT (teammate_id, day, tool, surface) DO UPDATE
        SET cost_usd = EXCLUDED.cost_usd, credits = EXCLUDED.credits, computed_at = now()
      WHERE (uu.cost_usd, uu.credits) IS DISTINCT FROM (EXCLUDED.cost_usd, EXCLUDED.credits)
     RETURNING 1`

@@ -59,6 +59,7 @@ export function baselineGrants(role: Role, ownsCostCentre: boolean): ReportScope
   })
   switch (role) {
     case 'developer':
+    case 'finops':
     case 'finance':
     case 'global-finops':
       return devTier

@@ -6,10 +6,12 @@ import { routeEvent } from '../helpers/route-event'
 import type { Session } from '../../../server/utils/auth'
 import type { H3Event } from 'h3'
 import { randomUUID } from 'node:crypto'
+import { sql } from 'drizzle-orm'
 import * as schema from '../../../drizzle/schema'
 import { resolveServerClock } from '../../../shared/reports/clock'
 import { calendarMonthWindow } from '../../../server/utils/period'
 import { completeProjectSpend } from '../../../server/usage/complete-spend'
+import { m365Aggregates, type M365AggregateRow } from '../../../server/usage/m365-lane'
 import { fetchCostCentreAllocation, fetchCostCentreBurnDrill } from '../../../server/reporting/cost-centres'
 import headGet from '../../../server/api/v1/ai-budget/unit-opening/[ccId].get'
 import detailGet from '../../../server/api/v1/ai-budget/unit-opening/[ccId]/detail.get'
@@ -365,7 +367,7 @@ describe('one lane on the opening', () => {
       VALUES ('project', ${proj.nobudget}::uuid, NULL, 50, tstzrange('2026-11-01T00:00:00Z'::timestamptz, NULL), 'baseline', ${seed!.id}::uuid)`
     try {
       const h = (await headGet(ev('ownerA', { ccId: unit.A }))) as UnitOpeningHead
-      const allocation = await fetchCostCentreAllocation(t.db as never, unit.A)
+      const allocation = await fetchCostCentreAllocation(t.db as never, unit.A, calendarMonthWindow(NOW))
       expect(allocation).toBeGreaterThanOrEqual(50)
       expect(h.budgetUsd).toBe(allocation)
       expect(h.sentence).toContain(`$${allocation.toLocaleString('en-US')} budget`)
@@ -427,6 +429,46 @@ describe('one lane on the opening', () => {
       const other = (await headGet(ev('adminR1', { ccId: unit.B }))) as UnitOpeningHead
       expect(other.sentence).not.toContain('at least')
     })
+  })
+
+  it('Codex native credits do not count as Microsoft credits or suppress the unit forecast', async () => {
+    const before = (await headGet(ev('ownerA', { ccId: unit.A }))) as UnitOpeningHead
+    expect(before.forecastUsd).not.toBeNull()
+    await t.client`
+      INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, usage_provenance, basis, cost_usd, tokens, record_count, credits)
+      SELECT '2026-11-03'::date, tm.id, tm.region_id, tm.org_unit_id, ${unit.A}::uuid, ${proj.over}::uuid,
+             'codex', 'api-reconciled', 'own-tag', 0, 0, 998, 500
+        FROM teammate tm WHERE tm.id = ${who.pA1}::uuid`
+    try {
+      const after = (await headGet(ev('ownerA', { ccId: unit.A }))) as UnitOpeningHead
+      const [credits] = await t.db.execute<M365AggregateRow>(sql`
+        SELECT ${m365Aggregates(sql`u.day`)}
+        FROM usage_rollup_daily u WHERE u.record_count = 998`)
+      expect(credits).toMatchObject({ m365_credits: '0', m365_unpriced_credits: '0' })
+      expect(after.forecastUsd).toBe(before.forecastUsd)
+      expect(after.notes.join(' ')).not.toContain('credit price')
+      expect(after.sentence).not.toContain('at least')
+    } finally {
+      await t.client`DELETE FROM usage_rollup_daily WHERE record_count = 998`
+    }
+  })
+
+  it('labels Codex USD as attributed usage across local and provider-reconciled amounts', async () => {
+    const insert = (provenance: string, usd: number) => t.client`
+      INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id, tool, usage_provenance, basis, cost_usd, tokens, record_count)
+      SELECT '2026-11-03'::date, tm.id, tm.region_id, tm.org_unit_id, ${unit.A}::uuid, ${proj.over}::uuid,
+             'codex', ${provenance}, 'own-tag', ${usd}, 10, 997
+        FROM teammate tm WHERE tm.id = ${who.pA1}::uuid`
+    try {
+      await insert('api-reconciled', 20)
+      const read = async () => ((await headGet(ev('ownerA', { ccId: unit.A }))) as UnitOpeningHead)
+        .byTool.find((row) => row.tool === 'openai')
+      expect(await read()).toMatchObject({ usd: 20, estimated: false, basis: 'attributed' })
+      await insert('otel-emitted', 5)
+      expect(await read()).toMatchObject({ usd: 25, estimated: false, basis: 'attributed' })
+    } finally {
+      await t.client`DELETE FROM usage_rollup_daily WHERE record_count = 997`
+    }
   })
 
   it('unpriced credits in last month do not suppress this month\'s forecast; the grey line is disclosed', async () => {

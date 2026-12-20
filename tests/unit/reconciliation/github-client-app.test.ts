@@ -81,7 +81,7 @@ describe('getUserDailyCredits (Enterprise Copilot metrics read)', () => {
     expect(rows).toEqual([
       { login: 'octocat', credits: 562.57, raw: expect.objectContaining({ user_login: 'octocat', ai_credits_used: 562.57 }) },
       { login: 'qkfang', credits: 10, raw: expect.objectContaining({ user_login: 'qkfang' }) },
-      { login: 'nocredits', credits: 0, raw: expect.objectContaining({ user_login: 'nocredits' }) },
+      { login: 'nocredits', credits: Number.NaN, raw: expect.objectContaining({ user_login: 'nocredits' }) },
     ])
 
     const reportCall = seen.find((s) => s.url.includes('/metrics/reports/users-1-day'))!
@@ -155,6 +155,55 @@ describe('getUserDailyCredits (Enterprise Copilot metrics read)', () => {
       data: { detail: expect.stringContaining('non-HTTPS') },
     })
     expect(seen.some((s) => s.url.includes('blob.example'))).toBe(false)
+  })
+})
+
+describe('getUserDailyReport: which logins the report states whole (copilot-day-correction.md)', () => {
+  const day = '2026-08-02'
+  const routes = (ndjson: string) => [
+    { match: `/enterprises/${ENT}/installation`, res: () => jsonRes(200, { id: 77, suspended_at: null }) },
+    tokenRoute,
+    {
+      match: `/enterprises/${ENT}/copilot/metrics/reports/users-1-day`,
+      res: () => jsonRes(200, { download_links: ['https://blob.example/w.ndjson'], report_day: day }),
+    },
+    { match: 'blob.example/w.ndjson', res: () => textRes(200, ndjson) },
+  ]
+  const rec = (over: Record<string, unknown>) => JSON.stringify({ user_login: 'a', day, ai_credits_used: 4, ...over })
+  const lines = (...l: string[]) => l.join(String.fromCharCode(10))
+
+  it('a report of named records for the day is complete, a 0-credit login included', async () => {
+    installRouter(routes(lines(rec({}), rec({ user_login: 'b', ai_credits_used: 0 }))))
+    const r = await client().getUserDailyReport(day)
+    expect(r.complete).toBe(true)
+    expect(r.rows.map((x) => [x.login, x.credits])).toEqual([['a', 4], ['b', 0]])
+  })
+
+  it('a line that is not JSON makes the whole day incomplete', async () => {
+    installRouter(routes(lines(rec({}), '{ not json')))
+    expect((await client().getUserDailyReport(day)).complete).toBe(false)
+  })
+
+  it('a record with no login makes the whole day incomplete', async () => {
+    installRouter(routes(lines(rec({}), JSON.stringify({ day, ai_credits_used: 9 }))))
+    expect((await client().getUserDailyReport(day)).complete).toBe(false)
+  })
+
+  it('a record whose login is only spaces makes the whole day incomplete, like a missing one', async () => {
+    installRouter(routes(lines(rec({}), rec({ user_login: '   ' }))))
+    expect((await client().getUserDailyReport(day)).complete).toBe(false)
+  })
+
+  it('a record dated another day makes the whole day incomplete', async () => {
+    installRouter(routes(lines(rec({}), rec({ user_login: 'b', day: '2026-08-01' }))))
+    expect((await client().getUserDailyReport(day)).complete).toBe(false)
+  })
+
+  it('a missing or negative ai_credits_used is unknown (NaN) for that login only', async () => {
+    installRouter(routes(lines(rec({}), rec({ user_login: 'b', ai_credits_used: undefined }), rec({ user_login: 'c', ai_credits_used: -2 }))))
+    const r = await client().getUserDailyReport(day)
+    expect(r.complete).toBe(true)
+    expect(r.rows.map((x) => [x.login, x.credits])).toEqual([['a', 4], ['b', Number.NaN], ['c', Number.NaN]])
   })
 })
 

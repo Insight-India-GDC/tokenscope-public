@@ -7,6 +7,120 @@ the publish tooling stamps the heading and a pre-PR gate reminds you to add
 the line — see the internal `tools/publish/README.md`, which is not part of
 the public mirror.)
 
+## v1.0.12 — 2026-12-20 (snapshot 07c10d8e)
+
+- The project page, My usage and the Region report now read spend through one shared layer, so a card on them can no longer disagree with the page total. Top models names GitHub Copilot money by model ("Copilot code review", "GPT-6.1 Terra"; GitHub's display names and model ids are one model), and says "day-grain" only for a day GitHub gave no model for. Copilot days placed by a person's own default project say so in "By tool, and how it got here", not "tagged by session". Measured Copilot code review that nobody gave a kind of work counts as Review in "What the money bought". My usage's daily by-model chart includes the money the providers reported and adds up to the page total. The Region tier card bands Copilot by model tier. A Copilot session with no credits reads "priced at the day" instead of $0.00. With only NFR GitHub organisations connected, the billed screens and the company forecast say no chargeable Copilot organisation is connected instead of "no bill received yet". No total changes. Tests stop a new report from querying spend tables or branching on a provider name outside the shared layer.
+- GitHub Copilot money is split by surface for each person-day when the GitHub App has the Enterprise permission **Enterprise billing: read**: code review, CLI / IDE and the coding agent are separate lines, so code review is no longer counted inside CLI / IDE (one person's December was 94% code review). A day GitHub has not settled, answers empty or disagrees with its usage report beyond 1% keeps what was stored, and a split day is never put back to one line when a later read fails; the sync result counts split, held and unresolved days, and a missing permission is named in the log. A tag, dismissal or default project on a day that was one line carries to each new surface row, including the coding agent, and the old total is retired so nothing is counted twice. Closed months are not re-split. Without the permission nothing changes: each day stays one CLI / IDE line.
+- GitHub Copilot money split by surface now carries GitHub's price for each model: the day panel, Top models and the model split show real per-model dollars (for example the code-review model on its own line), and a person-day's model amounts add up to its Copilot amount exactly. On the project page and in `explain_spend` a Copilot day is one line per surface, each with its own amount, and the lines still add up to the day. A day TokenScope read only from the usage report, without the billing permission, stays a day total and says so.
+- Copilot CLI sessions started with `copilot -p` (scripted and review runs) are captured again on a device that was set up for the usage extension. Setup had turned the extension on with a mode that Copilot CLI 1.0.129 reads as off, and then rewrote it to `disabled` on the first such run, so those sessions, and interactive ones after them, sent nothing to TokenScope. Setup now sets no mode, and the forwarder stands down only for a session the extension has marked as captured, so a session Copilot did not let the extension join is still counted. Setup does not rewrite a `load_only` or `disabled` mode it cannot tell from your own choice: if you ran `copilot -p` since updating Copilot, open Copilot's `settings.json`, set `"extensions": { "enabled": true }`, delete any `"mode": "load_only"` or `"mode": "disabled"` under `extensions`, and start a new session.
+- The project page has a new "What makes up this spend" section that lists the sessions and the provider-billed days (for example GitHub Copilot, with the surface and whose seat it was) that add up to the budget's spend, each with how it landed on the budget, its activities and its cost this month. A member sees their own; the budget's project manager, and anyone who can see the people on the project page, sees everyone's, so a session on the wrong budget can be found and the person asked to move it. The same breakdown is in Claude Code as the `explain_spend` tool: ask "what is this amount on my budget, and is it mine?". Filter by person, tool or activity, or click an activity in the Activity mix.
+- When `reclassify_sessions` asks you to approve moves, pressing Accept with no group ticked (or an answer the server cannot read) now asks again instead of quietly moving nothing, and a declined group of moves is recorded in the audit log.
+- The approval forms of `reclassify_sessions` and `tag_session` now offer each move as a choice of **Move** or **Leave where it is**, defaulting to Move, instead of a checkbox that Claude Code drew as already ticked. In `reclassify_sessions` the form is shown again at most twice (for an unreadable answer or amounts that changed), then what is still unanswered is reported as not confirmed and stays where it is, instead of the call repeating until it timed out. A group left where it was, declined or not confirmed, is recorded in the audit log.
+- Reclassifying sessions from Claude Code (`reclassify_sessions`) and listing the week's sessions (`list_recent_sessions`) now read only the sessions they name, instead of every row the person ever had: a reclassify of a hundred sessions no longer times out.
+- A device set up after its owner had already been using Claude Code can import that earlier usage: `/tokenscope:import` (or the operator script `plugin/scripts/import.mjs`, run as each user on a headless host) reads the 31 UTC days before setup from the transcripts on that device and sends them straight to TokenScope, which Azure Monitor cannot do for events older than two days. Each folder's `.tokenscope` file names the budget; a budget the person is not a member of leaves the usage unallocated. A dry run lists, per folder and budget, the sessions, tokens and an estimate before anything is sent. An import runs once per device, counts nothing twice, and the imported sessions carry a "backfilled" mark on My usage and in the session detail panel. Claude Code plugin 0.1.64.
+- The OpenAI Codex cards on My usage and on the AI budget now read "at least $0.08" (rounded down to the cent) when some Codex usage has no price, or Unknown when under a cent is priced, and say so on the card; the AI budget showed Codex in whole dollars, so $0.08 read as $0, and now always shows cents, while My usage showed the figure as firm. My usage also keeps the Codex card when none of the usage is priced, its month total reads Unknown (not $0.00) when only unpriced Codex usage is in it and otherwise says it leaves that usage out, and "Where it went" no longer shows unpriced Codex as "OpenAI Codex $0.00".
+- The "budget ends and nothing follows" alert now also warns the managers of a project with no end date, 14 UTC days before its last budget day, on the project page and in the Inbox. Renew on such a project sets a budget for the same length as the last one, starting at the first month start after it ends, at the same monthly rate (a whole-month budget renews for as many months). Projects with an end date are unchanged.
+- Renew on the "budget ends and nothing follows" alert now sets the last budget's own amount a month (one-off top-ups are not carried over); before, it could post the whole period's total as a monthly budget. The alert is amber, "Set a different budget" and the budget editor ask for an amount a month, and the alert's small print reads as separate sentences. A project budget is an amount a month, in force in full in every UTC calendar month it touches, with no proration. The outlook over a project's life or a chosen range, the every-agent view and the AI budget Business Units year view used to read a budget as a total for its period and now read it as an amount a month (a $1,000 budget from 16 Jun to 31 Dec is $3,000 for October to December, not $1,000). Budgets entered as a total for a longer period now read as that amount every month: their owners may want to check them. A month's budget is the baseline set last that touches the month plus every top-up that touches it, so a baseline that starts or a top-up that ends mid-month counts for that whole month, and a budget changed mid-month reads as the new amount ($1,000 changed to $1,500 on 15 May makes May $1,500), on the outlook, the project page, the project budgets list, the budget alert and the Business Unit figures. The budget-ending alert's last day is the last day of the last month a budget touches (a budget ending 31 Dec 00:00 UTC ends on 31 Dec), Renew starts at the next month start, and its total counts whole months. Every form and Inbox line that sets or asks for a project budget, and every request amount shown, says "a month". Approving a request adds its amount in each month of the outlook that the budget in force covers, and the request prefill spreads the overshoot over those months. Over several months the outlook shows a budget line rising month by month, with its changes marked. The caps-over-pool warning on a budget reads its largest month's pool instead of adding every top-up once. The outlook reads a project's end date as exclusive, as the rest of the app does: a project ending 1 Jan has 31 Dec as its last day. A $0 budget that ends keeps its alert, without Renew, so it can be marked as meant to end.
+- Admin > Rate cards shows what a card charges: each card's Lines button opens its lines, one row per model (the model-less fallback last as "Fallback for other models and units") with input, output, cache read and cache write prices in US dollars per 1M tokens, as stored. Retired cards open the same way, so past prices can be checked, and a region admin sees the lines of the cards the page lists for them.
+- The default Claude Code rate card now prices Claude Opus 5.5, Sonnet 5.5, Haiku 5.5 and Fable 5.2 at Anthropic's list prices (read 2026-12-18) instead of the card's fallback price, so rate-card estimates and the token-type split of their cost are right, and model routing (R1) and subagents on a cheaper model (R9) price them. An install whose Admin replaced the default card with another organisation-wide list-price card gets the lines on its replacement; region, Business Unit, negotiated and invoice-derived cards, and any model an Admin already priced on the card, are left as they are. Each card that gained lines has an entry in the audit log listing them. Past sessions' token-type split on those cards now uses the new lines too, which were the list prices for those models' whole life. Haiku 5.5 is priced at its rate for prompts up to 100,000 tokens. R1, R9, insight trials and the AI budget's model changes now price a move to the newest Sonnet on the card (Sonnet 5.5) rather than the dearest (Sonnet 4.6), so moving off Opus 5.5 shows a 50% saving instead of 24%; a Sonnet is found by its family, so an id like `claude-3-7-sonnet-20250219` counts, and a Vertex id such as `claude-sonnet-4-6@20250929` reads as Sonnet 4.6.
+- Admin > Rate cards now accepts up to 200 lines on a card, up from 20, so a card as large as the default Claude Code card (40 lines) can be saved.
+- FinOps campaigns: the FinOps role and Admins can ask the whole organisation, a region, a Business Unit, a project or a reporting line to change one practice and see at day 30, 60 and 90 whether it moved against the 8 weeks before, with the rest of the organisation for reference, dollars avoided, people changed, a work guardrail and chart notes; people in a campaign see it, without names, on My usage.
+- Model routing (R1) and subagents on a cheaper model (R9) now price each frontier model from its own rate card line against a real workhorse line, and leave a model with no line of its own unpriced instead of assuming an 80% saving; the AI budget's move-to-a-cheaper-model change and insight trials price the same way. FinOps Opportunities shows the basis under R1 on priced spend only, says "Not priced" and why when nothing is priced, compares savings with spend a month, says where an Admin sets a missing seat price or why a seat list cannot be used, and shows when history starts until the third night.
+- Admin > Workers now says why a pooled Copilot billing month failed: the month, whether the credential, the read or the save failed, and the cause (HTTP status, schema field, database error code and object, or error type). A failed Copilot bill re-pull names the same reasons. A run in which no month could be read and saved now fails instead of passing with a warning, and a malformed credential for one enterprise no longer stops billing for the others.
+- The AI budget and tier exposure now flag Codex usage TokenScope could not price even on a day that also had priced Codex usage of the same model, instead of counting that day as fully priced.
+- Codex connects from the app: the account page has a Connect OpenAI Codex guide that installs from the repo marketplace, Home lists Codex, the company AI budget shows Codex usage as indicative (not billed), My usage has a Codex card and the Claude card counts only Claude sessions, and the session detail panel loads much faster for every tool.
+- Codex attribution covers the interactive CLI, the IDE extension and the desktop app, whose threads the App Server labels `vscode`. A new conversation's first turn keeps its Codex-reported cost even when the first prompt comes minutes after the window opened, and an Enterprise estimate of zero no longer prices a turn at $0.00.
+- The Codex status helper reports whether each TokenScope hook is approved in Codex, which silently skips hooks it has not approved. The Codex package's plugin manifest moves to `.codex-plugin/plugin.json`, where Codex reads it.
+- New FinOps role and Opportunities screen: what the organisation, each Business Unit, each project and (when an Admin turns on named people) each person could save a month, as ranges by lever, with cache hit rate, model fit, anomaly cost and cost per active developer day, a nightly history and a FOCUS CSV export. Copilot and Codex spend in insights is now labelled with its own tool.
+- On shared hosts the setup redeem helpers can read the single-use handoff code from stdin (`--handoff-code-stdin`) so it never appears in the process list. Claude Code plugin 0.1.63, Copilot CLI plugin 0.1.37 and the Codex helper support it.
+- Codex avoids counting usage twice after a thread resumes or when a different USD source catches up on usage already priced. Monetary counters establish a new baseline after a gap in comparable readings.
+- Releasing a Codex quarantine refreshes earlier UTC days affected by an observation that arrived while the release was waiting.
+- Codex CLI project budgets can show Codex-reported usage cost from enrolled devices before an Enterprise provider key is configured. Codex ships its sync helpers in a standalone package. Claude Code plugin 0.1.62 removes the earlier Codex pilot files.
+- Codex CLI users can install TokenScope skills, enrol through MCP and attribute filtered personal or Enterprise usage to projects. TokenScope uses configured Codex rate cards to estimate attributed cost. The shared enrolment helpers are included in Claude Code plugin 0.1.61 and Copilot CLI plugin 0.1.36.
+- Admins can configure OpenAI Enterprise workspaces, verify usage and roster access, and run bounded provider pulls. Teammates can tag provider-recorded Codex days when there is no overlap with local usage.
+- Codex provider days keep their amounts and project assignments after scheduled reconciliation. Activity CSV includes native OpenAI credits in a separate column, and Microsoft reports count only Microsoft credits.
+- Codex provider days surface after a roster match, and quarantining a conversation refreshes its provider remainder. The joiner reconciles late telemetry even when the first workspace pull commits during the telemetry read. Business Unit reports label Codex USD as estimated when the total includes priced local usage.
+- Security: Vite is now on a version without the dev-server remote code execution
+  advisory (CVE-2026-140097), and `npm run dev` listens on `127.0.0.1` only. Set
+  `TOKENSCOPE_DEV_HOST=0.0.0.0` when you run it in a container or VM that the host must
+  reach. Deployed TokenScope never ran the dev server and was not affected.
+- Operations alerts are now checked and recorded even with no push channel set up: they
+  appear in the Admin inbox and audit log, and each run logs one `[ops-alert] state=`
+  line that your own monitoring can watch.
+- Auto-classification: work is placed in a project and split by activity without tagging.
+  An organisation binds a repository to a project once (members can "bind for everyone"
+  from Home or `/tokenscope:project`), and members' work in it lands there; launches can
+  name a project with `TOKENSCOPE_PROJECT`; each person can pick a default project for
+  Copilot days with no repository, shown as "default project". Admin > Policies >
+  Classification holds the switch, the organisation's own rules (exact, prefix or glob,
+  at most 200) and how much spend is placed and classified per tool. On by default for
+  new installs. **Upgrade:** an existing install turns it on 7 days after the upgrade;
+  admins see a banner until then and can keep it off. Each person can opt out from
+  `/tokenscope:status`.
+- Plugins: the Claude Code and Copilot plugins now classify your work on your machine
+  (activity, use case and work item, from git, command names and file paths, never code
+  or prompts), start each stretch at the request that chose the work, keep stretches the
+  server could not take and send them once with the next turn, label a session that only
+  read files and ran searches as one Review stretch when it ends, apply your
+  organisation's own classification rules before the built-in ones, and send a one-way
+  hash of the repository's remote (and of `TOKENSCOPE_PROJECT`) so the organisation's
+  repo bindings and launches can place the work. `/tokenscope:project` offers
+  "bind for everyone" beside committing a `.tokenscope` file. Plugins 0.1.60 (Claude
+  Code) and 0.1.35 (Copilot CLI). Upgrade: restart Claude Code and Copilot.
+- Cost per work item: say what the work is "from now on" in a session (an
+  activity, a use case and a work item such as `a sibling project#1566`), and each
+  request's cost lands in the stretch it fell in; earlier spend never moves.
+  Four sources: you (`/tokenscope:activity`), any tool you run (`set_work` in
+  MCP, or the plugin's `set-work.mjs`), and two opt-in automatic ones your admin
+  turns on in Admin > Detection thresholds: your AI assistant, and detection from
+  git and command names with no model. Turn either off for yourself from
+  `/tokenscope:status`. The project page shows cost per work item by activity,
+  rework share, completion rate and a by-use-case view with model mix. Admins
+  add use cases under each activity, and an admin's AI client can create a
+  project with `create_project` (new `tokenscope.admin` permission, asked for at
+  sign-in). Upgrade: migration 0241 runs on start; nothing to configure.
+- A region's own Design, Review, Rework or Coordination activity tag gives way to the standard one on upgrade (its use cases
+  move across and spend keeps counting under the same activity name), and a region can no longer add a tag spelled like a
+  standard activity. Upgrade: migration 0245 runs on start; nothing to do.
+- Copilot: when GitHub corrects a day, TokenScope now takes the corrected day whole, so a surface GitHub no longer
+  reports for a person stops counting; a person GitHub did not return in full keeps the day as it was. The 06:00 UTC
+  sync re-reads the last four days. A provider backfill now fails with a count when GitHub did not return a day whole,
+  and when it finishes it recomputes the overage split of each month it changed; a recorded month keeps its record
+  and Finance shows the change under changed since recorded. Upgrade: migration 0248 runs on start. Days older than
+  four days are corrected only by a backfill: an admin runs "Backfill provider usage" in Admin > Reconciliation for
+  each GitHub enterprise over the days to correct.
+- Copilot: a provider day is now split by surface (code review, coding agent, CLI / IDE).
+  With the classic token each surface keeps its own money and can be tagged on its own;
+  with the GitHub App the day says which surfaces were used. Coding agent days can be
+  tagged to a project in months that are still open. Code review money that used to be
+  hidden behind the interactive bill now shows on days where telemetry exceeded it. The
+  project page adds a Copilot by surface card, and its By repository card now has a pooled
+  line and a repository fill rate. Upgrade: migrations run on start. To split the days already read this
+  month by surface, an admin runs "Backfill provider usage" in Admin >
+  Reconciliation from the first day of the open month; later days split as they arrive.
+- Bind a repository to a project: a project's managers and region admins add `owner/name` (or a git URL) under Manage >
+  Repositories, or ask their AI client (`bind_repo`, `unbind_repo`). A repository belongs to one project at a time. For now
+  the binding feeds only the By repository card on the project page, which shows Copilot spend named for it for each whole
+  finished month it was bound; it moves no sessions and changes no totals. Upgrade: migration 0246 runs on start; nothing to configure.
+- Deploy (optional): `resourceGroupOwner` and `resourceGroupOwnerSecondary` tag the
+  resource group with two named owners (`owner`, `owner-secondary`) and keep its other
+  tags. Off unless set; set both or neither; see DEPLOY-AZURE, "owner tags on the resource group".
+- Deploy (optional): `readIdentityGithubSubject` creates a read-only identity for
+  automation, signed in only from the GitHub OIDC subject you name, with Log
+  Analytics Reader on the resource group (what is deployed and every workspace's
+  logs; no keys, secrets or resource writes). Off unless set. Read what it reaches
+  in DEPLOY-AZURE, "a read-only identity for automation", before turning it on.
+- Faster: the project page and the reports that show GitHub coverage read it in
+  one query instead of two more per enterprise, one after another.
+- Fixed: a first deployment with private networking could fail when Azure
+  checked the app's image before the registry's private path was ready. The
+  approval script now exits 4 for it, with what to check if it persists, so
+  apply again; the example infrastructure workflow does this by itself.
+- Project page: the budget outlook now arrives with the page instead of
+  loading after it, so the page is ready sooner.
+- Project page: the Assignments card also arrives with the page, so nothing
+  is left to load once the page shows.
+
 ## v1.0.11 — 2026-12-09 (snapshot 6cceef11)
 
 - Fixed: after an upgrade, a browser that had used TokenScope before could

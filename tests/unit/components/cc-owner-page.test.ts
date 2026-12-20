@@ -133,7 +133,7 @@ function makeDrill(over: Partial<CostCentreDrill> = {}): CostCentreDrill {
     cc: { id: 'cc-1', code: 'c1', displayName: 'AI Apps & Data', regionCode: 'apac' },
     overSoftCap: emptyOverSoftCap,
     burnUsd: 1050,
-    vendor: { claudeUsd: 1050, copilotUsd: 0, otherUsd: 0 },
+    vendor: { claudeUsd: 1050, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
     allocationUsd: 900,
     axis: 'project',
     headlineUsd: 1000,

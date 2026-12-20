@@ -41,7 +41,7 @@ see what its project rows leave out.
 
 ## 1. An administrator creates a system identity
 
-A platform administrator opens **Admin, System access** (`/admin/system-access`) and
+An Admin opens **Admin, System access** (`/admin/system-access`) and
 chooses **New system identity**:
 
 1. **Name** the system that will call (for example "Timesheet system"), with an optional

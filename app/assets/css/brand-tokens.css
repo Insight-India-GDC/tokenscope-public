@@ -47,6 +47,7 @@
   --lane-copilot-usage: #1699bb;
   --lane-copilot-unclassified: var(--carbon-2);
   --lane-m365: #0f8a7e;
+  --lane-openai: #526d35;
   --lane-other: var(--cloud);
 
   --font-sans: 'Manrope', 'Greycliff CF', Arial, system-ui, sans-serif;

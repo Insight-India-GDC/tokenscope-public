@@ -39,9 +39,12 @@ npm run db:seed       # regions, Business Units, teammates, projects, demo perso
 npm run dev           # http://localhost:3450
 ```
 
-The dev server listens on all interfaces (so container port-forwarding
-works), and dev-mode sign-in lets anyone who reaches it pick any persona: run
-it on a trusted network, or firewall port 3450.
+The dev server listens on `127.0.0.1` only: a dev server open to the network
+can be attacked through Vite (advisory GHSA-p4f5-76q4-ffq7), and dev-mode
+sign-in lets anyone who reaches it pick any persona. When you run it in a
+container or VM that the host must reach, start it with
+`TOKENSCOPE_DEV_HOST=0.0.0.0 npm run dev` on a trusted network, or firewall
+port 3450.
 
 Open <http://localhost:3450/login> and pick a demo persona: Developer, Manager,
 Region admin, Global finance or Business Unit owner. Each lands on its own
@@ -50,6 +53,14 @@ reporting scope.
 The stack's data lives in its containers. `npm run dev:stack:down` removes
 them, and the next start needs `db:migrate` and `db:seed` again. To wipe and
 reload the seed on a running stack: `SEED_RESET=true npm run db:seed`.
+
+To exercise the OpenAI provider locally, configure the [OpenAI HTTP shim](../tools/synthetic-openai-api/README.md)
+and set `NUXT_OPENAI_API_BASE=http://127.0.0.1:8091` and `NUXT_OPENAI_ADMIN_KEY_OPENAI_1`
+to the matching synthetic credential in the app's environment. In Admin →
+Reconciliation → Providers, add a shim workspace as Enterprise USD or Enterprise
+credits using the credential name `openai-1`. Verify the connection there, then
+run **OpenAI workspace usage** under Reconciliation → Runs. A fresh scheduled
+worker reads the last four closed UTC days.
 
 ### What the stack runs
 
@@ -61,6 +72,7 @@ All ports bind to `127.0.0.1`. If one is taken, set its variable before
 | postgres | 5432 (`TS_PG_PORT`) | The database |
 | fake-azure-monitor | 4318 (`TS_AZMON_PORT`) | The telemetry store: receives OTLP logs at `/v1/logs` and serves them to the app |
 | synthetic-anthropic-api | 8090 (`TS_ANTHROPIC_PORT`) | Stand-in for the Anthropic usage API |
+| synthetic-openai-api | 8091 (`TS_OPENAI_PORT`) | Enterprise usage and member fixtures for the [OpenAI HTTP contract](../tools/synthetic-openai-api/README.md) |
 | redis | 6379 (`TS_REDIS_PORT`) | Provisioned for parity; the app does not use it today |
 | azurite | 10000 (`TS_AZURITE_PORT`) | Blob storage emulator; the app does not use it today |
 | otel-collector | not published | A debug sink that logs whatever is sent to it; nothing sends to it by default |
@@ -126,7 +138,7 @@ application logic and the client's wire format, not the Azure plumbing.
 |---|---|---|
 | Telemetry ingest | `fake-azure-monitor` accepts any request; it checks no bearer and keeps records in memory | Data Collection Endpoint validates the device's bearer; a Data Collection Rule writes to Log Analytics |
 | Telemetry read | `LocalCollectorReader` over HTTP (`NUXT_TELEMETRY_READER` unset) | `LogAnalyticsReader`: KQL against Log Analytics. The KQL never runs locally |
-| Fields the reader returns | A subset: no backfill flag, no emitting email | All of them |
+| Fields the reader returns | Usage fields include the backfill flag; the reader omits the emitting email | All of them |
 | Ingest bearer for devices | Mocked | Minted by the app's managed identity |
 | Sign-in | Demo personas (`NUXT_OIDC_AUTH_DEV_MODE=true`) | Entra ID OIDC; dev mode is off and cannot be turned on |
 | People directory | A small mock roster | Microsoft Graph |

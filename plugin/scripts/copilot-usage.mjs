@@ -19,7 +19,9 @@ import {
   resolveGithubOrg,
   resolveProjectCodeHash,
 } from './copilot-emit.mjs'
-import { findFolderActivity } from './tokenscope-project.mjs'
+import { findFolderActivity, launchCodeHashOf } from './tokenscope-project.mjs'
+import { readRepoFingerprint } from './repo-fingerprint.mjs'
+import { placementAllowed } from './work-client.mjs'
 import { recordLastSession } from './copilot-session.mjs'
 
 export const EMITTER = 'extension'
@@ -271,13 +273,16 @@ export function createSpool({ stateDir = TOKENSCOPE_DIR, sessionId, writerId = W
 
 const recordSession = (r) => (r?.attributes ?? []).find((a) => a?.key === 'session.id')?.value?.stringValue ?? null
 
-const groupKey = (e, surface) => `${e.h ?? ''}\u0000${e.o ?? ''}\u0000${e.s ?? surface}\u0000${e.a ?? ''}`
+const groupKey = (e, surface) => `${e.h ?? ''}\u0000${e.o ?? ''}\u0000${e.s ?? surface}\u0000${e.a ?? ''}\u0000${e.f ?? ''}\u0000${e.l ?? ''}`
 
 // why(security): instance_id comes from the store at send time only, never from an event or the spool.
-export function buildBatches(entries, instanceId, { surface = 'cli' } = {}) {
+export function buildBatches(entries, instanceId, { surface = 'cli', placing = true } = {}) {
   const groups = new Map()
+  // why(security): usage spooled while placement was on is sent without its placement hashes while the switch is off; the usage itself still goes, and the spooled entry keeps them for a later send once placement is back.
+  const f = (e) => (placing ? (e.f ?? null) : null)
+  const l = (e) => (placing ? (e.l ?? null) : null)
   for (const e of entries) {
-    const k = groupKey(e, surface)
+    const k = groupKey({ ...e, f: f(e), l: l(e) }, surface)
     if (!groups.has(k)) groups.set(k, [])
     groups.get(k).push(e)
   }
@@ -289,7 +294,7 @@ export function buildBatches(entries, instanceId, { surface = 'cli' } = {}) {
         slice.map((e) => e.r),
         instanceId,
         slice[0].h,
-        { githubOrg: slice[0].o, activity: slice[0].a ?? null },
+        { githubOrg: slice[0].o, activity: slice[0].a ?? null, repoFingerprint: f(slice[0]), launchCodeHash: l(slice[0]) },
       )
       payload.resourceLogs[0].resource.attributes.push(
         KV('tokenscope.emitter', EMITTER),
@@ -314,6 +319,9 @@ export function createUsageEmitter(opts = {}) {
   const resolveHash = opts.resolveProjectCodeHash ?? ((cwd) => resolveProjectCodeHash(null, { cwd }))
   const resolveOrg = opts.resolveGithubOrg ?? ((cwd) => resolveGithubOrg({ cwd }))
   const resolveActivity = opts.resolveFolderActivity ?? ((cwd) => findFolderActivity(cwd))
+  const resolveFingerprint = opts.resolveRepoFingerprint ?? ((cwd) => readRepoFingerprint(cwd))
+  const resolveLaunch = opts.resolveLaunchCodeHash ?? (() => launchCodeHashOf(env.TOKENSCOPE_PROJECT))
+  const mayPlace = opts.placementAllowed ?? (() => placementAllowed(stateDir, 'copilot-cli'))
   const noteSession = opts.recordLastSession ?? ((id, dir) => recordLastSession(id, dir, stateDir))
   const debounceMs = opts.debounceMs ?? 5_000
   const retryMaxMs = opts.retryMaxMs ?? 5 * 60_000
@@ -338,12 +346,25 @@ export function createUsageEmitter(opts = {}) {
   let lastCheckpointNano = null
   let recordedNanoSinceCheckpoint = 0
 
-  const stamps = () => (stamp ??= { h: resolveHash(cwd) ?? null, o: resolveOrg(cwd) ?? null, a: resolveActivity(cwd) ?? null })
+  // why(security): the folder's facts are read once per folder, but the placement gate is read on every emit, so a switch turned off stops the fingerprint and launch hash at once, and one turned on starts them.
+  let placing = null
+  const stamps = () => {
+    const allowed = mayPlace()
+    if (stamp && placing !== allowed) stamp = null
+    placing = allowed
+    return (stamp ??= {
+      h: resolveHash(cwd) ?? null,
+      o: resolveOrg(cwd) ?? null,
+      a: resolveActivity(cwd) ?? null,
+      f: allowed ? (resolveFingerprint(cwd) ?? null) : null,
+      l: allowed ? (resolveLaunch() ?? null) : null,
+    })
+  }
 
   function persist(records) {
     if (!records.length || !sessionId || !provisioned()) return
-    const { h, o, a } = stamps()
-    const entries = records.map((r) => ({ r, h, o, a, s: surface }))
+    const { h, o, a, f, l } = stamps()
+    const entries = records.map((r) => ({ r, h, o, a, f, l, s: surface }))
     if (mode === 'shadow') {
       const dir = join(stateDir, SHADOW_DIRNAME)
       ensureDir(dir)
@@ -476,7 +497,7 @@ export function createUsageEmitter(opts = {}) {
         recordDrift({ kind: 'poison', dropped: lost })
       }
       const failed = []
-      for (const batch of buildBatches(pending, cfg.instance_id, { surface })) {
+      for (const batch of buildBatches(pending, cfg.instance_id, { surface, placing: mayPlace() })) {
         try {
           const res = await postWithRetry(
             cfg.logs_endpoint,

@@ -1,13 +1,16 @@
 ---
-description: Tag this Copilot session with an activity (research, development, ...), or clear it
-argument-hint: '[activity | clear]'
+description: Say what you are working on from now on in this Copilot session (an activity and optionally a work item), or clear it
+argument-hint: '[activity [work item] | clear]'
 ---
 
-# activity: tag this session with what the work is
+# activity: say what the work is from now on
 
-Tag the **current** Copilot CLI session with an activity, so its usage in
-TokenScope shows what the work was. The last choice wins, and it re-tags the
-usage this session has already recorded.
+Tell TokenScope what the work is **from now on** in the current Copilot CLI
+session: an activity (research, development, review, ...) and, if you have one,
+the work item it is for (`a sibling project#1566`, `PROJ-42`). What you say here beats
+anything TokenScope works out for itself. Usage before this moment keeps what it
+had; the usage that follows counts as this activity on this work item until you
+change it. `clear` removes the session's own activity.
 
 ## Steps
 
@@ -34,20 +37,28 @@ usage this session has already recorded.
 3. **`clear`:** call `tag_session` with `session_id` = the `session_id`
    and `activity: null`.
 
-4. **Anything else:** call `tag_session` with `session_id` = the
-   `session_id` and `activity` = the argument, trimmed. If it matches a
-   suggestion apart from case, use the suggestion's spelling. Do not send
-   `project_id`.
+4. **Anything else:** split the argument into an activity and an optional work
+   item. The work item is the last word when it holds a digit and a `#` or `-`
+   (`a sibling project#1566`, `PROJ-42`), or whatever follows "on" or "for". The rest is
+   the activity: use their wording, but if it matches an activity from
+   `list_activity_types` apart from case, use that spelling. If they also name
+   one of that activity's use cases (for example "Development bug fix"), pass it
+   as `use_case`, spelled as `list_activity_types` spells it; never invent one.
+
+   Call `set_work` with `session_id` = the `session_id`, `activity`, `work_item`
+   (when given), `use_case` (when given) and `source: "person"`. Leave out
+   `from`: it starts now. A 400 for an unknown activity or use case: quote the
+   message and show the choices. `applied: false`: say nothing changed, and why.
 
 5. **Reply in one line**, naming the session briefly so it is clear which one
-   was tagged (with two Copilot sessions in one folder it is the one that last
+   was set (with two Copilot sessions in one folder it is the one that last
    sent usage):
-   - set: "This session (<first 8 characters of the id>) is now tagged <activity> (project <project_code>)." Use "(no project)" when `project_code` is null.
+   - set: "From now on this session (<first 8 characters of the id>) is <activity> on <work item>." Leave out "on <work item>" when there is none.
    - cleared: "This session's own activity is cleared." If the folder has a
      default activity (below), add: "New usage gets the folder default."
 
-If `tag_session` says the session is not recorded yet, say usage arrives within
-about 5 minutes and to try again. If it says you are not signed in, tell them to
+If `tag_session` (for `clear`) says the session is not recorded yet, say usage
+arrives within about 5 minutes and to try again. If it says you are not signed in, tell them to
 sign in to the TokenScope MCP server and run this again.
 
 ## A default for this folder

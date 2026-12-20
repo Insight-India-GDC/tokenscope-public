@@ -114,6 +114,40 @@ describe('My usage: your AI, this month', () => {
     expect(w.find('[data-testid="my-ai-total-incomplete"]').exists()).toBe(true)
   })
 
+  it('Codex with unpriced usage says "at least" on its own card, and the total says it leaves that usage out', () => {
+    const data = { ...BODY, total_usd: '0.08', tools: [{ tool: 'codex', spend_usd: '0.08', unpriced: true }] } as MyAiBudgetBody
+    const w = view({ data })
+    expect(w.get('[data-testid="my-ai-spend-codex"]').text()).toBe('at least $0.08')
+    expect(w.get('[data-testid="my-ai-used-codex"]').text()).toBe('used this month')
+    expect(w.get('[data-testid="my-ai-card-codex"] [data-testid="my-ai-unpriced-codex"]').text()).toContain('a lower bound')
+    expect(w.get('[data-testid="my-ai-total"]').text()).toBe('$0.08')
+    expect(w.get('[data-testid="my-ai-total-codex-incomplete"]').text()).toBe('excludes Codex usage that is not priced')
+  })
+
+  it('Codex with nothing priced reads Unknown on its card and in the month total, never $0.00', () => {
+    const data = { ...BODY, total_usd: '0.00', tools: [{ tool: 'codex', spend_usd: '0.00', unpriced: true }] } as MyAiBudgetBody
+    const w = view({ data })
+    expect(w.get('[data-testid="my-ai-spend-codex"]').text()).toBe('Unknown')
+    expect(w.get('[data-testid="my-ai-used-codex"]').text()).toBe('used this month, amount unknown')
+    expect(w.get('[data-testid="my-ai-unpriced-codex"]').text()).toBe('Too little of this usage is priced to show an amount: it is unknown, not $0.')
+    expect(w.get('[data-testid="my-ai-total"]').text()).toBe('Unknown')
+    expect(w.find('[data-testid="my-ai-total-codex-incomplete"]').exists()).toBe(false)
+  })
+
+  it('a $0.00 total with priced Codex is a real $0.00, not Unknown', () => {
+    const data = { ...BODY, total_usd: '0.00', tools: [{ tool: 'codex', spend_usd: '0.00', unpriced: false }] } as MyAiBudgetBody
+    const w = view({ data })
+    expect(w.get('[data-testid="my-ai-total"]').text()).toBe('$0.00')
+  })
+
+  it('fully priced Codex reads its figure with no unpriced note', () => {
+    const data = { ...BODY, total_usd: '0.08', tools: [{ tool: 'codex', spend_usd: '0.08', unpriced: false }] } as MyAiBudgetBody
+    const w = view({ data })
+    expect(w.get('[data-testid="my-ai-spend-codex"]').text()).toBe('$0.08')
+    expect(w.find('[data-testid="my-ai-unpriced-codex"]').exists()).toBe(false)
+    expect(w.find('[data-testid="my-ai-total-codex-incomplete"]').exists()).toBe(false)
+  })
+
   it('Microsoft limit unreadable: spend stays, the reason is stated', () => {
     balance = { state: 'denied', readAt: '2026-10-28T00:00:00Z' }
     const w = view({ m365On: true })

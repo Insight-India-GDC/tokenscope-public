@@ -37,19 +37,46 @@ export async function recomputeSeatUnits(db: Pick<Db, 'execute'>, namesHidden: b
 export interface SeatUnitRow {
   orgUnitId: string | null
   unitName: string | null
+  businessUnitId: string | null
+  businessUnitName: string | null
   regionId: string | null
   seats: number
   idle: number | null
 }
 
-export async function seatUnits(db: Db, regionId: string | null): Promise<SeatUnitRow[]> {
+// why(invariant): with requireRead the rows count only while a tenant is connected and its licences were read, the rule the seats endpoint applies; a disconnect leaves the rows behind.
+export async function seatUnits(
+  db: Db,
+  regionId: string | null,
+  opts: { requireRead?: boolean } = {},
+): Promise<SeatUnitRow[]> {
   return [
-    ...(await db.execute<{ org_unit_id: string | null; name: string | null; region_id: string | null; seats: number; idle: number | null }>(sql`
-      SELECT s.org_unit_id::text AS org_unit_id, ou.display_name AS name, s.region_id::text AS region_id, s.seats, s.idle
+    ...(await db.execute<{ org_unit_id: string | null; name: string | null; bu_id: string | null; bu_name: string | null; region_id: string | null; seats: number; idle: number | null }>(sql`
+      SELECT s.org_unit_id::text AS org_unit_id, ou.display_name AS name,
+             c.cost_owning_unit_id::text AS bu_id, c.cost_owning_unit_name AS bu_name,
+             s.region_id::text AS region_id, s.seats, s.idle
         FROM m365_seat_unit s LEFT JOIN org_unit ou ON ou.id = s.org_unit_id
+        LEFT JOIN v_org_unit_cost_owner c ON c.org_unit_id = s.org_unit_id
        WHERE ${regionId === null ? sql`true` : sql`s.region_id = ${regionId}::uuid`}
+         AND ${
+           opts.requireRead
+             ? sql`EXISTS (SELECT 1 FROM m365_tenant WHERE disconnected_at IS NULL)
+                   AND EXISTS (SELECT 1 FROM m365_seat_read WHERE licences_read_at IS NOT NULL)`
+             : sql`true`
+         }
        ORDER BY s.seats DESC, ou.display_name NULLS LAST`)),
-  ].map((r) => ({ orgUnitId: r.org_unit_id, unitName: r.name, regionId: r.region_id, seats: Number(r.seats), idle: r.idle === null ? null : Number(r.idle) }))
+  ].map((r) => ({ orgUnitId: r.org_unit_id, unitName: r.name, businessUnitId: r.bu_id, businessUnitName: r.bu_name, regionId: r.region_id, seats: Number(r.seats), idle: r.idle === null ? null : Number(r.idle) }))
+}
+
+// why(invariant): the reason seatUnits with requireRead returns nothing, named by the same two tests it applies.
+export async function seatReadState(db: Db): Promise<'not-connected' | 'not-read' | 'read'> {
+  const [row] = [
+    ...(await db.execute<{ connected: boolean; read: boolean }>(sql`
+      SELECT EXISTS (SELECT 1 FROM m365_tenant WHERE disconnected_at IS NULL) AS connected,
+             EXISTS (SELECT 1 FROM m365_seat_read WHERE licences_read_at IS NOT NULL) AS read`)),
+  ]
+  if (!row?.connected) return 'not-connected'
+  return row.read ? 'read' : 'not-read'
 }
 
 export interface IdleSeat {

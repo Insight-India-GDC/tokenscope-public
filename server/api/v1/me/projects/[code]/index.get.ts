@@ -15,6 +15,7 @@ import {
   requireProjectMembership,
 } from '../../../../../usage/consumption'
 import { fetchUntaggedPressure } from '../../../../../usage/project-detail'
+import { fetchProjectCopilotByRepository } from '../../../../../usage/project-copilot-by-repository'
 import { projectAssignedLines } from '../../../../../assignments/read'
 import { peopleGrant } from '../../../../../assignments/http'
 import { resolveProjectOwnGate } from '../../../../../usage/rollup-gate'
@@ -23,15 +24,24 @@ import {
   type OneProjectReadOptions,
   completeOneProjectSpend,
   completeProjectMemberLaneExclusions,
-  completeProjectModelMix,
-  completeProjectModelSeriesPair,
-  completeProjectTaggedDays,
-  completeProjectSpendByActivity,
   completeProjectPeople,
   completeProjectSpendByMember,
   projectAssignedFreshness,
+  type ProjectMemberSpend,
   type SpendWindow,
 } from '../../../../../usage/complete-spend'
+import {
+  archivedThroughOnce,
+  spendByActivity,
+  spendBySurface,
+  spendModelMix,
+  spendModelSeriesWithTaggedDays,
+  surfaceLines,
+  toKindRows,
+  toModelRows,
+  toSeriesRows,
+  type SpendQuery,
+} from '../../../../../usage/spend'
 import { aggregateFreshnessMinutes } from '../../../../../usage/freshness'
 import {
   GOV_VELOCITY_SPIKE_THRESHOLD,
@@ -41,7 +51,7 @@ import { momPaceWindow, resolveReportWindow } from '../../../../../reporting/par
 import { providerStatesForWindow } from '../../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../../reports/coverage-meta'
 import { MONTH_REGEX } from '../../../../../utils/period'
-import { compareWindows, loadTeamChange } from '../../../../../projects/team-change'
+import { compareWindows, loadTeamChange, type MemberSpendReader } from '../../../../../projects/team-change'
 import { requestClock } from '../../../../../utils/request-clock'
 import { shiftUtcDay } from '../../../../../../shared/reports/clock'
 import { WindowQuery } from '../../../../../../shared/schemas/usage'
@@ -241,8 +251,46 @@ export default defineEventHandler(async (event) => {
       ]),
     )
     const page: OneProjectReadOptions = { ...ONE_PROJECT_PAGE, own: ownGate }
+    // why(perf): the team table's "vs last month" and the compare tiles read the same two windows (compareWindows), so each window's member spend is read once
+    const memberSpendReads = new Map<string, Promise<ProjectMemberSpend[]>>()
+    const memberSpend: MemberSpendReader = (phase, w) => {
+      const key = `${w.startIso}|${w.endIso}`
+      let read = memberSpendReads.get(key)
+      if (!read) {
+        read = timePhase(phase, () => completeProjectSpendByMember(tx, projectId, w, page))
+        memberSpendReads.set(key, read)
+      }
+      return read
+    }
+    // why(invariant): spend, agents, active people and untagged spend all compare on the settled-day window when there is one, each side read over its own window; only without one (no settled day yet) do people and untagged fall back to the month-to-date pace window, whose current side is the page's own read.
+    const readPrevious = (prevWindow: SpendWindow, paceWindow: SpendWindow) =>
+      Promise.all([
+        timePhase('mp-prev-spend', () => completeOneProjectSpend(tx, projectId, prevWindow, page)),
+        memberSpend('mp-prev-members', paceWindow),
+        timePhase('mp-prev-untagged', () => fetchUntaggedPressure(tx, projectId, paceWindow)),
+        // why(invariant): the tile shows people's spend plus the agents' run cost, so last month's side adds the agents' run cost the same way; with the source off this runs no statement.
+        timePhase('mp-prev-agents', () => fetchAgentTotalsForProjects(tx, [projectId], prevWindow.startIso.slice(0, 10), agentThrough(prevWindow.endIso), clock.settledThrough)),
+      ])
+    // why(invariant): the tiles compare the same settled days as the team table's "vs last month" (compareWindows): the first N whole settled UTC days of each month, never the still-filling day, so the page has one rule and the tile and the table agree. Each side is read over its own settled window.
+    const cmp = win.isMonth && win.monthRange ? compareWindows(win, clock.settledThrough) : null
+    // why(perf): the settled-day compare reads depend only on the clock, so they leave with the page's own reads instead of in a second round after them; a project with no activity yet discards them
+    const settledCompare = cmp && elapsedDays >= 3
+      ? {
+          prev: readPrevious(cmp.previous, cmp.previous),
+          curMembers: cmp.current.endIso !== window.endIso ? memberSpend('mp-cur-members', cmp.current) : null,
+          curUntagged: cmp.current.endIso !== window.endIso ? timePhase('mp-cur-untagged', () => fetchUntaggedPressure(tx, projectId, cmp.current)) : null,
+          curSettled: timePhase('mp-cur-settled-spend', () => completeOneProjectSpend(tx, projectId, cmp.current, page)),
+        }
+      : null
+    if (settledCompare) {
+      for (const read of [settledCompare.prev, settledCompare.curMembers, settledCompare.curUntagged, settledCompare.curSettled]) read?.catch(() => undefined)
+    }
+    // why(perf): the burn card's tagged days come out of the series' own scan of the trailing window, not a second scan of it.
+    // why(invariant): every spend card of the page reads through one scope and one clock, so the model bars, the activity mix and the surfaces answer for the same rows as the total beside them.
+    const archivedThrough = archivedThroughOnce(tx)
+    const spendQuery = (w: SpendWindow): SpendQuery => ({ scope: { projectIds: [project.id], read: page }, window: w, clock, archivedThrough })
     const seriesPair = timePhase('mp-series', () =>
-      completeProjectModelSeriesPair(tx, project.id, window, burnWindow, page),
+      spendModelSeriesWithTaggedDays(tx, spendQuery(window), window, burnWindow),
     )
     const [
       viewerRead,
@@ -264,15 +312,18 @@ export default defineEventHandler(async (event) => {
       assignedFreshness,
       agentTotals,
       teamChange,
+      copilotByRepository,
+      copilotSurfaces,
     ] = await Promise.all([
       viewerReads,
       timePhase('mp-m365-sessions', () => m365ProjectSessions(tx, projectId, window)),
       timePhase('mp-spend', () => completeOneProjectSpend(tx, project.id, window, page)),
-      timePhase('mp-allocation', () => fetchProjectAllocation(tx, project.id)),
-      seriesPair.then(([page]) => page),
-      timePhase('mp-model-mix', () => completeProjectModelMix(tx, project.id, window, page)),
+      // why(invariant): the budget is the chosen period's, its UTC months added up, as the spend beside it is the period's.
+      timePhase('mp-allocation', () => fetchProjectAllocation(tx, project.id, window)),
+      seriesPair.then((s) => toSeriesRows(s.series[0].rows)),
+      timePhase('mp-model-mix', async () => toModelRows((await spendModelMix(tx, spendQuery(window))).rows)),
       timePhase('mp-people', () => completeProjectPeople(tx, project.id, window, page)),
-      timePhase('mp-activity', () => completeProjectSpendByActivity(tx, project.id, window, page)),
+      timePhase('mp-activity', async () => toKindRows((await spendByActivity(tx, spendQuery(window))).rows)),
       timePhase('mp-untagged', () => fetchUntaggedPressure(tx, project.id, window)),
       timePhase('mp-exclusions', () => completeProjectMemberLaneExclusions(tx, project.id, window)),
       timePhase('mp-aggregate-fresh', () => aggregateFreshnessMinutes(tx, 'project', project.id)),
@@ -282,12 +333,14 @@ export default defineEventHandler(async (event) => {
         FROM project_assignment pa
         WHERE pa.project_id = ${project.id}::uuid AND pa.effective @> now()
       `)),
-      seriesPair.then(([, burn]) => burn),
-      timePhase('mp-tagged-days', () => completeProjectTaggedDays(tx, project.id, burnWindow, page)),
+      seriesPair.then((s) => toSeriesRows(s.series[1].rows)),
+      seriesPair.then((s) => s.taggedDays),
       timePhase('mp-advisory', () => fetchAdvisorySpend(tx, 'project', project.id, burnWindow)),
       timePhase('mp-assigned-fresh', () => projectAssignedFreshness(tx, project.id, window)),
       timePhase('mp-agents', () => fetchAgentTotalsForProjects(tx, [project.id], win.startIso.slice(0, 10), agentThrough(win.endIso), clock.settledThrough)),
-      namedMembersVisible && win.isMonth ? loadTeamChange(tx, project.id, win, clock.settledThrough, page) : Promise.resolve(null),
+      namedMembersVisible && win.isMonth ? loadTeamChange(tx, project.id, win, clock.settledThrough, page, memberSpend) : Promise.resolve(null),
+      timePhase('mp-copilot-repos', () => fetchProjectCopilotByRepository(tx, project.id, window, clock.settledThrough)),
+      timePhase('mp-copilot-surfaces', async () => surfaceLines((await spendBySurface(tx, spendQuery(window))).rows)),
     ])
     const members = people.members
     const viewer = viewerFrom(viewerRead)
@@ -317,23 +370,12 @@ export default defineEventHandler(async (event) => {
       const t = m.lastEvent ? Date.parse(m.lastEvent) : NaN
       return Number.isFinite(t) && t > a ? t : a
     }, 0)
-    // why(invariant): spend, agents, active people and untagged spend all compare on the settled-day window when there is one, each side read over its own window; only without one (no settled day yet) do people and untagged fall back to the month-to-date pace window, whose current side is the page's own read.
-    const readPrevious = (prevWindow: SpendWindow, paceWindow: SpendWindow) =>
-      Promise.all([
-        timePhase('mp-prev-spend', () => completeOneProjectSpend(tx, projectId, prevWindow, page)),
-        timePhase('mp-prev-members', () => completeProjectSpendByMember(tx, projectId, paceWindow, page)),
-        timePhase('mp-prev-untagged', () => fetchUntaggedPressure(tx, projectId, paceWindow)),
-        // why(invariant): the tile shows people's spend plus the agents' run cost, so last month's side adds the agents' run cost the same way; with the source off this runs no statement.
-        timePhase('mp-prev-agents', () => fetchAgentTotalsForProjects(tx, [projectId], prevWindow.startIso.slice(0, 10), agentThrough(prevWindow.endIso), clock.settledThrough)),
-      ])
     let prevReads: ReturnType<typeof readPrevious> | null = null
     let curSettledRead: ReturnType<typeof completeOneProjectSpend> | null = null
     let curMembersRead: ReturnType<typeof completeProjectSpendByMember> | null = null
     let curUntaggedRead: ReturnType<typeof fetchUntaggedPressure> | null = null
     let asOf = new Date(0)
     let prevDays = 0
-    // why(invariant): the tiles compare the same settled days as the team table's "vs last month" (compareWindows): the first N whole settled UTC days of each month, never the still-filling day, so the page has one rule and the tile and the table agree. The current side is the daily series cut at the last settled day (the series foots to the spend total), so no extra read.
-    const cmp = win.isMonth && win.monthRange ? compareWindows(win, clock.settledThrough) : null
     let compareDays: number | null = null
     let paceDays: number | null = null
     const daysOf = (w: SpendWindow) => Math.round((Date.parse(w.endIso) - Date.parse(w.startIso)) / DAY_MS)
@@ -341,16 +383,14 @@ export default defineEventHandler(async (event) => {
       emptyReason = 'no month-on-month for a custom range'
     } else if (elapsedDays < 3 || frontierMs === 0) {
       emptyReason = 'too early to compare'
-    } else if (cmp) {
+    } else if (cmp && settledCompare) {
       compareDays = cmp.days
       prevDays = cmp.days
       asOf = new Date(Date.parse(cmp.current.endIso) - DAY_MS)
-      prevReads = readPrevious(cmp.previous, cmp.previous)
-      if (cmp.current.endIso !== window.endIso) {
-        curMembersRead = timePhase('mp-cur-members', () => completeProjectSpendByMember(tx, projectId, cmp.current, page))
-        curUntaggedRead = timePhase('mp-cur-untagged', () => fetchUntaggedPressure(tx, projectId, cmp.current))
-      }
-      curSettledRead = timePhase('mp-cur-settled-spend', () => completeOneProjectSpend(tx, projectId, cmp.current, page))
+      prevReads = settledCompare.prev
+      curMembersRead = settledCompare.curMembers
+      curUntaggedRead = settledCompare.curUntagged
+      curSettledRead = settledCompare.curSettled
     } else {
       asOf = new Date(frontierMs)
       const prevWindow = momPaceWindow(win.monthRange, asOf)
@@ -358,6 +398,10 @@ export default defineEventHandler(async (event) => {
       paceDays = prevDays
       prevReads = readPrevious(prevWindow, prevWindow)
     }
+    // why(invariant): a discarded comparison still finishes inside the transaction (a read can queue a second statement), and its result or error is ignored
+    const discarded = settledCompare && prevReads !== settledCompare.prev
+      ? Promise.allSettled([settledCompare.prev, settledCompare.curMembers, settledCompare.curUntagged, settledCompare.curSettled])
+      : null
     const [velocity, { lines: assignedLines, other: assignedOther }, prev, curSettled, curMembers, curUntagged] = await Promise.all([
       velocityP,
       assignedLinesP,
@@ -365,6 +409,7 @@ export default defineEventHandler(async (event) => {
       curSettledRead,
       curMembersRead,
       curUntaggedRead,
+      discarded,
     ])
     if (prev) {
       const [prevSpend, prevMembers, prevUntagged, prevAgents] = prev
@@ -484,6 +529,9 @@ export default defineEventHandler(async (event) => {
           ? { state: assignedFreshness.state, as_of: assignedFreshness.asOf }
           : null,
       },
+      // why(invariant): beside the page, never in window_cost_usd or any other total.
+      copilot_by_repository: copilotByRepository,
+      copilot_surfaces: copilotSurfaces,
       untagged_pressure: untagged,
       page_freshness: {
         aggregate_minutes_ago: aggregateMinutes,

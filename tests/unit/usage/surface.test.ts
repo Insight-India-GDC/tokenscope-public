@@ -185,6 +185,7 @@ describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => 
   )
   const raw = readFileSync(MIGRATION, 'utf8')
   const stripped = raw.replace(/--[^\n]*/g, '')
+  const HISTORICAL_0101_INGEST_ONLY = [COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS]
 
   it("A1: v_teammate_usage_daily's actual_spend branch (a.tool NOT IN) == [...GITHUB_USAGE_VIEW_TOOLS] EXACTLY — the seven non-Code tools are GONE from this exclusion", () => {
     const clause = stripped.match(/a\.tool\s+NOT\s+IN\s*\(([^)]*)\)/)
@@ -194,29 +195,30 @@ describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => 
     expect(literals).not.toEqual([...GITHUB_USAGE_VIEW_TOOLS, ...NON_CODE_CLAUDE_TOOLS])
   })
 
-  it('A3: v_complete_usage arm 1 (attribution_record, ar.tool NOT IN) == INGEST_ONLY_USAGE_TOOLS EXACTLY', () => {
+  it('A3: v_complete_usage arm 1 (attribution_record, ar.tool NOT IN) == the 0101 ingest-only list EXACTLY (historical)', () => {
     const clause = stripped.match(/ar\.tool\s+NOT\s+IN\s*\(([^)]*)\)/)
     expect(clause, '0101 must carry an `ar.tool NOT IN (...)` exclusion on the attribution_record arm').not.toBeNull()
     const literals = [...clause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!)
-    expect(literals).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+    expect(literals).toEqual([...HISTORICAL_0101_INGEST_ONLY])
   })
 
-  it('A3: v_complete_usage arm 2 (unaccounted_usage, uu.tool NOT IN) == INGEST_ONLY_USAGE_TOOLS EXACTLY', () => {
+  it('A3: v_complete_usage arm 2 (unaccounted_usage, uu.tool NOT IN) == the 0101 ingest-only list EXACTLY (historical)', () => {
     const clause = stripped.match(/uu\.tool\s+NOT\s+IN\s*\(([^)]*)\)/)
     expect(clause, '0101 must carry a `uu.tool NOT IN (...)` exclusion on the unaccounted_usage arm').not.toBeNull()
     const literals = [...clause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!)
-    expect(literals).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+    expect(literals).toEqual([...HISTORICAL_0101_INGEST_ONLY])
   })
 
-  it('A3: v_complete_usage arm 3 (v_teammate_usage_daily, vtd.tool IN) == INGEST_ONLY_USAGE_TOOLS EXACTLY — the ONLY arm that INCLUDES this set', () => {
+  it('A3: v_complete_usage arm 3 (v_teammate_usage_daily, vtd.tool IN) == the 0101 ingest-only list EXACTLY (historical) — the ONLY arm that INCLUDES this set', () => {
     const clause = stripped.match(/vtd\.tool\s+IN\s*\(([^)]*)\)/)
     expect(clause, '0101 must carry a `vtd.tool IN (...)` inclusion on the third arm').not.toBeNull()
     const literals = [...clause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1]!)
-    expect(literals).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+    expect(literals).toEqual([...HISTORICAL_0101_INGEST_ONLY])
   })
 
-  it('INGEST_ONLY_USAGE_TOOLS itself == [COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS] — the provider-neutral generalisation A2 introduces', () => {
-    expect(INGEST_ONLY_USAGE_TOOLS).toEqual([COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS])
+  it('INGEST_ONLY_USAGE_TOOLS is the non-Code Claude surfaces only: the coding agent became taggable', () => {
+    expect(INGEST_ONLY_USAGE_TOOLS).toEqual([...NON_CODE_CLAUDE_TOOLS])
+    expect(INGEST_ONLY_USAGE_TOOLS).not.toContain(COPILOT_AGENT_TOOL)
     expect(INGEST_ONLY_USAGE_TOOLS).not.toContain('copilot-cli')
   })
 
@@ -247,5 +249,45 @@ describe('migration 0101 pin (the TS↔SQL drift guard, deployed views)', () => 
     expect(raw).toContain('ADD COLUMN cost_owning_unit_id uuid REFERENCES org_unit(id)')
     expect(raw).toContain('ADD COLUMN dimension_source text')
     expect(raw).toContain("dimension_source = 'legacy-current-placement'")
+  })
+})
+
+describe('migration 0243 pin (the coding agent is taggable: the live v_complete_usage lists)', () => {
+  const MIGRATION = join(
+    dirname(fileURLToPath(import.meta.url)),
+    '..',
+    '..',
+    '..',
+    'drizzle',
+    'migrations',
+    '0243_copilot_agent_taggable.sql',
+  )
+  const raw = readFileSync(MIGRATION, 'utf8')
+  const stripped = raw.replace(/--[^\n]*/g, '')
+  const literalsOf = (m: RegExpMatchArray | null) => [...m![1]!.matchAll(/'([^']+)'/g)].map((x) => x[1]!)
+
+  it('arm 1 and arms 2a/2b exclude exactly INGEST_ONLY_USAGE_TOOLS', () => {
+    expect(literalsOf(stripped.match(/ar\.tool\s+NOT\s+IN\s*\(([^)]*)\)/))).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+    const arms = [...stripped.matchAll(/uu\.tool\s+NOT\s+IN\s*\(([^)]*)\)/g)]
+    expect(arms).toHaveLength(2)
+    for (const m of arms) expect(literalsOf(m)).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+  })
+
+  it('the provider-days arm includes exactly INGEST_ONLY_USAGE_TOOLS unconditionally; the coding agent only while no rest-of-day row exists', () => {
+    expect(literalsOf(stripped.match(/vtd\.tool\s+IN\s*\(([^)]*)\)/))).toEqual([...INGEST_ONLY_USAGE_TOOLS])
+    expect(stripped).toMatch(/vtd\.tool = 'copilot-agent' OR EXISTS/)
+  })
+
+  it('keeps the provider-day model_gap_reason for the agent and leaves the resolved views alone', () => {
+    expect(stripped).toContain("pd.tool IN ('copilot-agent', 'copilot-cli', 'm365-copilot') THEN 'provider-day-grain'")
+    expect(stripped).not.toContain('v_resolved_usage')
+  })
+
+  it('writes the coding agent rows only for open months, above the archive floor, and never overwrites a row', () => {
+    expect(stripped).toContain('reporting_snapshot rs')
+    expect(stripped).toContain('rs.closed_at IS NOT NULL')
+    expect(stripped).toContain('archived_through FROM provider_usage_archive_state')
+    expect(stripped).toContain('ON CONFLICT DO NOTHING')
+    expect(stripped).toContain('INSERT INTO usage_rollup_refresh')
   })
 })

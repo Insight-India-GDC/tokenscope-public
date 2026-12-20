@@ -48,6 +48,22 @@ export interface TagResult {
   kept_on_ended: { project_code: string; days: number } | null
 }
 
+// why(invariant): a whole-session correction wins over every stretch except one a person set; clearing it hands the rows back to the stretch holding their timestamp, and a row in no stretch goes null as before.
+async function setSessionActivity(tx: Tx, teammateId: string, conversationId: string, activityVal: string | null): Promise<void> {
+  const stretchOf = (column: SQL) => sql`(
+    SELECT ${column} FROM work_stretch ws
+     WHERE ws.claude_session_id = ar.claude_session_id AND ws.teammate_id = ar.teammate_id
+       AND ws.ts_from <= ar.ts_event
+     ORDER BY ws.ts_from DESC, ws.created_at DESC LIMIT 1)`
+  const activity = activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.activity`)} END` : sql`${activityVal}`
+  const useCase = activityVal === null ? sql`CASE WHEN ar.work_source IS NULL THEN NULL ELSE ${stretchOf(sql`ws.use_case`)} END` : sql`NULL`
+  await tx.execute(sql`
+    UPDATE attribution_record ar SET activity = ${activity}, use_case = ${useCase}, ts_recorded = now()
+     WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
+       AND ar.work_source IS DISTINCT FROM 'person'
+  `)
+}
+
 export async function tagSessionTx(
   tx: Tx,
   teammateId: string,
@@ -84,14 +100,12 @@ export async function tagSessionTx(
     WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
     LIMIT 1
   `)
-  let currentProject: string | null
-  let currentActivity: string | null
-  if (assignment) {
-    currentProject = assignment.project_id ?? null
-    currentActivity = assignment.activity ?? null
-  } else {
-    const [ledger] = await tx.execute<{ project_id: string | null; activity: string | null }>(sql`
-      SELECT MAX(ar.project_id::text) AS project_id, MAX(ar.activity) AS activity
+  let currentProject: string | null = assignment?.project_id ?? null
+  const currentActivity: string | null = assignment?.activity ?? null
+  // why(invariant): an assignment that names no project (an activity only) leaves the rows where they were placed, so the answer and the audit name the ledger's project.
+  if (!assignment || (assignment.project_id === null && !assignment.no_project)) {
+    const [ledger] = await tx.execute<{ project_id: string | null }>(sql`
+      SELECT MAX(ar.project_id::text) AS project_id
       FROM attribution_record ar
       WHERE ar.claude_session_id = ${conversationId} AND ar.teammate_id = ${teammateId}::uuid
         AND NOT EXISTS (
@@ -100,7 +114,6 @@ export async function tagSessionTx(
         )
     `)
     currentProject = ledger?.project_id ?? null
-    currentActivity = null
   }
 
   await assertDaysNotArchived(tx, await sessionDays(tx, teammateId, [conversationId]))
@@ -171,17 +184,14 @@ export async function tagSessionTx(
   } else if (assignment?.dismissed) {
     await releaseSessionsToLadder(tx, teammateId, [conversationId])
   }
-  if (setActivity) {
-    await tx.execute(sql`
-      UPDATE attribution_record SET activity = ${activityVal}, ts_recorded = now()
-       WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
-    `)
-  }
+  if (setActivity) await setSessionActivity(tx, teammateId, conversationId, activityVal)
 
   const finalProject = setProject ? projectVal : currentProject
   const finalNoProject = setProject ? projectVal === null : (assignment?.no_project ?? false)
   const finalActivity = setActivity ? activityVal : currentActivity
-  if (finalProject === null && finalActivity === null && !finalNoProject) {
+  // why(invariant): an activity-only edit never records the project the rows already carry as the person's own choice, which would outrank the repository's claim.
+  const chosenProject = setProject ? projectVal : (assignment?.project_id ?? null)
+  if (chosenProject === null && finalActivity === null && !finalNoProject) {
     await tx.execute(sql`
       DELETE FROM session_assignment
       WHERE claude_session_id = ${conversationId} AND teammate_id = ${teammateId}::uuid
@@ -189,9 +199,9 @@ export async function tagSessionTx(
   } else {
     await tx.execute(sql`
       INSERT INTO session_assignment (claude_session_id, teammate_id, project_id, activity, no_project, source)
-      VALUES (${conversationId}, ${teammateId}::uuid, ${finalProject}::uuid, ${finalActivity}, ${finalNoProject}, 'manual')
+      VALUES (${conversationId}, ${teammateId}::uuid, ${chosenProject}::uuid, ${finalActivity}, ${finalNoProject}, 'manual')
       ON CONFLICT (claude_session_id, teammate_id) DO UPDATE SET
-        project_id = ${finalProject}::uuid, activity = ${finalActivity}, no_project = ${finalNoProject},
+        project_id = ${chosenProject}::uuid, activity = ${finalActivity}, no_project = ${finalNoProject},
         source = 'manual', created_at = now(), dismissed_at = NULL, dismissed_cost_usd = NULL
     `)
   }
@@ -213,6 +223,7 @@ export async function tagSessionTx(
       claude_session_id: conversationId,
       project_id: finalProject,
       project_code: projCode,
+      previous_project_id: currentProject,
       activity: finalActivity,
       ...(finalNoProject ? { not_on_a_project: true } : {}),
       ...(keptOnEnded ? { kept_on_ended: keptOnEnded } : {}),

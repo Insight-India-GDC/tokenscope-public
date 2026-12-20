@@ -4,15 +4,27 @@ import type * as schema from '../../../drizzle/schema'
 import type {
   Adapter,
   AdapterPullOptions,
+  AdapterPullResult,
+  LoginDayAssertions,
   ReconciledLine,
   ReconcileCategory,
   SpendClass,
   IndicativeReason,
 } from '../types'
 import type { AdapterScope } from './registry'
-import { GithubCopilotClient, type GithubSeat, type GithubUsageItem } from './github-client'
+import { GithubCopilotClient, type GithubSeat, type GithubUsageItem, type UserDailyCredits } from './github-client'
+import {
+  billingKey,
+  collectAppBilling,
+  decideBillingPersonDay,
+  type AppBillingClient,
+  type BillingDiagnostics,
+  type CollectOptions,
+  type MetricsState,
+} from './github-app-billing'
 import { GithubAppAuth } from './github-app-auth'
 import { reconciledTeammateLine } from './teammate-line'
+import { metricsSurfaces, surfaceForCategory } from '../../../shared/usage/copilot-surface'
 import { createGovernanceKeyCache, resolveGithubGovernanceKey } from '../governance-keys'
 import { loadGovernanceResolutionContext, resolveGithubVerdict } from '../../governance/verdict'
 
@@ -21,10 +33,14 @@ type Db = PostgresJsDatabase<typeof schema>
 const AIC_USD_RATE = 0.01
 
 const CODING_AGENT_SKU = /coding[\s_-]?agent|padawan|cloud[\s_-]?agent/i
+const CODE_REVIEW_LABEL = /code[\s_-]?review/i
 
 export function categoriseSku(item: GithubUsageItem): ReconcileCategory {
-  const label = `${item.product ?? ''} ${item.sku ?? ''}`
-  return CODING_AGENT_SKU.test(label) ? 'copilot_coding_agent' : 'copilot_interactive'
+  if (CODING_AGENT_SKU.test(`${item.product ?? ''} ${item.sku ?? ''}`)) return 'copilot_coding_agent'
+  if (CODE_REVIEW_LABEL.test(`${item.model ?? ''} ${item.product ?? ''} ${item.sku ?? ''}`)) {
+    return 'copilot_code_review'
+  }
+  return 'copilot_interactive'
 }
 
 export function seatLicenseOrg(seat: GithubSeat): string | null {
@@ -59,6 +75,7 @@ export function enumerateDays(startDate: string, endDate: string): DayKey[] {
 }
 
 interface CategoryAgg {
+  items: GithubUsageItem[]
   gross: number
   discount: number
   net: number
@@ -77,7 +94,8 @@ export function normaliseSeatDay(args: {
   const byCategory = new Map<ReconcileCategory, CategoryAgg>()
   for (const item of args.usageItems) {
     const category = categoriseSku(item)
-    const agg = byCategory.get(category) ?? { gross: 0, discount: 0, net: 0, grossAmount: 0 }
+    const agg = byCategory.get(category) ?? { items: [], gross: 0, discount: 0, net: 0, grossAmount: 0 }
+    agg.items.push(item)
     agg.gross += item.grossQuantity
     agg.discount += item.discountQuantity
     agg.net += item.netQuantity
@@ -109,7 +127,8 @@ export function normaliseSeatDay(args: {
         indicativeReason,
         licenseOrg: args.licenseOrg,
         facets: { gross: agg.gross, discount: agg.discount, net: agg.net },
-        raw: { login: args.login, licenseOrg: args.licenseOrg, periodDate: args.periodDate, category, items: args.usageItems },
+        surfaces: [surfaceForCategory(category)],
+        raw: { login: args.login, licenseOrg: args.licenseOrg, periodDate: args.periodDate, category, items: agg.items },
       }),
     )
   }
@@ -139,6 +158,7 @@ export function normaliseMetricsCreditLine(args: {
     indicativeReason: args.chargebackExempt ? 'chargeback-exempt' : 'copilot-pre-billing',
     licenseOrg: null,
     facets: { gross: args.credits, discount: 0, net: args.credits },
+    surfaces: metricsSurfaces(args.raw),
     raw: { login: args.login, periodDate: args.periodDate, credits: args.credits, record: args.raw },
   })
 }
@@ -198,8 +218,30 @@ export async function resolveEnterpriseForOrg(
   return slug ? slug.toLowerCase() : null
 }
 
-type GithubPatClient = Pick<GithubCopilotClient, 'listSeats' | 'getAiCreditUsage'>
-type GithubAppClient = Pick<GithubCopilotClient, 'getUserDailyCredits'>
+type GithubPatClient = Pick<GithubCopilotClient, 'listSeats' | 'getAiCreditUsage'> &
+  Partial<Pick<GithubCopilotClient, 'listSeatsWithDiagnostics'>>
+type GithubAppClient = Pick<GithubCopilotClient, 'getUserDailyCredits'> &
+  Partial<Pick<GithubCopilotClient, 'getUserDailyReport'>> &
+  AppBillingClient
+
+function newAssertions(enterpriseRef: string, days: DayKey[] = []): LoginDayAssertions {
+  return { enterpriseRef, asserted: new Map(), failed: 0, days: days.map((d) => d.iso), heldTeammates: new Map() }
+}
+
+function holdTeammateDay(a: LoginDayAssertions, day: string, teammateId: string): void {
+  a.failed += 1
+  const held = a.heldTeammates ?? new Map<string, Set<string>>()
+  a.heldTeammates = held
+  const set = held.get(day) ?? new Set<string>()
+  set.add(teammateId)
+  held.set(day, set)
+}
+
+function assertLoginDay(a: LoginDayAssertions, day: string, login: string): void {
+  const set = a.asserted.get(day) ?? new Set<string>()
+  set.add(login.toLowerCase())
+  a.asserted.set(day, set)
+}
 
 class GithubAdapter implements Adapter {
   readonly provider = 'github' as const
@@ -211,6 +253,7 @@ class GithubAdapter implements Adapter {
     private readonly db: Db,
     scope: AdapterScope,
     clientOverride?: GithubPatClient | GithubAppClient,
+    private readonly billingOpts?: CollectOptions,
   ) {
     this.enterpriseRef = scope.externalRef
     if (scope.credential.kind === 'github-app') {
@@ -232,19 +275,32 @@ class GithubAdapter implements Adapter {
   }
 
   async pull(opts: AdapterPullOptions): Promise<ReconciledLine[]> {
-    const days = enumerateDays(opts.startDate, opts.endDate)
-    if (days.length === 0) return []
-    return this.appClient ? this.pullAppMetrics(days) : this.pullPatBilling(days)
+    return (await this.pullWithAssertions(opts)).lines
   }
 
-  private async pullPatBilling(days: DayKey[]): Promise<ReconciledLine[]> {
-    const [seats, identityByLogin, ctx] = await Promise.all([
-      this.patClient!.listSeats(),
+  async pullWithAssertions(opts: AdapterPullOptions): Promise<AdapterPullResult> {
+    const days = enumerateDays(opts.startDate, opts.endDate)
+    if (days.length === 0) return { lines: [], assertions: newAssertions(this.enterpriseRef) }
+    return this.appClient ? this.pullAppMetrics(days, opts.now ?? new Date(), this.billingOpts) : this.pullPatBilling(days)
+  }
+
+  private async pullPatBilling(days: DayKey[]): Promise<AdapterPullResult> {
+    const [roster, identityByLogin, ctx] = await Promise.all([
+      this.patClient!.listSeatsWithDiagnostics
+        ? this.patClient!.listSeatsWithDiagnostics()
+        : this.patClient!.listSeats().then((seats) => ({ seats, rosterIncomplete: false, pagesCapped: false, shortPageBreak: false })),
       this.resolveRoster(),
       loadGovernanceResolutionContext(this.db),
     ])
     const govKeyCache = createGovernanceKeyCache()
     const lines: ReconciledLine[] = []
+    const assertions = newAssertions(this.enterpriseRef, days)
+    const seats = roster.seats
+    // why(invariant): a seat list cut short leaves people unfetched, so the pull counts the gap and a backfill over it cannot succeed.
+    if (roster.rosterIncomplete || roster.pagesCapped || roster.shortPageBreak) {
+      assertions.failed += days.length
+      console.warn(`[github-adapter] ${this.enterpriseRef} seat list was incomplete; people it left out keep their days as stored`)
+    }
 
     // why(provider): ai_credit/usage is per-user across orgs: stage it once per login, or the engine sums it once per seat.
     const seenLogins = new Set<string>()
@@ -272,8 +328,16 @@ class GithubAdapter implements Adapter {
         try {
           usage = await this.patClient!.getAiCreditUsage(login, day)
         } catch (err) {
+          holdTeammateDay(assertions, day.iso, teammateId)
           console.warn(`[github-adapter] ${this.enterpriseRef} ai_credit/usage failed for a seat on ${day.iso}: ${String(err)}`)
           continue
+        }
+        // why(invariant): only a whole, valid day may replace what is stored; its lines still go to the engine, which holds their group.
+        if (usage.complete === false) {
+          holdTeammateDay(assertions, day.iso, teammateId)
+          console.warn(`[github-adapter] ${this.enterpriseRef} ai_credit/usage for a seat on ${day.iso} was incomplete or invalid; its day is left as stored`)
+        } else {
+          assertLoginDay(assertions, day.iso, login)
         }
         lines.push(
           ...normaliseSeatDay({
@@ -288,10 +352,10 @@ class GithubAdapter implements Adapter {
         )
       }
     }
-    return lines
+    return { lines, assertions }
   }
 
-  private async pullAppMetrics(days: DayKey[]): Promise<ReconciledLine[]> {
+  private async pullAppMetrics(days: DayKey[], now: Date, billingOpts?: CollectOptions): Promise<AdapterPullResult> {
     const [identityByLogin, ctx] = await Promise.all([this.resolveRoster(), loadGovernanceResolutionContext(this.db)])
     const govKeyCache = createGovernanceKeyCache()
     const govKey = await resolveGithubGovernanceKey(this.db, govKeyCache, { enterpriseSlug: this.enterpriseRef })
@@ -301,34 +365,160 @@ class GithubAdapter implements Adapter {
       licenseOrg: null,
     }).exempt
     const lines: ReconciledLine[] = []
+    const assertions = newAssertions(this.enterpriseRef, days)
+    const client = this.appClient!
 
+    const reports = new Map<string, { rows: UserDailyCredits[]; complete: boolean }>()
     for (const day of days) {
-      let rows
       try {
-        rows = await this.appClient!.getUserDailyCredits(day.iso)
+        if (client.getUserDailyReport) {
+          reports.set(day.iso, await client.getUserDailyReport(day.iso))
+        } else {
+          reports.set(day.iso, { rows: await client.getUserDailyCredits(day.iso), complete: true })
+        }
       } catch (err) {
+        assertions.failed += 1
         const detail = (err as { data?: { detail?: string } })?.data?.detail ?? String(err)
         console.warn(`[github-adapter] ${this.enterpriseRef} metrics users-1-day failed on ${day.iso}: ${detail}`)
-        continue
-      }
-      for (const { login, credits, raw } of rows) {
-        const teammateId = identityByLogin.get(login.toLowerCase())
-        if (!teammateId) continue
-        if (!Number.isFinite(credits) || credits <= 0) continue
-        lines.push(
-          normaliseMetricsCreditLine({
-            enterpriseRef: this.enterpriseRef,
-            teammateId,
-            periodDate: day.iso,
-            credits,
-            login,
-            chargebackExempt,
-            raw,
-          }),
-        )
       }
     }
+
+    const billed = await collectAppBilling({
+      db: this.db,
+      client,
+      enterpriseRef: this.enterpriseRef,
+      days: days
+        .filter((d) => reports.has(d.iso))
+        .map((d) => ({
+          ...d,
+          metricsLogins: [...new Set(reports.get(d.iso)!.rows.map((r) => r.login.toLowerCase()).filter((l) => identityByLogin.has(l)))],
+        })),
+      allDays: days.map((d) => d.iso),
+      now,
+      identityByLogin,
+      opts: billingOpts,
+    })
+    const diag = billed.diag
+
+    for (const day of days) {
+      const report = reports.get(day.iso)
+      if (!report) continue
+      const { rows, complete } = report
+      if (!complete) {
+        assertions.failed += 1
+        console.warn(`[github-adapter] ${this.enterpriseRef} metrics users-1-day on ${day.iso} has an unreadable or misdated record; the day is left as stored`)
+      }
+      const metrics = new Map<string, { teammateId: string; rows: UserDailyCredits[] }>()
+      for (const row of rows) {
+        const key = row.login.toLowerCase()
+        const teammateId = identityByLogin.get(key)
+        if (!teammateId) continue
+        const entry = metrics.get(key) ?? { teammateId, rows: [] }
+        entry.rows.push(row)
+        metrics.set(key, entry)
+      }
+      const billedLogins = [...billed.results.keys()].filter((k) => k.startsWith(`${day.iso}|`)).map((k) => k.slice(day.iso.length + 1))
+      for (const login of new Set([...metrics.keys(), ...billedLogins])) {
+        const teammateId = identityByLogin.get(login)!
+        const mine = metrics.get(login)?.rows ?? []
+        const usable = mine.length > 0 && mine.every((r) => Number.isFinite(r.credits) && r.credits >= 0)
+        const metricsState: MetricsState = !complete
+          ? { kind: 'unknown' }
+          : mine.length === 0
+            ? { kind: 'absent' }
+            : usable
+              ? { kind: 'value', credits: mine.reduce((n, r) => n + r.credits, 0) }
+              : { kind: 'unknown' }
+        const key = billingKey(day.iso, login)
+        const decision = decideBillingPersonDay({
+          billing: billed.results.get(key),
+          metrics: metricsState,
+          storedSplit: billed.storedSplit.has(`${day.iso}|${teammateId}`),
+          storedAny: billed.storedAny.has(`${day.iso}|${teammateId}`),
+          attempted: billed.attempted.has(key),
+        })
+        if (decision.action === 'split' || decision.action === 'zero') {
+          assertLoginDay(assertions, day.iso, login)
+          if (decision.action === 'split') {
+            diag.splitPersonDays += 1
+            const result = billed.results.get(key)
+            if (result?.status === 'ok') {
+              lines.push(...this.splitLines(result.items, { teammateId, login, day: day.iso, chargebackExempt, record: mine[0]?.raw }))
+            }
+          }
+          continue
+        }
+        if (decision.action === 'hold') {
+          diag.heldPersonDays += 1
+          diag.reasons[decision.reason] = (diag.reasons[decision.reason] ?? 0) + 1
+          holdTeammateDay(assertions, day.iso, teammateId)
+          continue
+        }
+        if (decision.action === 'none') continue
+        if (decision.reason) {
+          diag.fallbackPersonDays += 1
+          diag.reasons[decision.reason] = (diag.reasons[decision.reason] ?? 0) + 1
+        }
+        if (mine.length === 0) continue
+        if (!usable) {
+          holdTeammateDay(assertions, day.iso, teammateId)
+          continue
+        }
+        if (complete) assertLoginDay(assertions, day.iso, login)
+        for (const { credits, raw, login: rawLogin } of mine) {
+          if (credits <= 0) continue
+          lines.push(
+            normaliseMetricsCreditLine({
+              enterpriseRef: this.enterpriseRef,
+              teammateId,
+              periodDate: day.iso,
+              credits,
+              login: rawLogin,
+              chargebackExempt,
+              raw,
+            }),
+          )
+        }
+      }
+    }
+    this.logBilling(diag)
+    return { lines, assertions, billing: diag }
+  }
+
+  // why(invariant): the metrics record rides on one line per person-day, or the transform would count its interactions and harness tokens once per surface.
+  private splitLines(
+    items: GithubUsageItem[],
+    a: { teammateId: string; login: string; day: string; chargebackExempt: boolean; record: unknown },
+  ): ReconciledLine[] {
+    const lines = normaliseSeatDay({
+      enterpriseRef: this.enterpriseRef,
+      teammateId: a.teammateId,
+      licenseOrg: null,
+      periodDate: a.day,
+      chargebackExempt: a.chargebackExempt,
+      usageItems: items,
+      login: a.login,
+    })
+    for (const l of lines) l.raw = { ...(l.raw as object), via: 'app-billing' }
+    const order: ReconcileCategory[] = ['copilot_interactive', 'copilot_code_review', 'copilot_coding_agent']
+    const carrier = order.map((c) => lines.find((l) => l.category === c)).find((l) => l !== undefined)
+    if (carrier && a.record) carrier.raw = { ...(carrier.raw as object), record: a.record }
     return lines
+  }
+
+  private logBilling(d: BillingDiagnostics): void {
+    if (d.permissionDenied) {
+      console.warn(`[github-adapter] ${this.enterpriseRef} billing read refused: the GitHub App needs the Enterprise permission "enterprise_billing: read" for money by surface; days with no split keep the metrics line, days with one keep it as stored`)
+    }
+    if (d.heldPersonDays + d.fallbackPersonDays > 0 || d.deferredCalls > 0) {
+      console.warn(`[github-adapter] ${this.enterpriseRef} billing: ${d.splitPersonDays} person-day(s) split, ${d.heldPersonDays} held as stored, ${d.fallbackPersonDays} on the metrics line, ${d.deferredCalls} call(s) left for the next run; reasons ${JSON.stringify(d.reasons)}`)
+    }
+    for (const u of d.unresolved) {
+      console.warn(`[github-adapter] ${this.enterpriseRef} billed, person unresolved: ${u.credits.toFixed(2)} credits ($${u.usd.toFixed(2)}) on ${u.day} are in GitHub's enterprise day and in no listed person's`)
+    }
+    if (d.attemptedDays > 0 && !d.rosterListed) {
+      console.warn(`[github-adapter] ${this.enterpriseRef} billing: the App could not list Copilot seat holders (needs the license-org installation); only people in the metrics report were billed`)
+    }
   }
 }
 
@@ -340,6 +530,7 @@ export function createGithubAdapterWithClient(
   db: Db,
   scope: AdapterScope,
   client: GithubPatClient | GithubAppClient,
+  billingOpts?: CollectOptions,
 ): Adapter {
-  return new GithubAdapter(db, scope, client)
+  return new GithubAdapter(db, scope, client, billingOpts)
 }

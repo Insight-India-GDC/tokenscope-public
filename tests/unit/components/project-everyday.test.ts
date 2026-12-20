@@ -3,7 +3,8 @@ import { describe, it, expect, vi, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import UseInRepo from '../../../app/components/projects/UseInRepo.vue'
 import AskAboutChange from '../../../app/components/projects/AskAboutChange.vue'
-import { REPO_TAG_COMMAND } from '../../../shared/projects/repo-tag-command'
+import { ref } from 'vue'
+import { REPO_TAG_COMMAND, CODEX_REPO_TAG_COMMAND } from '../../../shared/projects/repo-tag-command'
 
 const STUBS = {
   UiCard: { template: '<div><slot /></div>' },
@@ -14,15 +15,33 @@ const STUBS = {
 
 afterEach(() => vi.unstubAllGlobals())
 
+function stubClients(enabledClients: string[] | null) {
+  vi.stubGlobal('useFetch', () => ({ data: ref(enabledClients && { enabledClients }), error: ref(null) }))
+}
+
 describe('Use in a repo', () => {
   it('shows the Account command and the project to pick', () => {
+    stubClients(null)
     const w = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })
     expect(w.find('[data-testid="use-in-repo-command"]').text()).toBe(REPO_TAG_COMMAND)
     expect(w.find('[data-testid="use-in-repo-code"]').text()).toBe('ATLAS')
     expect(w.text()).toContain('Atlas migration')
   })
 
-  it('states the conditions: membership and a restart of Claude Code', () => {
+  it('gives each enabled tool its own command, and only those', () => {
+    stubClients(['claude-code', 'copilot-cli', 'codex'])
+    const all = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })
+    expect(all.find('[data-testid="use-in-repo-command-codex"]').text()).toBe(CODEX_REPO_TAG_COMMAND)
+    expect(all.find('[data-testid="use-in-repo-copilot"]').text()).toContain('project')
+    stubClients(['codex'])
+    const only = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })
+    expect(only.find('[data-testid="use-in-repo-command"]').exists()).toBe(false)
+    expect(only.find('[data-testid="use-in-repo-copilot"]').exists()).toBe(false)
+    expect(only.find('[data-testid="use-in-repo-command-codex"]').exists()).toBe(true)
+  })
+
+  it('states the conditions: membership and a restart', () => {
+    stubClients(null)
     const w = mount(UseInRepo, { props: { code: 'ATLAS', name: 'Atlas migration' }, global: { stubs: STUBS } })
     expect(w.text()).toContain('members of it')
     expect(w.text()).toContain('after a restart')

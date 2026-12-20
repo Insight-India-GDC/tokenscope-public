@@ -3,8 +3,10 @@ import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
 import { reportCondition, clearUnseen, startRun } from '../alerts'
 import { CLAUDE_FAMILY_TOOLS } from '../../shared/usage/surface'
-import { corroboratedOtelDaily } from './corroborated-otel'
-import { advisoryXactLock } from '../db/advisory-lock'
+import { CODEX_TOOL } from '../../shared/usage/openai-surface'
+import { codexUncertainIntervalStartsBy, codexWorkspaceOtel, corroboratedOtelDaily } from './corroborated-otel'
+import { lockOpenAiUsageDays, refreshOpenAiRemainders } from './openai-reconciliation'
+import { advisoryXactLock, sessionTagXactLock } from '../db/advisory-lock'
 import { recordAuditEvent } from '../db/audit'
 import {
   hasActivePersonalSubscription,
@@ -41,8 +43,9 @@ export interface OverEmissionResult {
 
 export async function detectOverEmission(db: Db, opts: OverEmissionOptions): Promise<OverEmissionResult> {
   const runStarted = await startRun(db)
-  const teammateFilterApi = opts.teammateId ? sql`AND teammate_id = ${opts.teammateId}::uuid` : sql``
+  const teammateFilterApi = opts.teammateId ? sql`AND d.teammate_id = ${opts.teammateId}::uuid` : sql``
   const teammateFilterOtel = opts.teammateId ? sql`AND ar.teammate_id = ${opts.teammateId}::uuid` : sql``
+  const teammateFilterCodex = opts.teammateId ? sql`AND u.teammate_id = ${opts.teammateId}::uuid` : sql``
 
   const lag = opts.settledLagDays ?? OVER_EMISSION_SETTLED_LAG_DAYS
   const cutoff = new Date(`${opts.endDate}T00:00:00.000Z`)
@@ -51,14 +54,17 @@ export async function detectOverEmission(db: Db, opts: OverEmissionOptions): Pro
 
   const computed = sql`
     WITH api AS (
-      SELECT teammate_id, day, tool, usage_usd AS api_usd
-      FROM v_teammate_usage_daily
-      WHERE day >= ${opts.startDate}::date AND day <= ${opts.endDate}::date ${teammateFilterApi}
+      -- why(provider): telemetry never sees Copilot code review, so it is compared with the provider day less that surface.
+      SELECT d.teammate_id, d.day, d.tool, d.usage_usd - COALESCE(cr.usage_usd, 0) AS api_usd
+      FROM v_teammate_usage_daily d
+      LEFT JOIN v_copilot_surface_daily cr
+        ON cr.teammate_id = d.teammate_id AND cr.day = d.day AND cr.tool = d.tool AND cr.surface = 'code-review'
+      WHERE d.day >= ${opts.startDate}::date AND d.day <= ${opts.endDate}::date ${teammateFilterApi}
     ),
     otel AS (${corroboratedOtelDaily({
       startExpr: sql`${opts.startDate}::date::timestamptz`,
       endExpr: sql`(${opts.endDate}::date + 1)::timestamptz`,
-      extra: teammateFilterOtel,
+      extra: sql`${teammateFilterOtel} AND ar.tool <> 'codex'`,
       withTool: true,
       withTokens: false,
     })}),
@@ -70,20 +76,66 @@ export async function detectOverEmission(db: Db, opts: OverEmissionOptions): Pro
       FROM otel
       LEFT JOIN api ON api.teammate_id = otel.teammate_id AND api.day = otel.day AND api.tool = otel.tool
     ),
+    codex_api AS (
+      SELECT u.teammate_id, d.usage_day AS day, p.external_id AS workspace,
+             encode(digest('tokenscope:openai-workspace:' || lower(p.external_id), 'sha256'), 'hex') AS workspace_hash,
+             SUM(d.cost_usd) AS api_usd
+      FROM openai_workspace_usage_day k
+      JOIN provider_enterprise p ON p.id = k.connection_id
+      JOIN openai_workspace_daily_usage d USING (connection_id, usage_day)
+      JOIN openai_workspace_user u USING (connection_id, provider_user_id)
+      WHERE p.provider = 'openai' AND p.reconciliation_mode = 'reconciled'
+        AND k.billing_plan = 'enterprise-usd'
+        AND NOT d.identity_held
+        AND u.teammate_id IS NOT NULL AND left(d.client_id, 6) = 'CODEX_'
+        AND d.usage_day BETWEEN ${opts.startDate}::date AND ${settledBefore}::date
+        ${teammateFilterCodex}
+      GROUP BY u.teammate_id, d.usage_day, p.external_id
+      HAVING BOOL_AND(d.cost_usd IS NOT NULL)
+    ),
+    codex_compared AS (
+      SELECT a.teammate_id, a.day, 'codex'::text AS tool,
+             local.workspace_usd AS otel_usd, a.api_usd, GREATEST(0, local.workspace_usd - a.api_usd) AS over_usd
+      FROM codex_api a
+      CROSS JOIN LATERAL (${codexWorkspaceOtel({
+        teammate: sql`a.teammate_id`,
+        day: sql`a.day`,
+        workspace: sql`a.workspace`,
+        workspaceHash: sql`a.workspace_hash`,
+      })}) local
+      WHERE local.workspace_usd IS NOT NULL
+        AND local.unpriced IS NOT TRUE AND local.uncertain IS NOT TRUE
+    ),
     material AS (
       SELECT * FROM recon
       WHERE api_usd > 0
         AND over_usd > GREATEST(${OVER_EMISSION_MIN_USD}, ${OVER_EMISSION_REL} * api_usd)
         AND day <= ${settledBefore}::date
+      UNION ALL
+      SELECT teammate_id, day, tool, SUM(otel_usd), SUM(api_usd), SUM(over_usd)
+      FROM codex_compared
+      WHERE api_usd > 0 AND over_usd > GREATEST(${OVER_EMISSION_MIN_USD}, ${OVER_EMISSION_REL} * api_usd)
+      GROUP BY teammate_id, day, tool
     ),
-    material_no_bill AS (
+    no_bill_candidates AS (
       SELECT recon.* FROM recon
       WHERE api_usd = 0
         AND over_usd > ${OVER_EMISSION_NO_BILL_FLOOR_USD}
         AND day <= ${settledBefore}::date
+      UNION ALL
+      SELECT teammate_id, day, tool, SUM(otel_usd), SUM(api_usd), SUM(over_usd)
+      FROM codex_compared c
+      WHERE c.api_usd = 0 AND c.over_usd > ${OVER_EMISSION_NO_BILL_FLOOR_USD}
         AND NOT EXISTS (
+          SELECT 1 FROM material m WHERE m.teammate_id = c.teammate_id AND m.day = c.day AND m.tool = c.tool
+        )
+      GROUP BY teammate_id, day, tool
+    ),
+    material_no_bill AS (
+      SELECT n.* FROM no_bill_candidates n
+      WHERE NOT EXISTS (
           SELECT 1 FROM personal_subscription_declaration psd
-          WHERE psd.teammate_id = recon.teammate_id AND psd.tool = recon.tool AND psd.revoked_at IS NULL
+          WHERE psd.teammate_id = n.teammate_id AND psd.tool = n.tool AND psd.revoked_at IS NULL
         )
     )`
 
@@ -292,6 +344,23 @@ export async function sweepStrayQuarantines(
       const flag = [...flagRows][0]
       if (!flag) return 0
 
+      await tx.execute(sessionTagXactLock(flag.conversation_id, flag.teammate_id))
+      const codexDays = await tx.execute<{ day: string }>(sql`
+        SELECT DISTINCT affected.day::text AS day
+          FROM attribution_record ar
+          CROSS JOIN LATERAL (SELECT (ar.ts_event AT TIME ZONE 'UTC')::date AS day) observed
+          CROSS JOIN LATERAL (VALUES (observed.day), (
+            CASE WHEN ar.billing_lane <> 'self-billed'
+                   AND ${codexUncertainIntervalStartsBy(sql`observed.day - 1`)}
+                 THEN observed.day - 1 END
+          )) affected(day)
+         WHERE ar.teammate_id = ${flag.teammate_id}::uuid AND ar.tool = ${CODEX_TOOL}
+           AND (ar.claude_session_id = ${flag.conversation_id}
+                OR (ar.claude_session_id IS NULL AND ar.instance_id::text = ${flag.conversation_id}))
+           AND affected.day IS NOT NULL
+      `)
+      const days = codexDays.map((row) => row.day)
+      await lockOpenAiUsageDays(tx, days)
       const liftedRows = await tx.execute<{ id: string }>(sql`
         UPDATE session_quarantine
            SET resolved_at = now(), updated_at = now()
@@ -301,6 +370,7 @@ export async function sweepStrayQuarantines(
            AND resolved_at IS NULL
         RETURNING id::text AS id
       `)
+      await refreshOpenAiRemainders(tx, days, flag.teammate_id)
       await tx.execute(sql`
         UPDATE over_emission
            SET state = 'escalated', resolved_at = now(), resolved_by = NULL

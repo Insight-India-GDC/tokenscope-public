@@ -83,11 +83,11 @@ const spend = (day: string, usd: number) =>
       FROM teammate tm WHERE tm.id = ${managerId}::uuid`
 
 describe('the alert the page reads', () => {
-  it("renews the last budget's monthly rate to the project end at the stored bounds, with no recent line while nothing has settled", async () => {
+  it("renews the last budget's monthly amount to the project end at the stored bounds, with no recent line while nothing has settled", async () => {
     const a = await loadBudgetEndAlert(t.db, projectId, clock)
     expect(a?.renewal).toMatchObject({
-      monthly_usd: '8.33',
-      total_usd: '25.00',
+      monthly_usd: '100.00',
+      total_usd: '300.00',
       from: '2027-01-01T00:00:00.000000Z',
       until: '2027-03-31T12:00:00.000000Z',
       first_day: '2027-01-01',
@@ -97,6 +97,29 @@ describe('the alert the page reads', () => {
     expect(a?.project_last_day).toBe('2027-03-31')
   })
 
+  it('renews at the baseline amount only: one-off top-ups beside it are not carried into the renewal', async () => {
+    await t.client.unsafe(
+      `INSERT INTO allocation (scope_type, scope_id, tool, budget_usd, effective, allocation_kind, audit_event_id)
+       VALUES ('project', '${projectId}', NULL, 3000, tstzrange('2026-08-01T00:00:00Z'::timestamptz, '2026-09-01T00:00:00Z'::timestamptz), 'top-up', '${seedAudit}')`,
+    )
+    try {
+      const a = await loadBudgetEndAlert(t.db, projectId, clock)
+      expect(a?.renewal).toMatchObject({ monthly_usd: '100.00', total_usd: '300.00' })
+    } finally {
+      await t.client.unsafe(`DELETE FROM allocation WHERE scope_id = '${projectId}' AND allocation_kind = 'top-up' AND budget_usd = 3000`)
+    }
+  })
+
+  it('a $0 budget keeps the alert, so the Inbox item can be cleared, with nothing to renew', async () => {
+    await t.client.unsafe(`UPDATE allocation SET budget_usd = 0 WHERE scope_id = '${projectId}' AND allocation_kind = 'baseline'`)
+    try {
+      const a = await loadBudgetEndAlert(t.db, projectId, clock)
+      expect(a).toMatchObject({ last_budget_day: '2026-12-31', project_last_day: '2027-03-31', renewal: null })
+    } finally {
+      await t.client.unsafe(`UPDATE allocation SET budget_usd = 100 WHERE scope_id = '${projectId}' AND allocation_kind = 'baseline'`)
+    }
+  })
+
   it("averages the project's own last settled months, whole months only, at most three", async () => {
     await spend('2026-08-10', 400)
     await spend('2026-09-10', 600)
@@ -104,10 +127,48 @@ describe('the alert the page reads', () => {
     await spend('2026-11-10', 1000)
     await spend('2026-12-10', 5000)
     const a = await loadBudgetEndAlert(t.db, projectId, clock)
-    expect(a?.renewal.recent).toEqual({ months: 3, average_usd: '800.00' })
+    expect(a?.renewal?.recent).toEqual({ months: 3, average_usd: '800.00' })
     await t.client.unsafe(`DELETE FROM usage_rollup_daily WHERE project_id = '${projectId}' AND day < '2026-11-01'`)
-    expect((await loadBudgetEndAlert(t.db, projectId, clock))?.renewal.recent).toEqual({ months: 1, average_usd: '1000.00' })
+    expect((await loadBudgetEndAlert(t.db, projectId, clock))?.renewal?.recent).toEqual({ months: 1, average_usd: '1000.00' })
     await t.client.unsafe(`DELETE FROM usage_rollup_daily WHERE project_id = '${projectId}'`)
+  })
+
+  it('with no project end, a budget from noon to noon covers the whole month it ends in, and renews from the next month start for as long again', async () => {
+    const [p] = await t.db
+      .insert(schema.project)
+      .values({ code: 'BE-NOON', codeHash: 'h-be-noon', displayName: 'Noon', type: 'billable', regionId, costOwningUnitId: ouId })
+      .returning()
+    const noonId = p!.id
+    try {
+      await t.client.unsafe(
+        `INSERT INTO allocation (scope_type, scope_id, tool, budget_usd, effective, allocation_kind, audit_event_id)
+         VALUES ('project', '${noonId}', NULL, 100, tstzrange('2026-12-01T12:00:00Z'::timestamptz, '2027-01-01T12:00:00Z'::timestamptz), 'baseline', '${seedAudit}')`,
+      )
+      // why(invariant): ending 1 Jan 12:00Z, the budget touches January, so January is its last month and the renewal starts 1 Feb; the warning opens 14 days before 31 Jan.
+      expect(await loadBudgetEndAlert(t.db, noonId, resolveServerClock(new Date('2026-12-20T10:00:00Z')))).toBeNull()
+      const a = await loadBudgetEndAlert(t.db, noonId, resolveServerClock(new Date('2027-01-20T10:00:00Z')))
+      expect(a?.last_budget_day).toBe('2027-01-31')
+      expect(a?.renewal).toMatchObject({
+        from: '2027-02-01T00:00:00.000000Z',
+        until: '2027-03-01T00:00:00.000000Z',
+        first_day: '2027-02-01',
+        last_day: '2027-02-28',
+        months: 1,
+        monthly_usd: '100.00',
+        total_usd: '100.00',
+      })
+      await t.client.unsafe(`DELETE FROM allocation WHERE scope_id = '${noonId}'`)
+      await t.client.unsafe(
+        `INSERT INTO allocation (scope_type, scope_id, tool, budget_usd, effective, allocation_kind, audit_event_id)
+         VALUES ('project', '${noonId}', NULL, 100, tstzrange('2026-12-30T01:00:00Z'::timestamptz, '2026-12-30T23:00:00Z'::timestamptz), 'baseline', '${seedAudit}')`,
+      )
+      // why(invariant): a budget inside one day still holds its whole month, December, so its renewal starts 1 Jan for as long again (one day) and costs one whole month, not a prorated $3.23.
+      const sameDay = await loadBudgetEndAlert(t.db, noonId, resolveServerClock(new Date('2026-12-20T10:00:00Z')))
+      expect(sameDay?.last_budget_day).toBe('2026-12-31')
+      expect(sameDay?.renewal).toMatchObject({ from: '2027-01-01T00:00:00.000000Z', until: '2027-01-02T00:00:00.000000Z', first_day: '2027-01-01', last_day: '2027-01-01', months: 1, monthly_usd: '100.00', total_usd: '100.00' })
+    } finally {
+      await t.client.unsafe(`DELETE FROM allocation WHERE scope_id = '${noonId}'`)
+    }
   })
 })
 
@@ -149,10 +210,13 @@ describe('runBudgetEnding', () => {
     expect(await live(managerId)).toBe(0)
     await t.client.unsafe(`DELETE FROM allocation WHERE scope_id = '${projectId}' AND allocation_kind = 'top-up'`)
     await budget(projectId, '2026-12-01', '2027-01-20', 'top-up')
+    // why(invariant): the top-up ends 20 Jan, so it covers January whole and the last budget day is 31 Jan; 10 Jan is outside the 14-day window, 20 Jan inside it.
     await runBudgetEnding(t.db, { now: new Date('2027-01-10T10:00:00Z') })
+    expect(await live(managerId)).toBe(0)
+    await runBudgetEnding(t.db, { now: new Date('2027-01-20T10:00:00Z') })
     expect(await live(managerId)).toBe(1)
     const item = await t.client<{ last: string }[]>`SELECT body->>'lastBudgetDay' AS last FROM inbox_item WHERE category = 'budget-ending' AND ack_state IN ('unread', 'read', 'acknowledged')`
-    expect(item.map((i) => i.last)).toEqual(['2027-01-19'])
+    expect(item.map((i) => i.last)).toEqual(['2027-01-31'])
     await t.client.unsafe(`DELETE FROM allocation WHERE scope_id = '${projectId}' AND allocation_kind = 'top-up'`)
   })
 
@@ -175,10 +239,13 @@ describe('runBudgetEnding', () => {
     await t.client.unsafe(`UPDATE project SET end_date = '2027-03-31T12:00:00Z' WHERE id = '${projectId}'`)
   })
 
-  it('a project with no end date is never warned about', async () => {
+  it('a project with no end date carries on past its last budget day, so its managers are warned with no project end named', async () => {
     await t.client.unsafe(`UPDATE project SET end_date = NULL WHERE id = '${projectId}'`)
     await runBudgetEnding(t.db, { now: NOW })
-    expect(await live(managerId)).toBe(0)
+    expect(await live(managerId)).toBe(1)
+    expect(await live(contributorId)).toBe(0)
+    const item = await t.client<{ last: string; end: string | null }[]>`SELECT body->>'lastBudgetDay' AS last, body->>'projectLastDay' AS end FROM inbox_item WHERE category = 'budget-ending' AND ack_state IN ('unread', 'read', 'acknowledged')`
+    expect(item).toEqual([{ last: '2026-12-31', end: null }])
     await t.client.unsafe(`UPDATE project SET end_date = '2027-03-31T12:00:00Z' WHERE id = '${projectId}'`)
   })
 
@@ -202,7 +269,7 @@ describe('runBudgetEnding', () => {
   })
 })
 
-// why(invariant): by now this project's last budget day is 12 days after this instant and BE-TWO's 1 day after, so both projects are inside the warning window
+// why(invariant): by now this project's last budget day and BE-TWO's are both 31 Jan (each budget ends in January and covers it whole), 13 days after this instant, so both projects are inside the warning window
 const INSIDE_BOTH_WINDOWS = new Date('2027-01-18T10:00:00Z')
 
 describe('who still reads the alert', () => {
@@ -257,11 +324,11 @@ describe('an item that lists several projects', () => {
     const narrowed = listed.items.find((i) => i.category === 'budget-ending')!
     const lines = (narrowed.body as { lines: { facts: { projectId: string } }[] }).lines
     expect(lines.map((l) => l.facts.projectId)).toEqual([two!.id])
-    expect(narrowed.subject).toBe("Two's budget ends on 19 Jan 2027 and nothing follows it.")
+    expect(narrowed.subject).toBe("Two's budget ends on 31 Jan 2027 and nothing follows it.")
     expect(narrowed.related_entity_id).toBe(two!.id)
     expect(narrowed.target_project_code).toBe('BE-TWO')
     expect(narrowed.target_allocation_id).toBe(pool!.id)
-    expect((narrowed.body as { lastBudgetDay: string }).lastBudgetDay).toBe('2027-01-19')
+    expect((narrowed.body as { lastBudgetDay: string }).lastBudgetDay).toBe('2027-01-31')
     expect(JSON.stringify(narrowed)).not.toContain(projectId)
     await t.client.unsafe(`UPDATE project_assignment SET role = 'member' WHERE project_id = '${two!.id}' AND teammate_id = '${managerId}'`)
     expect(await visible()).toBe(0)
@@ -305,5 +372,62 @@ describe('getting started: first tagged usage', () => {
     const tagged = await loadGettingStartedFacts(t.db, projectId, clock)
     expect(tagged?.firstUsage).toEqual({ day: '2026-12-05', usd: '12.50' })
     await t.client.unsafe(`DELETE FROM usage_rollup_daily WHERE project_id = '${projectId}'`)
+  })
+})
+
+describe('a budget that ends mid-month counts for that whole month', () => {
+  let midId = ''
+  let midManager = ''
+  const midLive = async () => {
+    const rows = await t.client<{ last: string }[]>`
+      SELECT body->>'lastBudgetDay' AS last FROM inbox_item
+       WHERE category = 'budget-ending' AND recipient_teammate_id = ${midManager}::uuid AND ack_state IN ('unread', 'read', 'acknowledged')`
+    return rows.map((r) => r.last)
+  }
+
+  beforeAll(async () => {
+    const [m] = await t.db
+      .insert(schema.teammate)
+      .values({ entraOid: 'oid-be-mid-mgr', email: 'be-mid-mgr@x.test', role: 'developer', regionId, orgUnitId: ouId, signedInAt: new Date() })
+      .returning()
+    midManager = m!.id
+    const [p] = await t.db
+      .insert(schema.project)
+      .values({ code: 'BE-MID', codeHash: 'h-be-mid', displayName: 'Midway', type: 'billable', regionId, costOwningUnitId: ouId, endDate: new Date('2027-03-31T12:00:00Z') })
+      .returning()
+    midId = p!.id
+    await t.client.unsafe(`INSERT INTO project_assignment (project_id, teammate_id, effective, role) VALUES ('${midId}','${midManager}','[2026-01-01,2099-01-01)'::tstzrange, 'manager')`)
+    await budget(midId, '2026-06-16', '2026-12-31')
+  })
+
+  it('the page reads its last budget day as the end of its last month, 31 Dec, and renews from 1 Jan for whole months', async () => {
+    const a = await loadBudgetEndAlert(t.db, midId, clock)
+    expect(a).toMatchObject({ last_budget_day: '2026-12-31', project_last_day: '2027-03-31', days_left: 14 })
+    expect(a?.renewal).toMatchObject({
+      monthly_usd: '100.00',
+      from: '2027-01-01T00:00:00.000000Z',
+      until: '2027-03-31T12:00:00.000000Z',
+      first_day: '2027-01-01',
+      last_day: '2027-03-31',
+      months: 3,
+      total_usd: '300.00',
+    })
+    expect(await loadBudgetEndAlert(t.db, midId, resolveServerClock(new Date('2026-12-16T10:00:00Z')))).toBeNull()
+  })
+
+  it('the worker raises the same day, keyed by it, and only inside the 14 days before it', async () => {
+    await runBudgetEnding(t.db, { now: new Date('2026-12-16T10:00:00Z') })
+    expect(await midLive()).toEqual([])
+    await runBudgetEnding(t.db, { now: NOW })
+    expect(await midLive()).toEqual(['2026-12-31'])
+  })
+
+  it('an answer given under the old last day (the day before the exclusive end) still stands for the same end', async () => {
+    const [evt] = await t.client<{ id: string }[]>`INSERT INTO audit_event (event_type, actor_system, payload) VALUES ('seed', 'test', '{}'::jsonb) RETURNING id::text AS id`
+    await t.client`INSERT INTO project_budget_end_ack (project_id, budget_end_day, acknowledged_by, audit_event_id)
+      VALUES (${midId}::uuid, '2026-12-30'::date, ${midManager}::uuid, ${evt!.id}::uuid)`
+    expect(await loadBudgetEndAlert(t.db, midId, clock)).toBeNull()
+    await runBudgetEnding(t.db, { now: NOW })
+    expect(await midLive()).toEqual([])
   })
 })

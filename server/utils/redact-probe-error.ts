@@ -30,16 +30,20 @@ const STATEMENT_TIMEOUT_CODES = new Set(['57014'])
 // why(provider): drizzle wraps driver errors in DrizzleQueryError with the driver error on .cause; walk the chain, depth-capped.
 const MAX_CAUSE_DEPTH = 5
 
-function codeOf(err: unknown): string | undefined {
+export function firstInCauseChain(err: unknown, field: string): string | undefined {
   let cur: unknown = err
   for (let depth = 0; depth < MAX_CAUSE_DEPTH && cur && typeof cur === 'object'; depth++) {
-    if ('code' in cur) {
-      const c = (cur as { code?: unknown }).code
+    if (field in cur) {
+      const c = (cur as Record<string, unknown>)[field]
       if (typeof c === 'string') return c
     }
     cur = (cur as { cause?: unknown }).cause
   }
   return undefined
+}
+
+export function codeOf(err: unknown): string | undefined {
+  return firstInCauseChain(err, 'code')
 }
 
 export function describeError(err: unknown): string {

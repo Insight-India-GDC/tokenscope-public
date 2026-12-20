@@ -82,7 +82,7 @@ export async function suggestProjects(tx: Tx, teammateId: string, nowIso: string
     `)),
     timePhase('sg-days', () => tx.execute<CountRow>(sql`
       SELECT uu.tool AS key, uu.project_id::text AS project_id, p.code AS project_code,
-             p.display_name AS project_name, COUNT(*)::text AS n, ${bookable} AS bookable
+             p.display_name AS project_name, COUNT(DISTINCT uu.day)::text AS n, ${bookable} AS bookable
         FROM unaccounted_usage uu JOIN project p ON p.id = uu.project_id
        WHERE uu.teammate_id = ${teammateId}::uuid
          AND uu.project_id IS NOT NULL

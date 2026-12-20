@@ -102,19 +102,19 @@ describe('GET /me/recap', () => {
     for (const d of ['03', '06', '12', '18', '24']) await spend('20.00', new Date(`2026-11-${d}T10:00:00Z`))
     // why(invariant): keeping context warm is cache-read dollars over cache dollars (October $3 of $10, November $6 of $10); the cache dollars split across models as each month's output does, so right-sized stays at 50% and 10%.
     await cells('2026-10-10', [
-      ['claude-opus-4-1', 'output', 1000, '50.00'],
+      ['claude-opus-4-8', 'output', 1000, '50.00'],
       ['claude-sonnet-4', 'output', 1000, '50.00'],
-      ['claude-opus-4-1', 'cache-read', 150_000, '1.50'],
+      ['claude-opus-4-8', 'cache-read', 150_000, '1.50'],
       ['claude-sonnet-4', 'cache-read', 150_000, '1.50'],
-      ['claude-opus-4-1', 'cache-write', 25_000, '3.50'],
+      ['claude-opus-4-8', 'cache-write', 25_000, '3.50'],
       ['claude-sonnet-4', 'cache-write', 25_000, '3.50'],
     ])
     await cells('2026-11-12', [
-      ['claude-opus-4-1', 'output', 1000, '90.00'],
+      ['claude-opus-4-8', 'output', 1000, '90.00'],
       ['claude-sonnet-4', 'output', 1000, '10.00'],
-      ['claude-opus-4-1', 'cache-read', 540_000, '5.40'],
+      ['claude-opus-4-8', 'cache-read', 540_000, '5.40'],
       ['claude-sonnet-4', 'cache-read', 60_000, '0.60'],
-      ['claude-opus-4-1', 'cache-write', 45_000, '3.60'],
+      ['claude-opus-4-8', 'cache-write', 45_000, '3.60'],
       ['claude-sonnet-4', 'cache-write', 5_000, '0.40'],
     ])
     const recap = await get('2026-12-03T10:00:00Z')

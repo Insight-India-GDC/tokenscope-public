@@ -10,7 +10,7 @@ export const LINE_EXT = new Set(['.sh', '.py', '.ps1'])
 const WHY = new RegExp(`^why\\((?:${WHY_TAGS.join('|')})\\):\\s*\\S`)
 const TRACKED_MARKER = new RegExp('^(?:' + ['TO' + 'DO', 'FIX' + 'ME', 'HA' + 'CK', 'X' + 'XX'].join('|') + ')\\(#\\d+\\)')
 const DIRECTIVE_START =
-  /^(?:eslint-(?:disable|enable)(?:-next-line|-line)?\b|eslint(?:-env)?\s+[@\w/-]+\s*:|@ts-(?:ignore|expect-error|nocheck|check)\b|<reference\b|(?:istanbul|c8|v8) ignore\b|@vite-ignore\b|webpack[A-Z]\w*\s*:|prettier-ignore\b|@jsx\b|[@#]__PURE__|(?:trust|homedir|absent|locale|lane-project)-ok\b|bounded-by:)/
+  /^(?:eslint-(?:disable|enable)(?:-next-line|-line)?\b|eslint(?:-env)?\s+[@\w/-]+\s*:|@ts-(?:ignore|expect-error|nocheck|check)\b|<reference\b|(?:istanbul|c8|v8) ignore\b|@vite-ignore\b|webpack[A-Z]\w*\s*:|prettier-ignore\b|@jsx\b|[@#]__PURE__|(?:trust|homedir|absent|locale|lane-project)-ok\b|bounded-by:|SYNC NOTE: Auto-generated copy\b)/
 const DIRECTIVE_ANYWHERE = /@(?:vitest|jest)-environment\b/
 const HISTORY = /#\d+|\b20\d\d-\d\d(?:-\d\d)?\b|\bused to\b|\bpreviously\b|\bno longer\b|\bincident\b/i
 

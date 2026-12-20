@@ -244,10 +244,11 @@ describe('/me/usage — provider-truth MTD (the one honest number)', () => {
     expect(Number(resp.provider_truth.mtd_usd)).toBeCloseTo(PROVIDER_TRUTH, 2)
   })
 
-  it('is the BILL, never the attributed telemetry beside it (ADR 0012 D1/D2)', async () => {
+  it('is the BILL, never the attributed spend beside it, which the chart adds up to (ADR 0012 D1/D2)', async () => {
     const resp = await fetchPage()
     const attributedSum = resp.series.reduce((a: number, d: { cost_usd: string }) => a + Number(d.cost_usd), 0)
-    expect(attributedSum).toBeCloseTo(CLAUDE_ATTRIBUTED, 6)
+    expect(attributedSum).toBeCloseTo(Number(resp.where_it_went!.total_usd), 2)
+    expect(attributedSum).toBeGreaterThan(CLAUDE_ATTRIBUTED)
     expect(Number(resp.provider_truth.mtd_usd)).not.toBeCloseTo(attributedSum, 2)
     expect(Number(resp.provider_truth.mtd_usd)).toBeCloseTo(PROVIDER_TRUTH, 2)
   })

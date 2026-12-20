@@ -11,6 +11,7 @@ import {
   customType,
 } from 'drizzle-orm/pg-core'
 import { region, orgUnit, teammate } from './identity'
+import { activityPreset } from './activity-type'
 
 const tstzrange = customType<{ data: string }>({
   dataType() {
@@ -44,6 +45,7 @@ export const project = pgTable('project', {
   source: text('source').notNull().default('manual'),
   isPinned: boolean('is_pinned').notNull().default(true),
   lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),
+  activityPresetId: uuid('activity_preset_id').references(() => activityPreset.id),
 })
 
 export const projectLifecyclePolicy = pgTable('project_lifecycle_policy', {
@@ -59,7 +61,7 @@ export const projectLifecyclePolicy = pgTable('project_lifecycle_policy', {
 export const repoProjectMap = pgTable('repo_project_map', {
   id: uuid('id').primaryKey().default(sql`gen_random_uuid()`),
   repoProvider: text('repo_provider').notNull(),
-  repoFullName: text('repo_full_name').notNull(),
+  repoFullName: text('repo_full_name'),
   projectId: uuid('project_id')
     .notNull()
     .references(() => project.id),
@@ -69,6 +71,9 @@ export const repoProjectMap = pgTable('repo_project_map', {
   source: text('source').notNull().default('manual'),
   isPinned: boolean('is_pinned').notNull().default(true),
   lastSyncAt: timestamp('last_sync_at', { withTimezone: true }),
+  repoFingerprint: text('repo_fingerprint'),
+  boundBy: uuid('bound_by').references(() => teammate.id),
+  unboundBy: uuid('unbound_by').references(() => teammate.id),
 })
 
 export const projectAssignment = pgTable('project_assignment', {

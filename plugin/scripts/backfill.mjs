@@ -140,6 +140,7 @@ export function recordFromTranscriptLine(line) {
     model: typeof msg.model === 'string' ? msg.model : 'unknown',
     requestId: typeof obj.requestId === 'string' ? obj.requestId : (msg.id ?? null),
     claudeSessionId: typeof obj.sessionId === 'string' ? obj.sessionId : null,
+    cwd: typeof obj.cwd === 'string' && obj.cwd ? obj.cwd : null,
     costUsd: typeof obj.costUSD === 'number' ? obj.costUSD : null,
     tokens: {
       input_tokens: input,
@@ -154,7 +155,7 @@ export function cwdProjectSlug(cwd) {
   return String(cwd).replace(/[^a-zA-Z0-9]/g, '-')
 }
 
-export function listTranscriptFiles(projectsDir) {
+export function listTranscriptFiles(projectsDir, { subagents = false } = {}) {
   if (!existsSync(projectsDir)) return []
   const files = []
   for (const entry of readdirSync(projectsDir, { withFileTypes: true })) {
@@ -171,6 +172,10 @@ export function listTranscriptFiles(projectsDir) {
       }
       for (const f of names) {
         if (f.endsWith('.jsonl')) files.push(join(full, f))
+        // why(provider): Claude Code writes a subagent's requests to <session>/subagents/agent-*.jsonl under the parent session's id
+        else if (subagents && existsSync(join(full, f, 'subagents'))) {
+          for (const a of readdirSync(join(full, f, 'subagents'))) if (a.endsWith('.jsonl')) files.push(join(full, f, 'subagents', a))
+        }
       }
     } else if (entry.isFile() && entry.name.endsWith('.jsonl')) {
       files.push(full)
@@ -267,7 +272,7 @@ export function buildOtlpLogsPayload(records, resourceAttrs) {
   }
 }
 
-function mintBearer(pluginRoot, env, stateDirOverride = undefined, toolDirOverride = undefined) {
+export function mintBearer(pluginRoot, env, stateDirOverride = undefined, toolDirOverride = undefined) {
   const helper = join(pluginRoot, 'scripts', helperScriptName(process.platform))
   if (!existsSync(helper)) {
     throw new Error(`${helperScriptName(process.platform)} not found at ${helper} (is CLAUDE_PLUGIN_ROOT set?)`)

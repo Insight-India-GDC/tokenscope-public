@@ -287,3 +287,21 @@ describe('over-soft-cap: each group is paged, searched and footed by the server'
     await expect(groupPage('group=on-no-project&limit=51')).rejects.toMatchObject({ statusCode: 400 })
   })
 })
+
+describe('export without a session or with a bad query', () => {
+  const anonymous = (query: string) => {
+    const e = ev(gfo(), query) as unknown as { context: Record<string, unknown> }
+    delete e.context['__tokenscope_session']
+    return e as unknown as Parameters<typeof exportHandler>[0]
+  }
+
+  it('answers 401 to an anonymous caller for any query, valid or not, before reading it', async () => {
+    await expect(exportHandler(anonymous(''))).rejects.toMatchObject({ statusCode: 401 })
+    await expect(exportHandler(anonymous('region=not-a-region&month=nope'))).rejects.toMatchObject({ statusCode: 401 })
+    await expect(exportHandler(anonymous('scope=finance'))).rejects.toMatchObject({ statusCode: 401 })
+  })
+
+  it('answers 400 naming the field, not 500, to a signed-in caller whose region query does not parse', async () => {
+    await expect(exportHandler(ev(gfo(), ''))).rejects.toMatchObject({ statusCode: 400, statusMessage: expect.stringMatching(/^scope: /) })
+  })
+})

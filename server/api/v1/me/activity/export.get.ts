@@ -28,11 +28,23 @@ export default defineEventHandler(async (event) => {
     { isolationLevel: 'repeatable read' },
   )
 
+  const hasCodex = rows.some((r) => r.kind === 'session' && r.codex_pricing)
   const hasM365 = rows.some((r) => r.kind === 'm365-session')
+  const hasOpenaiCredits = rows.some((r) => r.kind === 'provider-day' && r.openai_credits !== undefined)
   const lines = [
-    (hasM365 ? [...ACTIVITY_CSV_COLUMNS, 'credits'] : [...ACTIVITY_CSV_COLUMNS]).join(','),
-    ...rows.map((r) =>
-      [
+    [
+      ...ACTIVITY_CSV_COLUMNS,
+      ...(hasM365 ? ['credits'] : []),
+      ...(hasCodex ? ['codex_pricing'] : []),
+      ...(hasOpenaiCredits ? ['openai_credits'] : []),
+    ].join(','),
+    ...rows.map((r) => {
+      const openaiCredits = r.kind === 'provider-day' ? r.openai_credits : undefined
+      const omitUsd =
+        ('dollars_incomplete' in r && r.dollars_incomplete) ||
+        (r.kind === 'session' && r.codex_pricing === 'rate-unavailable') ||
+        (openaiCredits !== undefined && Number(r.cost_usd) === 0)
+      return [
         csvEscape(r.kind),
         csvEscape(r.id),
         csvEscape(r.day),
@@ -42,10 +54,12 @@ export default defineEventHandler(async (event) => {
         csvEscape(r.project_display_name ?? ''),
         csvEscape(r.activity ?? ''),
         r.tokens === null ? '' : String(r.tokens),
-        'dollars_incomplete' in r && r.dollars_incomplete ? '' : r.cost_usd,
+        omitUsd ? '' : r.cost_usd,
         ...(hasM365 ? [r.kind === 'm365-session' ? r.credits : ''] : []),
-      ].join(','),
-    ),
+        ...(hasCodex ? [r.kind === 'session' ? (r.codex_pricing ?? '') : ''] : []),
+        ...(hasOpenaiCredits ? [openaiCredits ?? ''] : []),
+      ].join(',')
+    }),
   ]
 
   setHeader(event, 'content-type', 'text/csv; charset=utf-8')

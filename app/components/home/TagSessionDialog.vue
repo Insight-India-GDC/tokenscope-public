@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { ref, computed, watch, type Ref } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, fmtUtcDay, clientMeta } from '../../composables/useFormat'
+import { fmtUsd, fmtTokens, fmtTimeAgo, fmtSessionSpan, fmtSpanDuration, fmtUtcDay, fmtProviderDayAmount, clientMeta } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { deviceLabel } from '#shared/schemas/device-name'
 import { apiErrorDetail } from '../../composables/useApiError'
@@ -35,6 +35,7 @@ export interface TagTarget {
   subject_kind?: 'session' | 'day' | 'bulk'
   subject_label?: string
   credits?: string
+  openai_credits?: string | number
   bulk?: { sessions: string[]; unaccounted: string[]; m365_sessions?: string[] }
 }
 
@@ -298,14 +299,14 @@ async function save() {
             <dt class="text-carbon-3">Items</dt>
             <dd class="text-carbon" data-testid="tag-bulk-items">{{ bulkBreakdown }}</dd>
             <dt class="text-carbon-3">Spend</dt>
-            <dd class="text-carbon">{{ fmtUsd(target.cost_usd) }}</dd>
+            <dd class="text-carbon">{{ fmtProviderDayAmount(target.cost_usd, target.openai_credits) }}</dd>
           </template>
           <template v-else-if="target.subject_kind === 'day'">
             <dt class="text-carbon-3">Day</dt>
             <dd class="text-carbon">{{ target.subject_label ?? target.session_id }}</dd>
             <dt class="text-carbon-3">Usage</dt>
             <dd class="text-carbon" data-testid="tag-day-usage">
-              {{ fmtUsd(target.cost_usd) }} ·
+              {{ fmtProviderDayAmount(target.cost_usd, target.openai_credits) }} ·
               <span v-if="target.tokens == null" class="italic text-carbon-3" title="This provider reports no token quantity for a recorded day: the cost is real, the token count was never measured.">tokens not reported</span>
               <template v-else>{{ fmtTokens(target.tokens) }} tokens</template>
             </dd>

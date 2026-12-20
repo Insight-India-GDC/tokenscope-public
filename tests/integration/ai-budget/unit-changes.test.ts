@@ -143,10 +143,10 @@ beforeAll(async () => {
   await manage(P_KESTREL, 'mira')
   await manage(P_HARBOUR, 'jo')
 
-  await rollup('p1', '2026-08-05', 300, 'claude-code', 'claude-opus-4', P_KESTREL)
+  await rollup('p1', '2026-08-05', 300, 'claude-code', 'claude-opus-4-8', P_KESTREL)
   await rollup('p1', '2026-08-06', 100, 'claude-code', 'claude-sonnet-4')
   await rollup('p2', '2026-09-05', 100, 'claude-code', 'claude-sonnet-4', P_HARBOUR)
-  await rollup('p2', '2026-09-06', 150, 'claude-code', 'claude-opus-4', P_HARBOUR)
+  await rollup('p2', '2026-09-06', 150, 'claude-code', 'claude-opus-4-8', P_HARBOUR)
   await rollup('p3', '2026-10-05', 200, 'claude-code', 'claude-sonnet-4', P_HARBOUR)
   await rollup('p3', '2026-09-07', 60, 'claude-code', 'claude-sonnet-4', P_PAST)
   await rollup('p3', '2026-09-08', 60, 'claude-code', 'claude-sonnet-4', P_FAR)
@@ -296,8 +296,8 @@ describe('what each change is worth', () => {
     const offer = r.offers.find((o) => o.kind === 'model-share')!
     const c50 = offer.choices.find((c) => c.value === 'model:50')!
     expect(c50.on).toBe(true)
-    expect(c50.monthlyUsd).toBe(-round2(150 * 0.5 * (1 - mix.cheaperModelPriceRatio)))
-    expect(offer.choices.find((c) => c.value === 'model:25')!.monthlyUsd).toBe(-round2(150 * 0.25 * (1 - mix.cheaperModelPriceRatio)))
+    expect(c50.monthlyUsd).toBe(-round2(150 * 0.5 * (1 - mix.cheaperModelPriceRatio!)))
+    expect(offer.choices.find((c) => c.value === 'model:25')!.monthlyUsd).toBe(-round2(150 * 0.25 * (1 - mix.cheaperModelPriceRatio!)))
     expect(offer.detail).toContain('GitHub Copilot spend carries no model')
     expect(offer.who).toContain('Person mira')
     expect(offer.who).toContain('Person jo')

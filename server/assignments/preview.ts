@@ -46,9 +46,9 @@ async function budgetImpact(
   const run: string[] = []
   for (const s of shares) if (await runsProject(tx, caller, s.projectId, clock.at)) run.push(s.projectId)
   if (run.length === 0) return []
-  const budgets = await fetchProjectAllocations(tx, run, clock.at)
   const monthStart = `${clock.today.slice(0, 7)}-01`
   const window = { startIso: `${monthStart}T00:00:00.000Z`, endIso: `${addDays(clock.today, 1)}T00:00:00.000Z` }
+  const budgets = await fetchProjectAllocations(tx, run, window)
   const part = new Map(splitByShares(estimate.month.moves, shares).map((p) => [p.projectId, p.usd]))
   const out: AssignmentPreview['budget'] = []
   for (const id of run) {

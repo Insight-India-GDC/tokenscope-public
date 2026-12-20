@@ -70,12 +70,21 @@ export const TagFormAnswer = z.object({
 export const CONFIRM_MOVE_SCHEMA = {
   type: 'object' as const,
   properties: {
-    confirm: { type: 'boolean', title: 'Move this spend', description: 'Tick to move it. Leave unticked to leave it where it is.', default: false },
+    // why(invariant): a choice, not a checkbox: Claude Code draws a boolean as "✓ title ☐", and the ✓ reads as ticked
+    confirm: {
+      type: 'string',
+      title: 'Move this spend',
+      oneOf: [
+        { const: 'move', title: 'Move' },
+        { const: 'leave', title: 'Leave where it is' },
+      ],
+      default: 'move',
+    },
   },
   required: ['confirm'],
 }
 
-export const ConfirmMoveAnswer = z.object({ confirm: z.boolean() })
+export const ConfirmMoveAnswer = z.object({ confirm: z.enum(['move', 'leave']) })
 
 export interface MoveSourceFacts {
   project_id: string | null
@@ -135,7 +144,7 @@ export function describeMove(p: MovePreviewFacts): string {
   const parts = p.sources
     .filter((s) => moves(s.usd) || moves(s.credits))
     .map((s) => `${describeAmount({ amount_usd: Number(s.usd), credits: Number(s.credits) })} ${s.project_id ? `from ${s.display_name ?? 'a budget'}` : 'unallocated'}`)
-  return `This moves ${joinList(parts)} to ${p.to ? p.to.display_name : 'no project'}. Confirm to move it.`
+  return `This moves ${joinList(parts)} to ${p.to ? p.to.display_name : 'no project'}. Choose Move to move it.`
 }
 
 export function toConfirmedSources(sources: readonly MoveSourceFacts[]): ConfirmedSource[] {
@@ -143,7 +152,7 @@ export function toConfirmedSources(sources: readonly MoveSourceFacts[]): Confirm
 }
 
 // why(invariant): exact decimal text compared after dropping trailing zeros; never a rounded display value.
-function canonicalDecimal(t: string): string {
+export function canonicalDecimal(t: string): string {
   return t.includes('.') ? t.replace(/0+$/, '').replace(/\.$/, '') : t
 }
 
@@ -209,7 +218,7 @@ export function buildRequestFormSchema(units: readonly NamedChoice[], defaults: 
       unitIds.has(defaults.cost_owning_unit_id ?? ''),
     ),
     budget_usd: withDefault(
-      { type: 'string', title: 'Budget amount (USD)', description: 'A positive amount such as 5000 or 5000.50.', minLength: 1, maxLength: 15 },
+      { type: 'string', title: 'Budget a month (USD)', description: 'A positive amount a month, such as 5000 or 5000.50.', minLength: 1, maxLength: 15 },
       'budget_usd',
     ),
     budget_from: withDefault({ type: 'string', title: 'Budget starts', format: 'date' }, 'budget_from'),

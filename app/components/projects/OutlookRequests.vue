@@ -55,7 +55,7 @@ async function decide(r: BudgetRequestRow, kind: 'approve' | 'reject') {
             <strong>{{ who(r) }}</strong>
             <p class="text-[12px] text-carbon-2 mt-0.5 whitespace-pre-line">{{ r.reason }}</p>
           </div>
-          <span class="text-sm font-semibold tabular-nums text-carbon whitespace-nowrap">+{{ usd(r.amount_usd) }}</span>
+          <span class="text-sm font-semibold tabular-nums text-carbon whitespace-nowrap">+{{ usd(r.amount_usd) }} a month</span>
         </div>
         <UiWarning v-if="warning[r.id]" class="mt-2" :data-testid="`outlook-request-warning-${r.id}`">{{ warning[r.id] }}</UiWarning>
         <div v-if="declining === r.id" class="mt-2">

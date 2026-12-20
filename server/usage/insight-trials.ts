@@ -13,8 +13,9 @@ import {
 } from '../../shared/usage/insight-trial'
 import { fetchInsightCellsFromWindow } from './consumption'
 import {
-  cheaperModelPriceRatio,
+  frontierSaving,
   isOwnConversation,
+  priceFrontierMove,
   resolveTier,
   type CatalogEntry,
   type InsightCell,
@@ -33,27 +34,35 @@ export interface TrialRow {
   started_on: string
 }
 
-interface Measured extends Omit<TrialMeasure, 'before' | 'after'> {
-  value: number
-  savingPerUnit: number | null
-  refModel?: string
+export interface FrontierSpend {
+  cells: InsightCell[]
+  classified: number
 }
 
-type Measurer = (
+export interface Measured extends Omit<TrialMeasure, 'before' | 'after'> {
+  value: number
+  savingPerUnit: number | null
+  frontier?: FrontierSpend
+}
+
+export type Measurer = (
   cells: InsightCell[],
   signals: SignalCell[],
   catalog: CatalogEntry[],
-  lines: RateLineLite[],
-  refModel?: string,
 ) => Measured | null
 
+// why(invariant): the overall frontier share gives the verdict, but the dollars are each frontier model's own share of classified spend, before less after, at its own gap, scaled to the after window, as the insight prices each model; work that left an unpriced model saves nothing, and work moved onto another priced frontier model is netted off.
+export function frontierTrialSaving(before: FrontierSpend, after: FrontierSpend, lines: RateLineLite[]): number | null {
+  const { gaps, pricedUsd } = priceFrontierMove([...before.cells, ...after.cells], lines)
+  if (pricedUsd <= 0) return null
+  return (frontierSaving(before.cells, gaps) * after.classified) / before.classified - frontierSaving(after.cells, gaps)
+}
+
 function frontierShare(label: string, keep: (c: InsightCell) => boolean): Measurer {
-  return (cells, _s, catalog, lines, refModel) => {
+  return (cells, _s, catalog) => {
     let classified = 0
     let frontier = 0
-    let topModel = ''
-    let topCost = 0
-    const byModel = new Map<string, number>()
+    const frontierCells: InsightCell[] = []
     for (const c of cells) {
       if (!keep(c)) continue
       const tier = resolveTier(c.model, catalog)
@@ -61,15 +70,10 @@ function frontierShare(label: string, keep: (c: InsightCell) => boolean): Measur
       classified += c.cost_usd
       if (tier !== 'frontier') continue
       frontier += c.cost_usd
-      const m = (byModel.get(c.model) ?? 0) + c.cost_usd
-      byModel.set(c.model, m)
-      if (m > topCost) { topCost = m; topModel = c.model }
+      frontierCells.push(c)
     }
     if (classified <= 0) return null
-    // why(invariant): the saving is priced from the frontier model the person used before the trial, which is the one they moved away from, so it matches the insight's own basis.
-    const ref = refModel ?? topModel
-    const { ratio } = cheaperModelPriceRatio(lines, ref)
-    return { label, unit: 'share', better: 'down', value: frontier / classified, savingPerUnit: classified * (1 - ratio), refModel: ref }
+    return { label, unit: 'share', better: 'down', value: frontier / classified, savingPerUnit: null, frontier: { cells: frontierCells, classified } }
   }
 }
 
@@ -137,7 +141,7 @@ const known = (c: InsightCell) => classifyQuerySource(c.query_source) !== 'unkno
 const every = () => true
 
 // why(invariant): each trial reads the one habit its insight is about, so the before and after compare like with like and a busier fortnight never reads as a worse habit.
-const MEASURERS: Record<string, Measurer> = {
+export const MEASURERS: Record<string, Measurer> = {
   'frontier-overreliance': frontierShare('Spend on frontier models', every),
   'model-concentration': topModelShare,
   'subagents-on-frontier': frontierShare('Subagent spend on frontier models', isSubagent),
@@ -199,21 +203,26 @@ export function buildTrial(
   const measure = MEASURERS[row.finding_id]
   if (!ready || !measure) return { ...base, measure: null, verdict: null, saved_usd: null }
   const w = trialWindows(row.started_on, settledThrough)
-  const pick = (win: { from: string; to: string }, refModel?: string) =>
+  const pick = (win: { from: string; to: string }) =>
     measure(
       cells.filter((c) => inDays(c.day, win)),
       signalTotals(signals.filter((s) => inDays(s.day, win))),
       catalog,
-      lines,
-      refModel,
     )
   const before = pick(w.before)
-  const after = before ? pick(w.after, before.refModel) : null
+  const after = before ? pick(w.after) : null
   if (!before || !after) return { ...base, measure: null, verdict: null, saved_usd: null }
   const m: TrialMeasure = { label: after.label, unit: after.unit, better: after.better, before: before.value, after: after.value }
   const verdict = trialVerdict(m)
   const gain = m.better === 'down' ? m.before - m.after : m.after - m.before
-  const saved = verdict === 'working' && after.savingPerUnit != null ? gain * after.savingPerUnit : null
+  const saved =
+    verdict !== 'working'
+      ? null
+      : before.frontier && after.frontier
+        ? frontierTrialSaving(before.frontier, after.frontier, lines)
+        : after.savingPerUnit != null
+          ? gain * after.savingPerUnit
+          : null
   return { ...base, measure: m, verdict, saved_usd: saved != null && saved >= 0.005 ? usd(saved) : null }
 }
 

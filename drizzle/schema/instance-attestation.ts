@@ -42,6 +42,7 @@ export const instanceAttestation = pgTable('instance_attestation', {
   setupMode: text('setup_mode'),
   deploymentEnv: text('deployment_env'),
   joinerReadAt: timestamp('joiner_read_at', { withTimezone: true }),
+  joinerRereadFrom: timestamp('joiner_reread_from', { withTimezone: true }),
   displayName: text('display_name'),
   notes: jsonb('notes'),
 })

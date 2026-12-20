@@ -7,6 +7,7 @@ withDefaults(
       | 'vision'
       | 'zeal'
       | 'hunger'
+      | 'openai'
       | 'rag-green'
       | 'rag-amber'
       | 'rag-red'
@@ -26,6 +27,7 @@ withDefaults(
       kind === 'vision' && 'bg-brand-vision-lite text-brand-vision-ink',
       kind === 'zeal' && 'bg-brand-zeal-lite text-brand-zeal-ink',
       kind === 'hunger' && 'bg-brand-hunger-lite text-brand-heart',
+      kind === 'openai' && 'bg-[color-mix(in_srgb,var(--lane-openai)_14%,white)] text-[var(--lane-openai)]',
       kind === 'rag-green' && 'bg-[#DCFCE7] text-[#166534]',
       kind === 'rag-amber' && 'bg-[#FEF3C7] text-[#92400E]',
       kind === 'rag-red' && 'bg-[#FEE2E2] text-[#991B1B]',

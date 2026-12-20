@@ -7,6 +7,7 @@ import { recordAuditEvent } from '../../../../../db/audit'
 import { requireUuidParam } from '../../../../../utils/require-uuid-param'
 import { translatePgConstraintError } from '../../../../../utils/pg-constraint-error'
 import { clientAddress } from '../../../../../utils/client-address'
+import { refreshOpenAiRemainders, storedOpenAiDays } from '../../../../../usage/openai-reconciliation'
 
 interface CurrentRow extends Record<string, unknown> {
   provider: string
@@ -56,6 +57,10 @@ export default defineEventHandler(async (event) => {
       })
     }
 
+    if (cur.provider === 'openai') {
+      await tx.execute(sql`SELECT id FROM provider_enterprise WHERE id = ${id}::uuid FOR UPDATE`)
+    }
+    const openAiDays = cur.provider === 'openai' ? await storedOpenAiDays(tx, id) : []
     let deleted: Awaited<ReturnType<typeof tx.execute<{ id: string }>>>
     try {
       deleted = await tx.execute<{ id: string }>(sql`
@@ -82,6 +87,8 @@ export default defineEventHandler(async (event) => {
         },
       })
     }
+
+    await refreshOpenAiRemainders(tx, openAiDays)
 
     await recordAuditEvent(tx, {
       eventType: 'provider-enterprise-deleted',

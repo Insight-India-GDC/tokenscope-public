@@ -83,7 +83,7 @@ export default defineEventHandler(async (event) => {
       actorSystem: 'setup-redeem',
       subjectKind: 'instance',
       subjectId: claimed.instanceId,
-      payload: { oauth_emit_credential: true, tool: att.tool ?? 'claude-code' },
+      payload: { oauth_emit_credential: true, tool },
     })
 
     const setupMode = readSetupModeHeader(getRequestHeaders(event))
@@ -108,7 +108,8 @@ export default defineEventHandler(async (event) => {
     tool,
   )
 
-  const telemetry = tool === 'copilot-cli' ? { copilot: bundle } : { claude: bundle }
+  const telemetry =
+    tool === 'codex' ? { codex: bundle } : tool === 'copilot-cli' ? { copilot: bundle } : { claude: bundle }
   return {
     instance_id: claimed.instanceId,
     session_id: claimed.instanceId,

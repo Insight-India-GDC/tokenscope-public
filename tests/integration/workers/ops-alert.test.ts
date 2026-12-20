@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
+import { consola } from 'consola'
 import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { runOpsAlert, type ConditionState, type OpsAlertOpts } from '../../../server/workers/ops-alert'
@@ -259,17 +260,75 @@ async function auditCount(eventType: string, condition: string): Promise<number>
   return Number(rows[0]!.c)
 }
 
-describe('disabled when the channel env is empty (A1)', () => {
-  it('does nothing at all — no probes drive state, no notify, no kv', async () => {
-    const notify = mkNotify()
-    const res = await runOpsAlert(t.db, {
-      now: NOW,
-      notify: notify.fn,
-      probes: { telemetryRead: failReader, network: okNetwork },
+describe('no push channel configured (A1)', () => {
+  const tick = (at: Date, notify: OpsNotifyFn, telemetry = failReader, ntfyUrl = '') =>
+    runOpsAlert(t.db, {
+      now: at,
+      ntfyUrl,
+      envTag: 'dev',
+      notify,
+      probes: { telemetryRead: telemetry, network: okNetwork, telemetryIngestion: quietIngestion },
+      telemetryDailyCapGb: CAP_GB,
       workers: [],
     })
-    expect(res.disabled).toBe(true)
+  const at = (n: number) => new Date(NOW.getTime() + n * 15 * MIN)
+  const stateLines = (spy: ReturnType<typeof vi.spyOn>) =>
+    spy.mock.calls
+      .map((c) => String(c[0]))
+      .filter((l) => l.startsWith('[ops-alert] state='))
+      .map((l) => JSON.parse(l.slice('[ops-alert] state='.length)) as { env: string; active: unknown[] })
+
+  it('evaluates, writes the inbox and the audit log, pushes nothing, and logs what is active', async () => {
+    const notify = mkNotify()
+    const info = vi.spyOn(consola, 'info')
+    const suppressed = await auditCount('ops-alert-suppressed', 'telemetry-read')
+
+    const res1 = await tick(at(0), notify.fn)
+    expect(res1.pushChannel).toBe(false)
+    const res2 = await tick(at(1), notify.fn)
+    expect(res2.suppressed).toBe(1)
+    expect((await openOpsItems('telemetry-read')).length).toBe(1)
+    expect(await auditCount('ops-alert-suppressed', 'telemetry-read')).toBe(suppressed + 1)
+
+    await tick(at(2), notify.fn, okReader)
+    await tick(at(3), notify.fn, okReader)
+    expect(await kvCount()).toBe(0)
+    expect((await openOpsItems('telemetry-read')).length).toBe(0)
     expect(notify.calls.length).toBe(0)
+
+    const announced = [{ condition: 'telemetry-read', severity: 'critical', reason: 'probe-unhealthy' }]
+    expect(stateLines(info)).toEqual([
+      { env: 'dev', active: [] },
+      { env: 'dev', active: announced },
+      { env: 'dev', active: [{ condition: 'telemetry-read', severity: 'critical' }] },
+      { env: 'dev', active: [] },
+    ])
+    info.mockRestore()
+  })
+
+  it('lists a condition on the state line even while its push keeps failing', async () => {
+    const notify = mkNotify()
+    notify.fail(503)
+    const info = vi.spyOn(consola, 'info')
+    await tick(at(0), notify.fn, failReader, URL)
+    const res = await tick(at(1), notify.fn, failReader, URL)
+    expect(res.sendFailures).toBe(1)
+    expect(stateLines(info).at(-1)!.active).toEqual([
+      { condition: 'telemetry-read', severity: 'critical', reason: 'probe-unhealthy' },
+    ])
+    info.mockRestore()
+  })
+
+  it('a condition that was pushed still recovers after the channel is removed', async () => {
+    const notify = mkNotify()
+    await tick(at(0), notify.fn, failReader, URL)
+    await tick(at(1), notify.fn, failReader, URL)
+    expect(notify.calls.length).toBe(1)
+
+    await tick(at(2), notify.fn, okReader)
+    const res = await tick(at(3), notify.fn, okReader)
+    expect(res.sendFailures).toBe(0)
+    expect(notify.calls.length).toBe(1)
     expect(await kvCount()).toBe(0)
   })
 })

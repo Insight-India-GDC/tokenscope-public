@@ -328,7 +328,7 @@ async function upsertConditionInbox(
       correlation_id: diagnosis.correlationId ?? null,
       last_evaluated_at: now.toISOString(),
       ...(kind === 'reminder' ? { last_reminded_at: now.toISOString() } : {}),
-      hint: 'This condition also paged the external ops channel. Start at Admin → Diagnostics; the wiki triage ladder names the per-condition playbook.',
+      hint: 'Start at Admin → Diagnostics; the wiki triage ladder names the per-condition playbook.',
     },
     { mergeFacts: true },
   )
@@ -352,13 +352,14 @@ async function auditOpsAlert(
   condition: string,
   transition: string,
   httpStatus: number | null,
+  destinationClass: 'ntfy' | 'none',
 ): Promise<void> {
   await recordAuditEvent(db, {
     eventType,
     actorSystem: OPS_ALERT_WORKER,
     subjectKind: 'ops-alert-condition',
     // why(security): audit carries key, transition, destination class and status only, never the channel URL or a payload body
-    payload: { condition, transition, destinationClass: 'ntfy', httpStatus },
+    payload: { condition, transition, destinationClass, httpStatus },
   })
 }
 
@@ -392,7 +393,7 @@ export interface OpsAlertOpts {
 }
 
 export interface OpsAlertRunResult {
-  disabled: boolean
+  pushChannel: boolean
   conditions: Record<
     string,
     { severity: OpsAlertSeverity; reason: OpsAlertReason; count?: number; correlationId?: string }
@@ -447,7 +448,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
   const nowMs = now.getTime()
 
   const result: OpsAlertRunResult = {
-    disabled: false,
+    pushChannel: false,
     conditions: {},
     indeterminate: [],
     telemetryIngestion: { megabytesLast24h: null, capGb: null },
@@ -467,11 +468,8 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
   }
 
   const ntfyUrl = (opts.ntfyUrl ?? opsAlertNtfyUrl()).trim()
-  if (!ntfyUrl) {
-    result.disabled = true
-    result.durationMs = Date.now() - startedMono
-    return result
-  }
+  const pushChannel = ntfyUrl !== ''
+  result.pushChannel = pushChannel
 
   const probeTimeoutMs = opts.probeTimeoutMs ?? DEFAULT_PROBE_TIMEOUT_MS
   const telemetryProbeTimeoutMs = opts.telemetryProbeTimeoutMs ?? TELEMETRY_PROBE_TIMEOUT_MS
@@ -636,6 +634,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
   }
   const orderedKeys = [...keys].sort((a, b) => severityRank(a) - severityRank(b))
 
+  const destination = pushChannel ? 'ntfy' : 'none'
   let notifyAttempts = 0
   const notifyBudgetSpent = () => notifyAttempts >= MAX_NOTIFY_PER_TICK
 
@@ -660,7 +659,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
           break
         }
         case 'send': {
-          const pages = action.state.severity === 'critical'
+          const pages = pushChannel && action.state.severity === 'critical'
           if (pages && notifyBudgetSpent()) {
             result.notifyDeferred += 1
             break
@@ -707,6 +706,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
               key,
               action.transition,
               sendResult?.status ?? null,
+              destination,
             )
           } catch {
             consola.error(`[${OPS_ALERT_WORKER}] audit write failed for condition=${key}`)
@@ -729,10 +729,10 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
           break
         }
         case 'send-recovery': {
-          if (!channelWasDelivered(prior!)) {
+          if (!pushChannel || !channelWasDelivered(prior!)) {
             result.suppressed += 1
             try {
-              await auditOpsAlert(db, 'ops-alert-suppressed', key, action.transition, null)
+              await auditOpsAlert(db, 'ops-alert-suppressed', key, action.transition, null, destination)
             } catch {
               consola.error(`[${OPS_ALERT_WORKER}] audit write failed for condition=${key}`)
             }
@@ -756,7 +756,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
           if (sendResult.delivered) {
             result.recoveries += 1
             try {
-              await auditOpsAlert(db, 'ops-alert-recovered', key, action.transition, sendResult.status)
+              await auditOpsAlert(db, 'ops-alert-recovered', key, action.transition, sendResult.status, destination)
             } catch {
               consola.error(`[${OPS_ALERT_WORKER}] audit write failed for condition=${key}`)
             }
@@ -766,7 +766,7 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
           } else {
             result.sendFailures += 1
             try {
-              await auditOpsAlert(db, 'ops-alert-failed', key, action.transition, sendResult.status)
+              await auditOpsAlert(db, 'ops-alert-failed', key, action.transition, sendResult.status, destination)
             } catch {
               consola.error(`[${OPS_ALERT_WORKER}] audit write failed for condition=${key}`)
             }
@@ -786,8 +786,40 @@ export async function runOpsAlert(db: Db, opts: OpsAlertOpts = {}): Promise<OpsA
     )
   }
 
+  try {
+    const hidden = allWorkers.filter((w) => !workerVisible(w, switches)).map((w) => workerConditionKey(w.name))
+    const known = (key: string) => isOpsAlertConditionKey(key, validWorkerNames)
+    await logAnnouncedState(db, envTag, observations, known, hidden)
+  } catch {
+    consola.error(`[${OPS_ALERT_WORKER}] state line could not be written`)
+  }
+
   result.durationMs = Date.now() - startedMono
   return result
+}
+
+async function logAnnouncedState(
+  db: Db,
+  env: string,
+  observations: ReadonlyMap<OpsAlertConditionKey, ConditionObservation>,
+  isValidKey: (key: string) => boolean,
+  hidden: ReadonlyArray<string>,
+): Promise<void> {
+  const states = await loadStates(db, isValidKey)
+  for (const key of hidden) states.delete(key)
+  const active = [...states]
+    .filter(([, state]) => state.delivered || state.activeRuns >= 2)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([key, state]) => {
+      const obs = observations.get(key as OpsAlertConditionKey)
+      return {
+        condition: key,
+        severity: state.severity,
+        ...(obs ? { reason: obs.reason } : {}),
+        ...(obs?.count !== undefined ? { count: obs.count } : {}),
+      }
+    })
+  consola.info(`[ops-alert] state=${JSON.stringify({ env, active })}`)
 }
 
 interface FailingWorker {

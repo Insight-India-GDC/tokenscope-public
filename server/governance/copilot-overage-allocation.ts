@@ -94,7 +94,9 @@ async function computeCopilotOverageAllocationWeights(tx: Tx, args: WeightArgs):
     SELECT teammate_id::text AS teammate_id, cost_owning_unit_id::text AS cost_owning_unit_id,
            license_org, category, SUM(actual_usd)::text AS actual_usd
     FROM (
-      SELECT dedup.teammate_id, dedup.license_org, dedup.category, dedup.actual_usd,
+      SELECT dedup.teammate_id, dedup.license_org,
+             CASE WHEN dedup.category = 'copilot_code_review' THEN 'copilot_interactive' ELSE dedup.category END AS category,
+             dedup.actual_usd,
              CASE WHEN NOT EXISTS (
                     SELECT 1
                     FROM jsonb_array_elements(
@@ -138,6 +140,13 @@ async function computeCopilotOverageAllocationWeights(tx: Tx, args: WeightArgs):
     }
   }
   return weights
+}
+
+export class CopilotOverageConservationError extends Error {
+  constructor(message: string) {
+    super(message)
+    this.name = 'CopilotOverageConservationError'
+  }
 }
 
 export interface PersistCopilotOverageAllocationArgs {
@@ -259,7 +268,7 @@ export async function persistCopilotOverageAllocation(
   `)
   const allocatedTotalCents = Math.round(Number(check[0]?.s ?? '0') * 100)
   if (allocatedTotalCents !== overageNetCents) {
-    throw new Error(
+    throw new CopilotOverageConservationError(
       `copilot-overage-allocation: conservation broken for enterprise ${args.providerEnterpriseId} month ${month} — allocated ${allocatedTotalCents}c != overage net ${overageNetCents}c`,
     )
   }

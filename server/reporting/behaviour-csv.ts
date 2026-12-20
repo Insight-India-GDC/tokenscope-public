@@ -16,7 +16,8 @@ export function tierExposureToCsv(
       `# tokenscope behavioural exposure · scope=${meta.scopeLabel} · window=${exposure.window.from}..${exposure.window.to} · as_of=${meta.asOfDate ?? 'n/a'}`
     ),
     '# bands come from model_catalog.tier; unclassified and no-model are shown, never folded into economy',
-    '# a mix-only provider (Copilot) meters money at DAY grain only — its band spend is 0 and its credits ride the unbanded_spend_usd row',
+    '# money a provider gave no model for (day grain only) is not banded: where a window holds only that, the band spend is 0 and the money rides the unbanded row; money the provider priced by model is banded',
+    '# openai (Codex) is indicative: attributed usage at TokenScope rates, not billed spend; its unbanded row carries mixed-model, unknown-model and unpriced usage, with tokens in consumption',
     'band,provider,spend_usd,consumption,unit,period_start',
   ]
   for (const arm of exposure.providers) {
@@ -26,7 +27,13 @@ export function tierExposureToCsv(
       )
       continue
     }
-    if (arm.unbandedSpendUsd > 0) {
+    if (arm.basis === 'indicative') {
+      if (arm.unbandedSpendUsd > 0 || (arm.unbandedTokens ?? 0) > 0) {
+        lines.push(
+          `${csvEscape('(unbanded — indicative)')},${csvEscape(arm.provider)},${usd(arm.unbandedSpendUsd)},${arm.unbandedTokens ?? 0},${csvEscape(arm.unit)},${exposure.window.from}`,
+        )
+      }
+    } else if (arm.unbandedSpendUsd > 0) {
       lines.push(
         `${csvEscape('(unbanded — day grain)')},${csvEscape(arm.provider)},${usd(arm.unbandedSpendUsd)},,${csvEscape(arm.unit)},${exposure.window.from}`,
       )

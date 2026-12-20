@@ -1,6 +1,7 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { randomUUID } from 'node:crypto'
+import { consola } from 'consola'
 import { readFileSync } from 'node:fs'
 import { join, dirname } from 'node:path'
 import { fileURLToPath } from 'node:url'
@@ -8,12 +9,16 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import {
   runCopilotPoolBill,
+  failIfNothingRead,
   aggregateOrgBill,
   copilotRawNetUsd,
   type BillingReportClient,
 } from '../../../server/workers/copilot-pool-bill'
-import { BillingUsageReportSchema } from '../../../server/reconciliation/adapters/github-client'
+import { BillingUsageReportSchema, GithubCopilotClient } from '../../../server/reconciliation/adapters/github-client'
+import { envKeyForGithubAppKey, envKeyForSecret } from '../../../server/reconciliation/credentials'
+import { githubRepoFingerprint } from '../../../shared/projects/repo-fingerprint'
 import { countsForViewer } from '../../../server/alerts'
+import { deriveRunWarnings } from '../../../server/reconciliation/run-warnings'
 import { withRlsContext, type RlsContext } from '../../../server/db/rls'
 import type { GithubBillingUsageItem, GithubBillingUsageReport } from '../../../server/reconciliation/adapters/github-client'
 
@@ -153,6 +158,8 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await t.client`DELETE FROM copilot_pool_bill`
+  await t.client`DELETE FROM copilot_repo_spend`
+  await t.client`DELETE FROM copilot_repo_naming_month`
   await t.client`DELETE FROM actual_spend`
   await t.client`DELETE FROM inbox_item`
   await t.client`DELETE FROM alert_condition WHERE kind IN ('copilot-bill-unsettled', 'copilot-bill-unclassified')`
@@ -556,6 +563,7 @@ describe('copilot-pool-bill Wave-0 invariants', () => {
     const parsingClient: BillingReportClient = { getEnterpriseBillingUsage: async () => BillingUsageReportSchema.parse(raw) }
     const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: parsingClient })
     expect(res.enterprisesErrored).toBe(1)
+    expect(res.failureReasons).toBe('2026-06 read ZodError usageItems.0.netAmount')
     expect(res.monthsProcessed).toBe(0)
     expect(res.orgRowsWritten).toBe(0)
     const [{ n }] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM copilot_pool_bill`
@@ -630,5 +638,301 @@ describe('copilot-pool-bill records a pull only when it covers the previous and 
     }
     await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 1, clientOverride: failing })
     expect(await observed()).toBe(0)
+  })
+})
+
+describe('copilot-pool-bill names why a billing read failed', () => {
+  it('records the HTTP status of the failed read', async () => {
+    const refused: BillingReportClient = {
+      getEnterpriseBillingUsage: async () => {
+        throw Object.assign(new Error('Bad Gateway'), {
+          data: { detail: 'enterprises/{ent}/settings/billing/usage returned HTTP 403 :: forbidden' },
+        })
+      },
+    }
+    const res = await runCopilotPoolBill(t.db, { now: NOW, explicitMonths: ['2026-01-01'], clientOverride: refused })
+    expect(res.readFailureStatuses).toBe('403')
+    expect(res.failureReasons).toBe('2026-01 read HTTP 403')
+  })
+})
+
+describe('copilot-pool-bill names why each month failed, credential, read or save, and fails a run that saved nothing', () => {
+  const TOKEN = 'ghp_abcdefghijklmnopqrstuvwxyz0123456789'
+  const JUNE = '2026-06-01'
+  const MAY = '2026-05-01'
+  type MonthCase = 'ok' | 'read HTTP error' | 'read schema error' | 'read network error' | 'save fails' | 'below floor'
+  type Outcome = 'clean' | 'warns' | 'fails'
+
+  const httpError = () =>
+    Object.assign(new Error(`Bad Gateway ${TOKEN}`), {
+      data: { detail: 'enterprises/{ent}/settings/billing/usage returned HTTP 403 :: forbidden' },
+    })
+  const schemaError = () => BillingUsageReportSchema.parse({ usageItems: [{ product: 'Copilot', sku: LICENSE, quantity: 1, organizationName: TOKEN }] })
+  const networkError = () => Object.assign(new TypeError(`fetch failed ${TOKEN}`), { cause: { code: 'ECONNRESET' } })
+  const monthStart = (month: number) => `2026-${String(month).padStart(2, '0')}-01`
+
+  const client = (cases: Record<string, MonthCase>): BillingReportClient => ({
+    getEnterpriseBillingUsage: async (_year: number, month: number) => {
+      const c = cases[monthStart(month)]
+      if (c === 'read HTTP error') throw httpError()
+      if (c === 'read schema error') return schemaError()
+      if (c === 'read network error') throw networkError()
+      return { usageItems: [item('acme', LICENSE, { net: 400, quantity: 10 })] }
+    },
+  })
+
+  async function withTrigger<T>(table: string, body: string, run: () => Promise<T>): Promise<T> {
+    await t.client.unsafe(`
+      CREATE OR REPLACE FUNCTION ts_pb_force() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        ${body}
+        RETURN NEW;
+      END $$`)
+    await t.client.unsafe(`CREATE TRIGGER ts_pb_force BEFORE INSERT ON ${table} FOR EACH ROW EXECUTE FUNCTION ts_pb_force()`)
+    try {
+      return await run()
+    } finally {
+      await t.client.unsafe(`DROP TRIGGER IF EXISTS ts_pb_force ON ${table}`)
+      await t.client`DROP FUNCTION IF EXISTS ts_pb_force()`
+    }
+  }
+
+  const failSaveWhere = <T>(condition: string, run: () => Promise<T>) =>
+    withTrigger('copilot_repo_naming_month', `IF ${condition} THEN RAISE EXCEPTION 'forced save failure carrying ${TOKEN} and bill items'; END IF;`, run)
+
+  async function withFloor<T>(archivedThrough: string | null, run: () => Promise<T>): Promise<T> {
+    await t.client`UPDATE provider_usage_archive_state SET archived_through = ${archivedThrough}::date WHERE id = 'singleton'`
+    try {
+      return await run()
+    } finally {
+      await t.client`UPDATE provider_usage_archive_state SET archived_through = NULL WHERE id = 'singleton'`
+    }
+  }
+
+  function outcomeOf(res: Awaited<ReturnType<typeof runCopilotPoolBill>>): { outcome: Outcome; thrown: string } {
+    try {
+      failIfNothingRead(res)
+      return { outcome: deriveRunWarnings(res).some((w) => w.includes('credential, read or save failure(s)')) ? 'warns' : 'clean', thrown: '' }
+    } catch (err) {
+      return { outcome: 'fails', thrown: (err as Error).message }
+    }
+  }
+
+  function expectNothingLeaks(res: Awaited<ReturnType<typeof runCopilotPoolBill>>, thrown: string, label: string, logged: string[] = []) {
+    for (const text of [res.failureReasons, thrown, ...deriveRunWarnings(res), ...logged]) {
+      expect(text, label).not.toContain('ghp_')
+      expect(text, label).not.toMatch(/forced save failure|bill items|Bad Gateway|fetch failed|INSERT/)
+    }
+  }
+
+  const table: {
+    june: MonthCase
+    may: MonthCase
+    errored: number
+    reasons: string
+    processed: number
+    run: number
+    outcome: Outcome
+  }[] = [
+    { june: 'ok', may: 'ok', errored: 0, reasons: '', processed: 2, run: 1, outcome: 'clean' },
+    { june: 'ok', may: 'read HTTP error', errored: 1, reasons: '2026-05 read HTTP 403', processed: 1, run: 1, outcome: 'warns' },
+    { june: 'read HTTP error', may: 'read HTTP error', errored: 2, reasons: '2026-06 read HTTP 403; 2026-05 read HTTP 403', processed: 0, run: 0, outcome: 'fails' },
+    { june: 'ok', may: 'read schema error', errored: 1, reasons: '2026-05 read ZodError usageItems.0.netAmount', processed: 1, run: 1, outcome: 'warns' },
+    {
+      june: 'read schema error',
+      may: 'read schema error',
+      errored: 2,
+      reasons: '2026-06 read ZodError usageItems.0.netAmount; 2026-05 read ZodError usageItems.0.netAmount',
+      processed: 0,
+      run: 0,
+      outcome: 'fails',
+    },
+    { june: 'ok', may: 'read network error', errored: 1, reasons: '2026-05 read code ECONNRESET', processed: 1, run: 1, outcome: 'warns' },
+    { june: 'ok', may: 'save fails', errored: 1, reasons: '2026-05 save code P0001', processed: 1, run: 1, outcome: 'warns' },
+    { june: 'save fails', may: 'save fails', errored: 2, reasons: '2026-06 save code P0001; 2026-05 save code P0001', processed: 0, run: 0, outcome: 'fails' },
+    { june: 'read HTTP error', may: 'save fails', errored: 2, reasons: '2026-06 read HTTP 403; 2026-05 save code P0001', processed: 0, run: 0, outcome: 'fails' },
+    { june: 'save fails', may: 'below floor', errored: 1, reasons: '2026-06 save code P0001', processed: 0, run: 1, outcome: 'warns' },
+  ]
+
+  it('the state table: each pair of month cases gives the failed count, the reasons, the months saved, the enterprise counted and the run outcome', async () => {
+    const seen: unknown[] = []
+    const warn = vi.spyOn(consola, 'warn').mockImplementation(() => {})
+    try {
+      for (const row of table) {
+        const cases: Record<string, MonthCase> = { [JUNE]: row.june, [MAY]: row.may }
+        const saveFails = Object.entries(cases).filter(([, c]) => c === 'save fails').map(([m]) => `'${m}'::date`)
+        const belowFloor = row.may === 'below floor' ? JUNE : null
+        const run = () => runCopilotPoolBill(t.db, { now: NOW, monthsBack: 1, clientOverride: client(cases) })
+        warn.mockClear()
+        const res = await withFloor(belowFloor, () => (saveFails.length > 0 ? failSaveWhere(`NEW.month IN (${saveFails.join(', ')})`, run) : run()))
+        const logged = warn.mock.calls.map((args) => args.map(String).join(' '))
+
+        const { outcome, thrown } = outcomeOf(res)
+        const label = `${row.june} / ${row.may}`
+        seen.push({ ...row, errored: res.enterprisesErrored, reasons: res.failureReasons, processed: res.monthsProcessed, run: res.enterprisesRun, outcome })
+        expect(logged.filter((l) => l.includes(' failed: ')), label).toHaveLength(row.errored)
+        expectNothingLeaks(res, thrown, label, logged)
+        if (row.outcome === 'fails') expect(thrown, label).toContain(row.reasons)
+      }
+    } finally {
+      warn.mockRestore()
+    }
+    expect(seen).toEqual(table)
+  })
+
+  it('a run whose reads succeed but whose every save fails is not counted as run, so the scheduled worker fails', async () => {
+    const res = await failSaveWhere(`NEW.month = '${JUNE}'::date`, () =>
+      runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: client({}) }),
+    )
+    expect(res).toMatchObject({ enterprisesRun: 0, enterprisesErrored: 1, monthsProcessed: 0, orgRowsWritten: 0, failureReasons: '2026-06 save code P0001' })
+    expect(() => failIfNothingRead(res)).toThrow(
+      'no pooled billing month could be read and saved: 1 credential, read or save failure(s) (2026-06 save code P0001)',
+    )
+    const [{ n }] = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM copilot_pool_bill`
+    expect(Number(n)).toBe(0)
+  })
+
+  it('a broken overage conservation check is a save failure named by its error class', async () => {
+    const overageBill = { usageItems: [item('acme', LICENSE, { net: 400, quantity: 10 }), item('acme', CREDITS, { gross: 60, discount: 10, net: 50 })] }
+    const res = await withTrigger('copilot_overage_allocation', 'NEW.allocated_usd := NEW.allocated_usd + 0.01;', () =>
+      runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub(overageBill) }),
+    )
+    expect(res).toMatchObject({ enterprisesRun: 0, enterprisesErrored: 1, failureReasons: '2026-06 save CopilotOverageConservationError' })
+  })
+
+  describe('across two enterprises, each failing on its own', () => {
+    const made: string[] = []
+
+    async function mkEnterprise(kind: 'pat' | 'app-malformed-key' | 'app-missing-key', letter: 'a' | 'b'): Promise<string> {
+      const slug = `ts-pool-${letter}-${randomUUID().slice(0, 8)}`
+      const secretName = `${slug}-cred`
+      if (kind === 'pat') {
+        vi.stubEnv(envKeyForSecret('github', secretName)!, 'test-pat-value-not-a-pem')
+      }
+      if (kind === 'app-malformed-key') {
+        vi.stubEnv(envKeyForGithubAppKey(secretName)!, Buffer.from('not a pem private key').toString('base64'))
+      }
+      const [ent] = await t.db
+        .insert(schema.providerEnterprise)
+        .values({
+          provider: 'github',
+          externalId: slug,
+          displayName: slug,
+          reconciliationMode: 'reconciled',
+          credentialSecretName: secretName,
+          githubAppId: kind === 'pat' ? null : '12345',
+        })
+        .returning({ id: schema.providerEnterprise.id })
+      made.push(ent!.id)
+      return ent!.id
+    }
+
+    const namingRows = async (id: string) => {
+      const [{ n }] = await t.client<{ n: string }[]>`
+        SELECT count(*)::text AS n FROM copilot_repo_naming_month WHERE provider_enterprise_id = ${id}::uuid AND month = ${JUNE}::date`
+      return Number(n)
+    }
+
+    beforeEach(() => {
+      vi.spyOn(GithubCopilotClient, 'withPat').mockImplementation(
+        () => ({ getEnterpriseBillingUsage: async () => ({ usageItems: [] }) }) as unknown as GithubCopilotClient,
+      )
+    })
+
+    afterEach(async () => {
+      vi.restoreAllMocks()
+      vi.unstubAllEnvs()
+      for (const id of made.splice(0)) {
+        await t.client`UPDATE provider_enterprise SET reconciliation_mode = 'indicative' WHERE id = ${id}::uuid`
+      }
+    })
+
+    it('a malformed App key on one enterprise counts as its credential failure; the other still saves', async () => {
+      await mkEnterprise('app-malformed-key', 'a')
+      const good = await mkEnterprise('pat', 'b')
+      const res = await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0 })
+      expect(res).toMatchObject({ enterprisesErrored: 1, enterprisesRun: 1, monthsProcessed: 1, failureReasons: 'credential Error' })
+      expect(outcomeOf(res).outcome).toBe('warns')
+      expect(await namingRows(good)).toBe(1)
+    })
+
+    it('one enterprise whose every save fails and one that saves: the run warns and counts one enterprise', async () => {
+      const bad = await mkEnterprise('pat', 'a')
+      const good = await mkEnterprise('pat', 'b')
+      const res = await failSaveWhere(`NEW.provider_enterprise_id = '${bad}'::uuid`, () => runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0 }))
+      expect(res).toMatchObject({ enterprisesErrored: 1, enterprisesRun: 1, failureReasons: '2026-06 save code P0001' })
+      expect(outcomeOf(res).outcome).toBe('warns')
+      expect(await namingRows(good)).toBe(1)
+      expect(await namingRows(bad)).toBe(0)
+    })
+
+    it('one enterprise with no App key and one whose every save fails: nothing saved, so the run fails', async () => {
+      await mkEnterprise('app-missing-key', 'a')
+      const saving = await mkEnterprise('pat', 'b')
+      const res = await failSaveWhere(`NEW.provider_enterprise_id = '${saving}'::uuid`, () => runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0 }))
+      expect(res).toMatchObject({
+        enterprisesErrored: 2,
+        enterprisesRun: 0,
+        failureReasons: 'credential MissingGithubAppKeyError; 2026-06 save code P0001',
+      })
+      const { outcome, thrown } = outcomeOf(res)
+      expect(outcome).toBe('fails')
+      expectNothingLeaks(res, thrown, 'two enterprises')
+    })
+  })
+})
+
+describe('copilot-pool-bill keeps Copilot items by repository, outside the bill', () => {
+  const named = (org: string | null, repo: string | null, sku: string, net: number) => ({
+    ...item(org, sku, { net, gross: net }),
+    repositoryName: repo,
+  })
+  const repoRows = () => t.client<{ repo_key: string; repo_fingerprint: string | null; sku: string; net: string; items: number }[]>`
+    SELECT repo_key, repo_fingerprint, sku, net_usd::text AS net, item_count AS items FROM copilot_repo_spend
+     WHERE month = ${MONTH}::date ORDER BY repo_key, sku`
+  const naming = async () => {
+    const [r] = await t.client<{ total: number; named: number }[]>`
+      SELECT items_total AS total, items_named AS named FROM copilot_repo_naming_month
+       WHERE month = ${MONTH}::date AND provider_enterprise_id = ${entId}::uuid`
+    return r
+  }
+
+  it('stores named Copilot items per repository and counts the fill rate, whole-name or bare-name', async () => {
+    const report: GithubBillingUsageReport = {
+      usageItems: [
+        item('acme', LICENSE, { net: 400, quantity: 10 }),
+        named('acme', 'acme/web', CREDITS, 5),
+        named('acme', 'web', CREDITS, 2),
+        named('acme', 'api', CREDITS, 1),
+        { ...named('acme', 'ignored-repo', 'Actions minutes', 9), product: 'Actions' },
+      ],
+    }
+    await runCopilotPoolBill(t.db, { now: NOW, monthsBack: 0, clientOverride: stub(report) })
+    const rows = await repoRows()
+    expect(rows.map((r) => [r.repo_key, Number(r.net), r.items])).toEqual([
+      ['acme/api', 1, 1],
+      ['acme/web', 7, 2],
+    ])
+    expect(rows.map((r) => r.repo_fingerprint)).toEqual([githubRepoFingerprint('acme/api'), githubRepoFingerprint('acme/web')])
+    expect(await naming()).toEqual({ total: 4, named: 3 })
+    const [{ s }] = await t.client<{ s: string }[]>`SELECT COALESCE(SUM(overage_net_usd), 0)::text AS s FROM copilot_pool_bill`
+    expect(Number(s)).toBe(8)
+  })
+
+  it('a re-pull of the month replaces its repository rows and its fill rate', async () => {
+    await runCopilotPoolBill(t.db, {
+      now: NOW,
+      monthsBack: 0,
+      clientOverride: stub({ usageItems: [item('acme', LICENSE, { net: 400, quantity: 10 }), named('acme', 'acme/web', CREDITS, 5)] }),
+    })
+    expect((await repoRows()).map((r) => r.repo_key)).toEqual(['acme/web'])
+    await runCopilotPoolBill(t.db, {
+      now: NOW,
+      monthsBack: 0,
+      clientOverride: stub({ usageItems: [item('acme', LICENSE, { net: 400, quantity: 10 }), named('acme', 'acme/api', CREDITS, 3), named('acme', null, CREDITS, 1)] }),
+    })
+    const rows = await repoRows()
+    expect(rows.map((r) => [r.repo_key, Number(r.net)])).toEqual([['acme/api', 3]])
+    expect(await naming()).toEqual({ total: 3, named: 1 })
   })
 })

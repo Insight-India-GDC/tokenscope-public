@@ -65,7 +65,7 @@
  *      ({@link completeProjectMemberLaneExclusions}).
  *   2. The per-MODEL split of a project total covers arms 1+2: the reconciled
  *      arm's measured children fan out of the view (migs 0123/0124) and
- *      {@link completeProjectModelMix} keeps its reason-typed remainders as
+ *      `spendModelMix` keeps its reason-typed remainders as
  *      remainder ROWS (one per reason, `__`-sentinel keys) that the Top-models
  *      coverage footer prices — never category rows. Every project total still
  *      reports `reconciledUsd` — a PROVENANCE disclosure (how much of the
@@ -98,11 +98,11 @@ import { LEGACY_WIDE_DAYS, REFRESH_DAYS, SLICES_DEFERRED_KEY, WIDE_DAYS_KEY } fr
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { modelDriverKey, modelDriverLabel } from '../../shared/reports/model-attribution'
-import type { ModelDaySpend, ProjectModelRow } from '../../shared/schemas/usage'
+import type { ProjectModelRow } from '../../shared/schemas/usage'
 import { INGEST_ONLY_USAGE_TOOLS } from '../../shared/usage/surface'
 import { laneListSql } from '../../shared/usage/vendor'
 import type { M365Disclosure } from '../../shared/usage/microsoft-surface'
-import { m365DisclosureOf, rollupLive, liveOf } from './m365-lane'
+import { m365CreditsSql, m365DisclosureOf, rollupLive, liveOf } from './m365-lane'
 
 type AnyDb = PostgresJsDatabase<typeof schema> | PostgresJsDatabase<Record<string, unknown>>
 
@@ -344,7 +344,7 @@ export interface CostCentreLaneResidual {
  * The §A lane, resolved (mig 0200; see the module header). Named once so a
  * reader can grep every consumer of it.
  */
-const LANE = liveOf('v_resolved_usage')
+export const LANE = liveOf('v_resolved_usage')
 
 /**
  * The §A lane with each person's CURRENT placement (mig 0162,
@@ -353,7 +353,7 @@ const LANE = liveOf('v_resolved_usage')
  * rows; only the person-placed rows move. An assignment never changes it:
  * assigned usage stays in the person's own Business Unit.
  */
-const LANE_CURRENT = liveOf('v_resolved_usage_current')
+export const LANE_CURRENT = liveOf('v_resolved_usage_current')
 
 /**
  * The day-grain rollup of the lane (migs 0136/0138/0200) — the PROJECT AXIS's
@@ -387,7 +387,7 @@ export type ProjectAxisSource = 'view' | 'rollup'
  */
 
 /** Half-open `[startIso, endIso)` on `ts_event` — the one window predicate. */
-function windowPredicate(w: SpendWindow): SQL {
+export function windowPredicate(w: SpendWindow): SQL {
   return sql`u.ts_event >= ${w.startIso}::timestamptz AND u.ts_event < ${w.endIso}::timestamptz`
 }
 
@@ -468,8 +468,8 @@ function assignedFromOtherUnit(projectCou: SQL): SQL {
 }
 
 /**
- * Provider usage of a tool that can never be tagged (the chat app, the coding
- * agent). Used on the NO-PROJECT bucket only: there it is usage nobody can tag
+ * Provider usage of a tool that can never be tagged (the chat app and the other
+ * non-Code Claude surfaces). Used on the NO-PROJECT bucket only: there it is usage nobody can tag
  * and nothing has placed.
  */
 const NOT_TAGGABLE_USAGE = sql`u.usage_provenance = 'provider-usage' AND u.tool IN (${laneListSql(INGEST_ONLY_USAGE_TOOLS)})`
@@ -491,7 +491,7 @@ function projectPredicate(ids: readonly string[] | null | undefined): SQL {
   return ids ? laneOnProjectsSql(ids) : laneOnAnyProjectSql()
 }
 
-const num = (v: unknown): number => Number(v ?? 0)
+export const num = (v: unknown): number => Number(v ?? 0)
 
 // ── One project's rows, for a page (issue 676) ───────────────────────────────
 
@@ -591,7 +591,8 @@ export function oneProjectRowsSql(
     rows: sql`(
       SELECT own.teammate_id, own.project_id, own.tool, own.ts_event, own.cost_usd, own.tokens,
              own.model, own.usage_provenance, own.model_gap_reason, own.activity,
-             own.basis, own.assignment_id, own.credits, FALSE AS day_grain
+             own.basis, own.assignment_id, own.credits,
+             own.unpriced_tokens, (own.share_rank = 1)::int AS interactions, FALSE AS day_grain
         FROM ${LANE} own
        WHERE ${laneOwnOnProjectSql(projectId, sql`own`)}
          AND own.ts_event >= ${window.startIso}::timestamptz AND own.ts_event < ${window.endIso}::timestamptz${
@@ -608,7 +609,8 @@ export function oneProjectRowsSql(
       SELECT ro.teammate_id, ro.project_id, ro.tool, (ro.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              ro.cost_usd, ro.tokens,
              ro.model, ro.usage_provenance, ro.model_gap_reason, ro.activity,
-             ro.basis, ro.assignment_id, ro.credits, TRUE AS day_grain
+             ro.basis, ro.assignment_id, ro.credits,
+             ro.unpriced_tokens, ro.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} ro
        WHERE ro.project_id = ${projectId}::uuid
          AND ro.basis <> 'assigned'
@@ -622,7 +624,8 @@ export function oneProjectRowsSql(
       SELECT rf.teammate_id, rf.project_id, rf.tool, (rf.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              rf.cost_usd, rf.tokens,
              rf.model, rf.usage_provenance, rf.model_gap_reason, rf.activity,
-             rf.basis, rf.assignment_id, rf.credits, TRUE AS day_grain
+             rf.basis, rf.assignment_id, rf.credits,
+             rf.unpriced_tokens, rf.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} rf
        WHERE rf.project_id = ${projectId}::uuid
          AND rf.basis <> 'assigned'
@@ -636,7 +639,8 @@ export function oneProjectRowsSql(
       SELECT rd.teammate_id, rd.project_id, rd.tool, (rd.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              rd.cost_usd, rd.tokens,
              rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
-             rd.basis, rd.assignment_id, rd.credits, TRUE AS day_grain
+             rd.basis, rd.assignment_id, rd.credits,
+             rd.unpriced_tokens, rd.record_count AS interactions, TRUE AS day_grain
         FROM ${rollupLive} rd
        WHERE rd.project_id = ${projectId}::uuid
          AND rd.basis = 'assigned'
@@ -850,7 +854,7 @@ export async function projectTotalsBasis(
  * WHERE ${where}`: the lane, or on a basis the rollup's settled cells plus today's live
  * rows. The columns are the ones the project readers use, as in {@link oneProjectRowsSql}.
  */
-function projectsRowsSql(
+export function projectsRowsSql(
   ids: readonly string[] | null | undefined,
   window: SpendWindow,
   basis: ProjectTotalsBasis | null | undefined,
@@ -872,7 +876,8 @@ function projectsRowsSql(
     rows: sql`(
       SELECT rd.teammate_id, rd.project_id, rd.tool, (rd.day::timestamp AT TIME ZONE 'UTC') AS ts_event,
              rd.cost_usd, rd.tokens, rd.model, rd.usage_provenance, rd.model_gap_reason, rd.activity,
-             rd.basis, rd.assignment_id, rd.credits
+             rd.basis, rd.assignment_id, rd.credits,
+             rd.unpriced_tokens, rd.record_count AS interactions
         FROM ${rollupLive} rd
        WHERE rd.project_id = ANY(${uuidList(ids)})
          AND rd.day >= ${bounds.rollupFrom}::date AND rd.day <= ${bounds.rollupTo}::date
@@ -892,7 +897,8 @@ function liveProjectArm(
   const arm = (from: SQL, who: SQL) => sql`
       SELECT lv.teammate_id, lv.project_id, lv.tool, lv.ts_event,
              lv.cost_usd, lv.tokens, lv.model, lv.usage_provenance, lv.model_gap_reason, lv.activity,
-             lv.basis, lv.assignment_id, lv.credits
+             lv.basis, lv.assignment_id, lv.credits,
+             lv.unpriced_tokens, (lv.share_rank = 1)::int AS interactions
         FROM ${from} lv
        WHERE ${laneOnProjectsSql(ids, sql`lv`)}${who}
          AND lv.ts_event >= ${liveFrom}::timestamptz AND lv.ts_event < ${endIso}::timestamptz`
@@ -1127,9 +1133,9 @@ async function projectSpendTotals(
              u.basis COLLATE "C" AS basis, u.usage_provenance COLLATE "C" AS usage_provenance,
              -- IS TRUE: a NULL comparison is "not from another unit", as FILTER reads it.
              (${assignedFromOtherUnit(sql`spend_p.cost_owning_unit_id`)}) IS TRUE AS other_unit,
-             SUM(u.credits) AS credits,
+             SUM(${m365CreditsSql()}) AS credits,
              -- Only credits above zero can be unpriced (m365UnpricedCreditsSql).
-             SUM(u.credits) FILTER (WHERE u.credits > 0) AS pos_credits,
+             SUM(${m365CreditsSql()}) FILTER (WHERE u.credits > 0) AS pos_credits,
              SUM(u.cost_usd) AS cost_usd,
              SUM(u.tokens) AS tokens
         FROM ${src.rows} u
@@ -1215,7 +1221,7 @@ export interface ProjectAxisSpend {
    * holds up to three different things and a reader can act on each differently:
    *
    *   {@link notTaggableUsd}    usage that can never be put on a project (the
-   *                              chat app, the coding agent): nothing to do;
+   *                              non-Code Claude surfaces): nothing to do;
    *   {@link notBrokenDownUsd}  Claude Code and Copilot usage of people who have
    *                              never signed in (mig 0181), from
    *                              {@link notBrokenDownPeople} people: nobody can
@@ -1664,63 +1670,10 @@ export async function completeProjectPeople(
   return { members, assigned }
 }
 
-/**
- * The UTC days in the window on which ONE project carries usage somebody TAGGED
- * to it (`basis` own-tag, or before-basis: tagged before bases were recorded).
- * For a reader that compares the lane with a source holding tagged usage only
- * (the OTel aggregate behind the burn card's advisory figure): a day that has
- * only usage an assignment or a default placed is not a day that source could
- * hold, so it must not count as one it is missing.
- */
-export async function completeProjectTaggedDays(
-  db: AnyDb,
-  projectId: string,
-  window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<Set<string>> {
-  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<{ day: string }>(sql`
-    SELECT DISTINCT (u.ts_event AT TIME ZONE 'UTC')::date::text AS day
-      FROM ${src.rows} u
-     WHERE ${src.where}
-       AND u.basis IN ('own-tag', 'before-basis')
-  `)
-  return new Set([...rows].map((r) => r.day))
-}
-
 // ── Grain 3: per activity ────────────────────────────────────────────────────
 
-/**
- * Per-activity mix for ONE project — same lane and window, so the donut foots
- * to the headline. `activity` reaches this lane on BOTH taggable arms (mig
- * 0113); a row that carries none (arm 3 always) takes the kind of work of the
- * assignment that placed it, when that assignment names one.
- */
-export async function completeProjectSpendByActivity(
-  db: AnyDb,
-  projectId: string,
-  window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<ProjectActivitySpend[]> {
-  const src = oneProjectRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<{ activity: string | null; cost_usd: string; tokens: string }>(sql`
-    SELECT NULLIF(u.activity, '') AS activity,
-           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd,
-           COALESCE(SUM(u.tokens), 0)::text AS tokens
-      FROM ${src.rows} u
-     WHERE ${src.where}
-     GROUP BY NULLIF(u.activity, '')
-     ORDER BY SUM(u.cost_usd) DESC
-  `)
-  return [...rows].map((r) => ({
-    activity: r.activity,
-    costUsd: num(r.cost_usd),
-    tokens: num(r.tokens),
-  }))
-}
-
 // why(invariant): the project model readers read the lane from the archive floor up and the rollup, by the same project_id, below it.
-function projectModelRowsSql(
+export function projectModelRowsSql(
   projectId: string,
   window: SpendWindow,
   assigned: ProjectAssignedSource | undefined,
@@ -1733,13 +1686,15 @@ function projectModelRowsSql(
   const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
   return {
     rows: sql`(
-      SELECT l.ts_event, l.cost_usd, l.tokens, l.model, l.usage_provenance, l.model_gap_reason
+      SELECT l.teammate_id, l.ts_event, l.cost_usd, l.tokens, l.model, l.usage_provenance, l.model_gap_reason,
+             l.tool, l.unpriced_tokens, (l.share_rank = 1)::int AS interactions
         FROM ${LANE} l
        WHERE ${laneOnProjectsSql([projectId], sql`l`)}
          AND l.ts_event >= ${window.startIso}::timestamptz AND l.ts_event < ${window.endIso}::timestamptz
          AND l.ts_event >= ${floorTs}
       UNION ALL
-      SELECT (r.day::timestamp AT TIME ZONE 'UTC'), r.cost_usd, r.tokens, r.model, r.usage_provenance, r.model_gap_reason
+      SELECT r.teammate_id, (r.day::timestamp AT TIME ZONE 'UTC'), r.cost_usd, r.tokens, r.model, r.usage_provenance, r.model_gap_reason,
+             r.tool, r.unpriced_tokens, r.record_count
         FROM ${rollupLive} r
        WHERE r.project_id = ${projectId}::uuid
          AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
@@ -1752,174 +1707,56 @@ function projectModelRowsSql(
 
 // ── Grain 4: the model axis (the project page's mix + stacked series) ────────
 
-/**
- * Per-model mix for ONE project over a RESOLVED window — the project page's
- * `mix.by_model`, reading THE lane (arms 1+2 via `project_id`) instead of the
- * OTel-only `attribution_aggregate` (07-model-axis D7): a tagged fill day's
- * measured models (mig 0123 children, fanned out by mig 0124) appear beside
- * the emitted ones, so the mix stops contradicting the headline it sits under.
- *
- * Two generalisations from the donut era (developer-pages W3 D27.4):
- *
- *  1. WINDOW (r1-H9): takes the page's resolved `[startIso, endIso)` bounds —
- *     month or custom, the same window as the hero — instead of a trailing
- *     30/90-day parameter, so the breakdown can never sit beside a
- *     differently-windowed headline.
- *  2. SHAPE: rows are REASON-TYPED, keyed/labelled through the ONE classifier
- *     (`modelDriverKey`/`modelDriverLabel`, shared/reports/model-attribution.ts)
- *     and folded by that key exactly like the reporting model axis — a named
- *     model merges across provenances; remainders stay one row PER REASON so
- *     the Top-models coverage footer can price each reason separately. The
- *     ONE-shared-bucket fold this replaces was the composition DONUT's
- *     contract ("this is a composition donut, not the Top-models card"); the
- *     donut dies under fix 3 and the Top-models treatment takes over.
- *     `ModelSplitPanel`'s classifier sends every `__`-sentinel key to the
- *     footer, so a remainder can never become a category row.
- *
- * Its Σ is the headline's: the same lane, so the same rows (r3-H2) — the panel
- * divides by the mix's own Σ, and a Σ that counted money the headline above it
- * does not would be two totals on one card.
- */
-export async function completeProjectModelMix(
-  db: AnyDb,
-  projectId: string,
+// why(invariant): settled days come from the rollup and the rest live when the page's gate allows, the lane whole otherwise, and below the provider archive floor the rollup, which keeps its model rows.
+export function teammateRowsSql(
+  teammateId: string,
   window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<ProjectModelRow[]> {
-  const src = projectModelRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<{
-    model: string | null
-    usage_provenance: string | null
-    gap_reason: string | null
-    tokens: string
-    cost_usd: string
-  }>(sql`
-    SELECT u.model, u.usage_provenance, u.model_gap_reason AS gap_reason,
-           COALESCE(SUM(u.tokens), 0)::text AS tokens,
-           COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${src.rows} u
-     WHERE ${src.where}
-     GROUP BY u.model, u.usage_provenance, u.model_gap_reason
-  `)
-  // FOLD BY DRIVER KEY (the engine/drivers.ts model-axis idiom): a named model
-  // can arrive on more than one provenance and must be ONE row; remainder keys
-  // are provenance+reason-scoped and never collide.
-  const byKey = new Map<
-    string,
-    { key: string; label: string; usd: number; tokens: number; gap_reason: string | null }
-  >()
-  for (const r of [...rows]) {
-    const key = modelDriverKey(r.model, r.usage_provenance, r.gap_reason)
-    const cur = byKey.get(key)
-    if (cur) {
-      cur.usd += num(r.cost_usd)
-      cur.tokens += num(r.tokens)
-    } else {
-      byKey.set(key, {
-        key,
-        label: modelDriverLabel(r.model, r.usage_provenance, r.gap_reason),
-        usd: num(r.cost_usd),
-        tokens: num(r.tokens),
-        gap_reason: r.model ? null : (r.gap_reason ?? null),
-      })
-    }
-  }
-  return [...byKey.values()]
-    .sort((a, b) => b.usd - a.usd || a.label.localeCompare(b.label))
-    .map((r) => ({
-      key: r.key,
-      label: r.label,
-      cost_usd: r.usd.toFixed(2),
-      tokens: r.tokens,
-      gap_reason: r.gap_reason,
-    }))
-}
-
-/**
- * Per-day × per-model spend for ONE project — `series_by_model` (the daily
- * burn stack), same lane, same resolved window (r1-H9) and the SAME
- * reason-aware fold as {@link completeProjectModelMix}, so the stack's keys
- * are exactly the mix's labels (the page passes the mix's label order as
- * `keyOrder`; a key the mix does not name would be silently dropped from the
- * stack). Day-ordered like the aggregate read it replaced; gap days absent.
- *
- * The same rows as the mix and the headline (r3-H2/r4-H2): this stack is a
- * per-day DECOMPOSITION of the headline above it.
- */
-export async function completeProjectModelSeries(
-  db: AnyDb,
-  projectId: string,
-  window: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<ModelDaySpend[]> {
-  const src = projectModelRowsSql(projectId, window, opts.assigned, opts.own)
-  const rows = await db.execute<{
-    day: string
-    model: string | null
-    usage_provenance: string | null
-    gap_reason: string | null
-    cost_usd: string
-  }>(sql`
-    SELECT (u.ts_event AT TIME ZONE 'UTC')::date::text AS day,
-           u.model, u.usage_provenance, u.model_gap_reason AS gap_reason,
-           SUM(u.cost_usd)::text AS cost_usd
-      FROM ${src.rows} u
-     WHERE ${src.where}
-     GROUP BY 1, u.model, u.usage_provenance, u.model_gap_reason
-     ORDER BY 1
-  `)
-  // Fold per (day, label) with the reason-aware label, mirroring the mix's
-  // fold. Insertion order preserves the SQL's day ordering.
-  const byKey = new Map<string, { day: string; model: string; cost: number }>()
-  for (const r of [...rows]) {
-    const model = modelDriverLabel(r.model, r.usage_provenance, r.gap_reason)
-    const key = `${r.day}\u0000${model}`
-    const cur = byKey.get(key)
-    if (cur) cur.cost += num(r.cost_usd)
-    else byKey.set(key, { day: r.day, model, cost: num(r.cost_usd) })
-  }
-  return [...byKey.values()].map((r) => ({
-    day: r.day,
-    model: r.model,
-    cost_usd: opts.exact ? String(r.cost) : r.cost.toFixed(2),
-  }))
-}
-
-/**
- * {@link completeProjectModelSeries} over two windows in ONE read (issue 741): My project's
- * page window and its burn card's trailing window overlap almost entirely. The series is
- * per UTC day, so when both windows start and end on a UTC midnight, the series over
- * their span, cut by day, is row for row what each read alone returns. Any other window
- * (a custom range cut inside a day) reads twice, as before.
- */
-export async function completeProjectModelSeriesPair(
-  db: AnyDb,
-  projectId: string,
-  a: SpendWindow,
-  b: SpendWindow,
-  opts: OneProjectReadOptions = {},
-): Promise<[ModelDaySpend[], ModelDaySpend[]]> {
-  const midnight = (iso: string) => /T00:00:00(\.0+)?Z$/.test(iso)
-  if (![a.startIso, a.endIso, b.startIso, b.endIso].every(midnight)) {
-    return Promise.all([
-      completeProjectModelSeries(db, projectId, a, opts),
-      completeProjectModelSeries(db, projectId, b, opts),
-    ])
-  }
-  const day = (iso: string) => iso.slice(0, 10)
-  const span: SpendWindow = {
-    startIso: day(a.startIso) <= day(b.startIso) ? a.startIso : b.startIso,
-    endIso: day(a.endIso) >= day(b.endIso) ? a.endIso : b.endIso,
-  }
-  const all = await completeProjectModelSeries(db, projectId, span, opts)
-  const cut = (w: SpendWindow) => all.filter((r) => r.day >= day(w.startIso) && r.day < day(w.endIso))
-  return [cut(a), cut(b)]
+  gate: RollupGate | null = null,
+): { rows: SQL; where: SQL } {
+  const mb = gate ? splitBounds(gate, window) : null
+  // why(invariant): below the provider archive floor the lane holds no model detail, so those days are read from the rollup, which keeps its model rows; the lane and the live view are read only from the floor up.
+  const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
+  const archivedArm = sql`
+        SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+               r.unpriced_tokens, r.record_count AS interactions,
+               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
+          FROM ${rollupLive} r
+         WHERE r.teammate_id = ${teammateId}::uuid
+           AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
+           AND (r.day::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
+           AND (r.day::timestamp AT TIME ZONE 'UTC') <  ${window.endIso}::timestamptz`
+  const rows = gate && mb
+    ? sql`(
+        ${settledArm(mb, sql`SELECT r.teammate_id, r.project_id, r.tool, r.activity, r.basis, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
+               r.unpriced_tokens, r.record_count AS interactions,
+               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
+          FROM ${rollupLive} r
+         WHERE r.day >= ${mb.rollupFrom}::date
+           AND r.day <= ${mb.rollupTo}::date
+           AND r.day >= ${PROVIDER_ARCHIVE_FLOOR_SQL}`)}
+        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
+               v.unpriced_tokens, (v.share_rank = 1)::int AS interactions, v.ts_event
+          FROM ${liveRows(gate, teammateId, mb.liveFrom, window.endIso)} v
+         WHERE v.ts_event >= ${mb.liveFrom}::timestamptz
+           AND v.ts_event <  ${window.endIso}::timestamptz
+           AND v.ts_event >= ${floorTs}
+        UNION ALL${archivedArm}
+      )`
+    : sql`(
+        SELECT v.teammate_id, v.project_id, v.tool, v.activity, v.basis, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd,
+               v.unpriced_tokens, (v.share_rank = 1)::int AS interactions, v.ts_event
+          FROM ${LANE} v
+         WHERE v.teammate_id = ${teammateId}::uuid
+           AND v.ts_event >= ${floorTs}
+        UNION ALL${archivedArm}
+      )`
+  return { rows, where: sql`u.teammate_id = ${teammateId}::uuid AND ${mb ? sql`TRUE` : windowPredicate(window)}` }
 }
 
 /**
  * Per-model mix for ONE TEAMMATE over a RESOLVED window — the /usage
  * Top-models panel's rows (developer-pages W2 D20). Same lane, same
- * reason-typed remainder folding as {@link completeProjectModelMix}, scoped by
+ * reason-typed remainder folding as `spendModelMix`, scoped by
  * `teammate_id` over arms 1+2+3 (arm 3 carries a teammate even though it
  * carries no project), and taking the page's resolved `[startIso, endIso)`
  * bounds (r1-H9) so the panel and its denominator always follow the window.
@@ -1934,42 +1771,7 @@ export async function completeTeammateModelMix(
   window: SpendWindow,
   gate: RollupGate | null = null,
 ): Promise<{ rows: ProjectModelRow[]; totalUsd: number }> {
-  // Same aliased source swap as completeProjectSpend: model, usage_provenance
-  // and model_gap_reason are all in the rollup grain, so the GROUP BY is
-  // answerable on both arms and the query's meaning is untouched.
-  const mb = gate ? splitBounds(gate, window) : null
-  // why(invariant): below the provider archive floor the lane holds no model detail, so those days are read from the rollup, which keeps its model rows; the lane and the live view are read only from the floor up.
-  const floorTs = sql`((${PROVIDER_ARCHIVE_FLOOR_SQL})::timestamp AT TIME ZONE 'UTC')`
-  const archivedArm = sql`
-        SELECT r.teammate_id, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
-               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
-          FROM ${rollupLive} r
-         WHERE r.teammate_id = ${teammateId}::uuid
-           AND r.day < ${PROVIDER_ARCHIVE_FLOOR_SQL}
-           AND (r.day::timestamp AT TIME ZONE 'UTC') >= ${window.startIso}::timestamptz
-           AND (r.day::timestamp AT TIME ZONE 'UTC') <  ${window.endIso}::timestamptz`
-  const mixSource = gate && mb
-    ? sql`(
-        ${settledArm(mb, sql`SELECT r.teammate_id, r.model, r.usage_provenance, r.model_gap_reason, r.tokens, r.cost_usd,
-               (r.day::timestamp AT TIME ZONE 'UTC') AS ts_event
-          FROM ${rollupLive} r
-         WHERE r.day >= ${mb.rollupFrom}::date
-           AND r.day <= ${mb.rollupTo}::date
-           AND r.day >= ${PROVIDER_ARCHIVE_FLOOR_SQL}`)}
-        SELECT v.teammate_id, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.ts_event
-          FROM ${liveRows(gate, teammateId, mb.liveFrom, window.endIso)} v
-         WHERE v.ts_event >= ${mb.liveFrom}::timestamptz
-           AND v.ts_event <  ${window.endIso}::timestamptz
-           AND v.ts_event >= ${floorTs}
-        UNION ALL${archivedArm}
-      )`
-    : sql`(
-        SELECT v.teammate_id, v.model, v.usage_provenance, v.model_gap_reason, v.tokens, v.cost_usd, v.ts_event
-          FROM ${LANE} v
-         WHERE v.teammate_id = ${teammateId}::uuid
-           AND v.ts_event >= ${floorTs}
-        UNION ALL${archivedArm}
-      )`
+  const mixSource = teammateRowsSql(teammateId, window, gate)
   const rows = await db.execute<{
     model: string | null
     usage_provenance: string | null
@@ -1980,10 +1782,8 @@ export async function completeTeammateModelMix(
     SELECT u.model, u.usage_provenance, u.model_gap_reason AS gap_reason,
            COALESCE(SUM(u.tokens), 0)::text AS tokens,
            COALESCE(SUM(u.cost_usd), 0)::text AS cost_usd
-      FROM ${mixSource} u
-     WHERE u.teammate_id = ${teammateId}::uuid
-       -- On the BOUNDS, not the gate: see completeProjectSpend above.
-       AND ${mb ? sql`TRUE` : windowPredicate(window)}
+      FROM ${mixSource.rows} u
+     WHERE ${mixSource.where}
      GROUP BY u.model, u.usage_provenance, u.model_gap_reason
   `)
   // Fold by driver key (the engine/drivers.ts model-axis idiom): a named model
@@ -2450,3 +2250,4 @@ export async function completeCostCentreProjectResidual(
 
   return byCc.get(costOwningUnitId) ?? zeroCostCentreResidual()
 }
+

@@ -363,6 +363,8 @@ export function buildCopilotOtlpPayload(logRecords, instanceId, projectCodeHash,
   const resourceAttrs = [KV('tokenscope.instance_id', instanceId), KV('tool', 'copilot-cli')]
   if (projectCodeHash) resourceAttrs.push(KV('project.code_hash', projectCodeHash))
   if (opts.activity) resourceAttrs.push(KV('tokenscope.activity', opts.activity))
+  if (opts.repoFingerprint) resourceAttrs.push(KV('repo.fingerprint', opts.repoFingerprint))
+  if (opts.launchCodeHash) resourceAttrs.push(KV('tokenscope.launch_code_hash', opts.launchCodeHash))
   const githubOrg = opts.githubOrg
   if (githubOrg) {
     resourceAttrs.push(KV('github.org', githubOrg))

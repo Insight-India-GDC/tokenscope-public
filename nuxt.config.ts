@@ -33,8 +33,12 @@ const MACHINE_ONLY_ROUTES = [
   // why(invariant): the project page names the setup answer (`useFetch<T>`) and ignores the budget-end answer, so leaving the table costs no type.
   /^\/api\/v1\/me\/projects\/:code\/setup$/,
   /^\/api\/v1\/projects\/:id\/budget-end-ack$/,
+  // why(invariant): the Manage card's Repositories section names its answer type (`$fetch<T>`) for the list, the bind and the remove, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/projects\/:id\/repositories(\/:bindingId)?$/,
   // why(invariant): the day panel names its answer type (`$fetch<UsageDayResponse>`), so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/me\/usage\/day$/,
+  // why(invariant): the rate card lines panel names its answer type (`$fetch<RateCardLinesResponse>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/rate-cards\/:id\/lines$/,
   // The reporting-lines routes (issue 710): the one card that calls them takes its endpoint as a
   // string prop, names its answer type (`useLazyFetch<T>`, `$fetch<T>`) and sends a PUT whose answer
   // is unused, so leaving the table costs no type. Added when they took the table past the limit.
@@ -47,8 +51,18 @@ const MACHINE_ONLY_ROUTES = [
   /^\/api\/v1\/admin\/system-clients(\/|$)/,
   // why(invariant): the Workers page names its answer type for both retention routes, so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/admin\/provider-retention(\/check)?$/,
+  // why(invariant): the Classification page, the admin banner and Home's repo and Copilot offers name their answer type (`useLazyFetch<T>`, `$fetch<T>`) or ignore the answer, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/classification(\/|$)/,
+  /^\/api\/v1\/me\/(copilot-default-project|repo-groups\/bind)$/,
   // why(invariant): the activity-tags page names its answer type for both guidance routes (`useLazyFetch<T>`, `$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/admin\/activity-types\/guidance$/,
+  // why(invariant): the use-case card ignores both answers and the project page names the work-item answers (`useFetch<T>`, `$fetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/admin\/activity-types\/:id\/use-cases(\/:useCaseId)?$/,
+  /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/work-items(\/item)?$/,
+  // why(invariant): the FinOps pages name their answer type (`useFetch<T>`) and the export is only a download link, so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/finops\//,
+  // why(invariant): My usage's campaign card names its answer type (`useFetch<MyCampaignsBody>`), so leaving the table costs no type and keeps it under the TS2589 limit.
+  /^\/api\/v1\/me\/campaigns$/,
   // why(invariant): the Agent 365 views' Microsoft, outlook and trust callers name their answer type (`$fetch<T>`, `useFetch<T>`, `useM365<T>`), so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/m365\/limits\/units\/:ccId\/people$/,
   /^\/api\/v1\/m365\/microsoft(\/|$)/,
@@ -59,7 +73,7 @@ const MACHINE_ONLY_ROUTES = [
   /^\/api\/v1\/(me\/projects|reports\/project)\/:code\/agents$/,
   // why(invariant): the everyday-users routes are each called with a named answer type (`useFetch<T>`, `$fetch<T>`, `useMyAssignmentsRead<T>`) or an unused answer, so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/me\/(recap(\/dismiss)?|assignments)$/,
-  /^\/api\/v1\/me\/projects\/:code\/(close-out(\/export)?|statement(\/export)?|team\/ask)$/,
+  /^\/api\/v1\/me\/projects\/:code\/(close-out(\/export)?|statement(\/export)?|team\/ask|assignments)$/,
   // why(invariant): the project statement (useFetch<ProjectCloseOutResponse>, its export by URL) and the suggested budget ($fetch<T>) name their answer type, so leaving the table costs no type and keeps it under the TS2589 limit.
   /^\/api\/v1\/pickers\/suggested-budget$/,
   // why(invariant): the rate card preview, cost of pursuit and finance report callers name their answer type (`$fetch<T>`, `useFetch<T>`), so leaving the table costs no type and keeps it under the TS2589 limit; a PUT or PATCH route under a prefix with a GET-only route stays in, or its call is typed against that route's methods.
@@ -135,7 +149,8 @@ export default defineNuxtConfig({
   },
 
   devServer: {
-    host: '0.0.0.0',
+    // why(security): an exposed dev server is the attack path of Vite advisory GHSA-p4f5-76q4-ffq7 (CVE-2026-140097); listen on loopback unless TOKENSCOPE_DEV_HOST opts in
+    host: process.env.TOKENSCOPE_DEV_HOST || '127.0.0.1',
     port: 3450,
   },
 

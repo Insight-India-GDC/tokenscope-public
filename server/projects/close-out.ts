@@ -6,12 +6,11 @@ import { findProjectForAdmin, requireProjectMembership, type MemberProject } fro
 import {
   ONE_PROJECT_PAGE,
   completeOneProjectSpend,
-  completeProjectModelMix,
   completeProjectPeople,
-  completeProjectSpendByActivity,
   type SpendWindow,
 } from '../usage/complete-spend'
 import { resolveProjectOwnGate } from '../usage/rollup-gate'
+import { archivedThroughOnce, spendByActivity, spendModelMix, toKindRows, toModelRows, type SpendQuery } from '../usage/spend'
 import { fetchUntaggedPressure } from '../usage/project-detail'
 import { timePhase } from '../observability/request-timing'
 import { loadProjectOutlook, type OutlookClock } from './outlook-load'
@@ -64,7 +63,7 @@ export async function requireCloseOutProject(tx: Reads, session: Pick<Session, '
   return project
 }
 
-// why(invariant): the only session-level rows are attribution_record's Claude Code and Copilot rows tagged to the project; the resolved spend (defaults, assignments, provider days, Microsoft 365) is day-grain with no session to count, so the figure is labelled for what it counts and leaves out sessions the quarantine holds back.
+// why(invariant): the only session-level rows are attribution_record's rows of every tool tagged to the project; the resolved spend (defaults, assignments, provider days, Microsoft 365) is day-grain with no session to count, so the figure is labelled for what it counts and leaves out sessions the quarantine holds back.
 async function countSessions(tx: Reads, projectId: string, window: SpendWindow): Promise<number> {
   const [row] = [
     ...(await tx.execute<{ n: string }>(sql`
@@ -108,10 +107,11 @@ async function statementOver(tx: Reads, project: MemberProject, clock: OutlookCl
   const window: SpendWindow = { startIso: `${from}T00:00:00.000Z`, endIso: `${shiftUtcDay(to, 1)}T00:00:00.000Z` }
   const own = await timePhase('mco-gate', () => resolveProjectOwnGate(tx, clock.now, project.id, [window.startIso]))
   const page = { ...ONE_PROJECT_PAGE, own }
+  const spendQuery: SpendQuery = { scope: { projectIds: [project.id], read: page }, window, clock, archivedThrough: archivedThroughOnce(tx) }
   const [spend, kinds, models, people, untagged, sessions] = await Promise.all([
     timePhase('mco-spend', () => completeOneProjectSpend(tx, project.id, window, page)),
-    timePhase('mco-kinds', () => completeProjectSpendByActivity(tx, project.id, window, page)),
-    timePhase('mco-models', () => completeProjectModelMix(tx, project.id, window, page)),
+    timePhase('mco-kinds', async () => toKindRows((await spendByActivity(tx, spendQuery)).rows)),
+    timePhase('mco-models', async () => toModelRows((await spendModelMix(tx, spendQuery)).rows)),
     timePhase('mco-people', () => completeProjectPeople(tx, project.id, window, page)),
     timePhase('mco-untagged', () => fetchUntaggedPressure(tx, project.id, window)),
     timePhase('mco-sessions', () => countSessions(tx, project.id, window)),
@@ -181,7 +181,7 @@ export function closeOutCsv(c: ProjectCloseOutResponse): string {
     ...(c.spend.dollars_incomplete ? [line(['summary', c.spend.dollars_incomplete, '', '', '', '', ''])] : []),
     line(['summary', 'People with their own usage', '', '', '', '', c.people.contributors]),
     line(['summary', 'People whose usage an assignment placed', '', '', '', '', c.people.assigned_people]),
-    line(['summary', 'Claude Code and Copilot sessions tagged to the project', '', '', '', '', c.people.sessions]),
+    line(['summary', 'Sessions tagged to the project, all tools', '', '', '', '', c.people.sessions]),
     line(['untagged', 'Members session usage in these dates on no project (not provider-reported days or Microsoft 365)', '', c.untagged.cost_usd, c.untagged.tokens, '', c.untagged.conversations]),
     ...c.by_kind.map((k) => line(['kind', k.label, '', k.cost_usd, k.tokens, '', ''])),
     ...c.by_model.map((m) => line(['model', modelDisplay(m.label).label, '', m.cost_usd, m.tokens, '', '', modelIdCell(m)])),

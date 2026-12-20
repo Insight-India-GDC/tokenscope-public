@@ -13,9 +13,10 @@ export interface BudgetEndRenewal {
 
 export interface BudgetEndAlert {
   last_budget_day: string
-  project_last_day: string
+  project_last_day: string | null
   days_left: number
-  renewal: BudgetEndRenewal
+  // why(invariant): null when there is nothing to renew (a $0 budget): the alert still shows, so the Inbox item it mirrors can be cleared with "It is meant to end".
+  renewal: BudgetEndRenewal | null
 }
 
 export interface ProjectSetupResponse {

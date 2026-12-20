@@ -1,5 +1,5 @@
 {
-  "description": "Zero-touch repo tagging + proactive emission-health warning: on session start, reconcile the repo-local tag from the current global enrolment (so the next launch is tagged) and run the real emit path, surfacing a visible warning if telemetry is not emitting.",
+  "description": "Zero-touch repo tagging + proactive emission-health warning: on session start, reconcile the repo-local tag from the current global enrolment (so the next launch is tagged) and run the real emit path, surfacing a visible warning if telemetry is not emitting. Opt-in work detection (PostToolUse) sets what the work is from git metadata and command names, with no model; a SessionEnd step labels a read-only session Review and re-sends any stretch that was not delivered.",
   "hooks": {
     "SessionStart": [
       {
@@ -8,6 +8,41 @@
             "type": "command",
             "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/session-start.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
             "timeout": 10
+          }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "Bash|Edit|Write|MultiEdit|NotebookEdit",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "PostToolUseFailure": [
+      {
+        "matcher": "Bash",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-detect-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "timeout": 8
+          }
+        ]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node \"${CLAUDE_PLUGIN_ROOT}/hooks/work-end-hook.mjs\"; LASTEXITCODE=$?; exit $(( $LASTEXITCODE * !!($LASTEXITCODE - 127) ))",
+            "timeout": 5
           }
         ]
       }

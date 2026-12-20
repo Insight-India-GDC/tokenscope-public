@@ -13,6 +13,7 @@ export type FlowState =
       src: Array<{ p: string | null; u: string; c: string }>
     }
   | { k: 'request'; t: 'tag_session' | 'request_project'; idem: string }
+  | { k: 'reclass'; ok: string[]; no: string[]; ask: Array<{ i: number; d: string }>; n?: number }
 
 export const REQUEST_STATE_TTL_SECONDS = 600
 const KEY_PURPOSE = 'tokenscope.mcp.request-state.v1'

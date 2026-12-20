@@ -3,6 +3,8 @@ import { resilientFetch } from '../utils/resilient-fetch'
 import { classifyProbeError } from '../utils/redact-probe-error'
 import { canonicaliseEmail } from '../../shared/identity/email'
 import { ACTIVITY_LABEL_MAX, NO_CONTROL_CHARS_RE as DISPLAY_TEXT_RE } from '../../shared/schemas/display-text'
+import { CODEX_THREAD_QUERY_SOURCE, CodexCostSourceSchema } from '../../shared/usage/openai-surface'
+import { CODEX_LATE_ARRIVAL_HOURS, codexPreviousObservation } from '../usage/codex-thread-interval'
 
 // why(security): instance ids are interpolated into KQL string literals; hex and dashes only, so no quote or backslash can break out.
 const SESSION_ID_RE = /^[0-9a-f-]{36}$/i
@@ -40,11 +42,22 @@ const UsageRecordSchema = z.object({
   sourceRunId: z.string().optional(),
   organizationId: z.string().optional(),
   emittingOrgId: z.string().optional(),
+  openaiWorkspaceHash: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  codexUsdMicros: z.number().int().nonnegative().max(99_999_999_999_999).optional(),
+  codexCostSource: CodexCostSourceSchema.optional(),
+  codexPricingHeld: z.literal(true).optional(),
+  codexPreviousObservedAt: z.string().optional(),
+  codexCreditMicros: z.number().int().nonnegative().optional(),
+  codexAccountClass: z.literal('personal').optional(),
+  codexIngestedAt: z.string().optional(),
   projectCodeHash: z.string().optional(),
+  repoFingerprint: z.string().optional(),
+  launchCodeHash: z.string().optional(),
   activity: z.string().optional(),
   claudeSessionId: z.string().optional(),
   // why(security): a backfilled record is advisory and never reconciled; dedup is not authenticity.
   backfill: z.boolean().optional(),
+  imported: z.boolean().optional(),
   nanoAiu: z.number().optional(),
   // why(provider): Claude's query_source is its own token (repl_main_thread, agent:custom), not 'main'; classify with shared/usage/query-source.ts, never by equality.
   querySource: z.string().optional(),
@@ -180,6 +193,7 @@ export interface TelemetryReader {
     sinceTsEvent?: Date,
     counters?: ParseCounters,
     window?: EventWindow,
+    codexLateArrivals?: boolean,
   ): Promise<UsageRecord[]>
   getSignalUsage?(
     sessionId: string,
@@ -229,6 +243,7 @@ export class LocalCollectorReader implements TelemetryReader {
     sinceTsEvent?: Date,
     _counters?: ParseCounters,
     window?: EventWindow,
+    codexLateArrivals = false,
   ): Promise<UsageRecord[]> {
     assertSafeSessionId(sessionId)
     const res = await resilientFetch(
@@ -240,7 +255,12 @@ export class LocalCollectorReader implements TelemetryReader {
     const usage = SessionUsage.parse(await res.json()).usage.filter((u) => inEventWindow(u.tsEvent, window))
     if (!sinceTsEvent) return usage
     const cutoff = sinceTsEvent.getTime() - WATERMARK_LOOKBACK_MS
-    return usage.filter((u) => new Date(u.tsEvent).getTime() > cutoff)
+    const recentArrival = Date.now() - CODEX_LATE_ARRIVAL_HOURS * 3_600_000
+    return usage.filter((u) =>
+      Date.parse(u.tsEvent) > cutoff ||
+      (codexLateArrivals && u.querySource === CODEX_THREAD_QUERY_SOURCE &&
+        Date.parse(u.codexIngestedAt ?? '') > recentArrival),
+    )
   }
 
   async getSignalUsage(_sessionId: string, _sinceTsEvent?: Date): Promise<SignalRecord[]> {
@@ -288,6 +308,8 @@ export const KQL_PROJECTED_COLUMNS = {
   SourceRunId: '_req',
   OrganizationId: '_org',
   ProjectCodeHash: '_proj',
+  RepoFingerprint: '_repofp',
+  LaunchCodeHash: '_launch',
   Activity: '_act',
   ClaudeSessionId: '_csid',
   Backfill: '_backfill',
@@ -295,6 +317,12 @@ export const KQL_PROJECTED_COLUMNS = {
   QuerySource: '_qsrc',
   LawCostUsd: '_law_cost',
   UserEmail: '_uemail',
+  OpenAiWorkspaceHash: '_openai_workspace',
+  CodexUsdMicros: '_codex_usd',
+  CodexCostSource: '_codex_cost_source',
+  CodexPreviousObservedAt: '_codex_previous',
+  CodexCreditMicros: '_codex_credit',
+  CodexAccountClass: '_codex_account',
 } as const
 
 const KQL_PROJECTION = Object.keys(KQL_PROJECTED_COLUMNS)
@@ -305,13 +333,21 @@ function kqlFinalProjectClause(): string {
     .join(', ')
 }
 
-export function buildSessionUsageKql(sessionId: string, sinceTsEvent?: Date, window?: EventWindow): string {
+export function buildSessionUsageKql(
+  sessionId: string,
+  sinceTsEvent?: Date,
+  window?: EventWindow,
+  codexLateArrivals = false,
+): string {
   // why(security): self-guard the interpolated id; the builder is exported, so a future caller must not reopen the KQL injection hole.
   assertSafeSessionId(sessionId)
+  const lateClause = codexLateArrivals
+    ? ` or (tostring(Attributes['query_source']) == '${CODEX_THREAD_QUERY_SOURCE}' and ingestion_time() > ago(${CODEX_LATE_ARRIVAL_HOURS}h))`
+    : ''
   const sinceClause = sinceTsEvent
     ? `| where TimeGenerated > datetime(${new Date(
         sinceTsEvent.getTime() - WATERMARK_LOOKBACK_MS,
-      ).toISOString()})`
+      ).toISOString()})${lateClause}`
     : ''
   return `
     OTelLogs
@@ -323,6 +359,8 @@ export function buildSessionUsageKql(sessionId: string, sinceTsEvent?: Date, win
              _req = tostring(Attributes['request_id']),
              _org = tostring(Attributes['organization.id']),
              _proj = tostring(ResourceAttributes['project.code_hash']),
+             _repofp = tostring(ResourceAttributes['repo.fingerprint']),
+             _launch = tostring(ResourceAttributes['tokenscope.launch_code_hash']),
              _act = tostring(ResourceAttributes['tokenscope.activity']),
              _csid = tostring(Attributes['session.id']),
              _backfill = tostring(ResourceAttributes['tokenscope.backfill']),
@@ -333,15 +371,26 @@ export function buildSessionUsageKql(sessionId: string, sinceTsEvent?: Date, win
              // yields '' here, which the parser reads as "no address" and the
              // joiner stamps billing_lane='unknown' (== today's behaviour).
              _uemail = tostring(Attributes['user.email']),
+             _openai_workspace = tostring(Attributes['tokenscope.openai_workspace_hash']),
+             _codex_usd = tostring(Attributes['tokenscope.codex.usd_micros']),
+             _codex_cost_source = tostring(Attributes['tokenscope.codex.cost_source']),
+             _codex_previous = tostring(Attributes['tokenscope.codex.previous_observed_at']),
+             _codex_credit = tostring(Attributes['tokenscope.codex.credit_micros']),
+             _codex_account = tostring(Attributes['tokenscope.codex.account_class']),
              _ts = TimeGenerated
-    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail,
+    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail, _openai_workspace,
+              _codex_usd, _codex_cost_source, _codex_previous, _codex_credit, _codex_account,
               _input = tolong(Attributes['input_tokens']),
               _output = tolong(Attributes['output_tokens']),
               _cread = tolong(Attributes['cache_read_tokens']),
               _ccreate = tolong(Attributes['cache_creation_tokens'])
     | mv-expand TokenType = dynamic(['input','output','cache-read','cache-write']) to typeof(string),
                 Tokens = pack_array(_input, _output, _cread, _ccreate) to typeof(long)
-    | where Tokens > 0
+    | where Tokens > 0 or (_qsrc == '${CODEX_THREAD_QUERY_SOURCE}' and TokenType == 'output'
+        and coalesce(_input, 0) == 0 and coalesce(_output, 0) == 0
+        and coalesce(_cread, 0) == 0 and coalesce(_ccreate, 0) == 0
+        and (isnotempty(_codex_usd) or isnotempty(_codex_credit)))
+    | extend Tokens = coalesce(Tokens, 0)
     | project ${kqlFinalProjectClause()}
   `.trim()
 }
@@ -382,6 +431,8 @@ export function buildSessionUsageKqlGenAI(sessionId: string, sinceTsEvent?: Date
              _req = tostring(Attributes['gen_ai.response.id']),
              _org = '',
              _proj = tostring(ResourceAttributes['project.code_hash']),
+             _repofp = tostring(ResourceAttributes['repo.fingerprint']),
+             _launch = tostring(ResourceAttributes['tokenscope.launch_code_hash']),
              _act = tostring(ResourceAttributes['tokenscope.activity']),
              _csid = tostring(Attributes['gen_ai.conversation.id']),
              _backfill = '',
@@ -389,9 +440,11 @@ export function buildSessionUsageKqlGenAI(sessionId: string, sinceTsEvent?: Date
              _qsrc = '',
              _law_cost = todouble(''),
              _uemail = '',
+             _openai_workspace = '',
              _ts = TimeGenerated,
              ${tokenExtracts}
-    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail, ${tokenArray}
+    | project _sid = tostring(ResourceAttributes['tokenscope.instance_id']), _model, _req, _org, _proj, _repofp, _launch, _act, _csid, _backfill, _ts, _nano_aiu, _qsrc, _law_cost, _uemail, _openai_workspace,
+              _codex_usd = '', _codex_cost_source = '', _codex_previous = '', _codex_credit = '', _codex_account = '', ${tokenArray}
     | mv-expand TokenType = dynamic([${tokenTypes}]) to typeof(string),
                 Tokens = pack_array(${tokenArray}) to typeof(long)
     | where Tokens > 0
@@ -425,9 +478,9 @@ export function boundActivityLabel(raw: string): string | null {
   return label
 }
 
-const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
+export const SAFE_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_-]*$/
 
-const NO_CONTROL_CHARS_RE = /^[\P{Cc}\x80-\x9F]*$/u
+export const NO_CONTROL_CHARS_RE = /^[\P{Cc}\x80-\x9F]*$/u
 
 function boundIdentifier(raw: string, maxLen: number, charset: RegExp): string | null {
   if (raw.length > maxLen) return null
@@ -482,19 +535,28 @@ export function parseLogAnalyticsRows(
   const iTs = idx('TsEvent')
   const iRun = idx('SourceRunId')
   const iOrg = idx('OrganizationId')
+  const iOpenAiWorkspaceHash = idx('OpenAiWorkspaceHash')
   const iProj = idx('ProjectCodeHash')
+  const iRepoFp = idx('RepoFingerprint')
+  const iLaunch = idx('LaunchCodeHash')
   const iAct = idx('Activity')
   const iCsid = idx('ClaudeSessionId')
   const iBackfill = idx('Backfill')
   const iNanoAiu = idx('NanoAiu')
   const iQuerySource = idx('QuerySource')
+  const iCodexUsd = idx('CodexUsdMicros')
+  const iCodexCostSource = idx('CodexCostSource')
+  const iCodexPrevious = idx('CodexPreviousObservedAt')
+  const iCodexCredit = idx('CodexCreditMicros')
+  const iCodexAccount = idx('CodexAccountClass')
   const iLawCost = idx('LawCostUsd')
   const iUserEmail = idx('UserEmail')
   const out: UsageRecord[] = []
   for (const row of rows) {
     const tokenType = iType >= 0 ? String(row[iType] ?? '') : ''
     const tokens = iTokens >= 0 ? Number(row[iTokens] ?? 0) : 0
-    if (!tokenType || !Number.isFinite(tokens) || tokens <= 0) continue
+    const isThread = row[iQuerySource] === CODEX_THREAD_QUERY_SOURCE
+    if (!tokenType || !Number.isFinite(tokens) || tokens < 0 || (!isThread && tokens === 0)) continue
     const tsRaw = iTs >= 0 ? row[iTs] : null
     let tsEvent: string
     if (tsRaw instanceof Date && Number.isFinite(tsRaw.getTime())) {
@@ -525,6 +587,9 @@ export function parseLogAnalyticsRows(
     }
     // why(provider): organizationId stays unbounded because it picks the reconciliation lane; bounding it would silently move a record's lane.
     const org = iOrg >= 0 ? row[iOrg] : null
+    const openAiWorkspaceHash = iOpenAiWorkspaceHash >= 0 ? row[iOpenAiWorkspaceHash] : null
+    if (typeof openAiWorkspaceHash === 'string' && /^[a-f0-9]{64}$/.test(openAiWorkspaceHash))
+      rec.openaiWorkspaceHash = openAiWorkspaceHash
     if (org != null && String(org)) {
       rec.organizationId = String(org)
       const bounded = boundIdentifier(String(org), MAX_ORGANIZATION_ID_LENGTH, NO_CONTROL_CHARS_RE)
@@ -536,6 +601,14 @@ export function parseLogAnalyticsRows(
       const bounded = boundIdentifier(String(proj), MAX_PROJECT_CODE_HASH_LENGTH, NO_CONTROL_CHARS_RE)
       if (bounded !== null) rec.projectCodeHash = bounded
       else if (counters) counters.rejectedProjectCodeHash += 1
+    }
+    // why(security): a fingerprint is only ever compared for equality, so anything that is not 64 lower-case hex is dropped, not stored.
+    const repoFp = iRepoFp >= 0 ? row[iRepoFp] : null
+    if (repoFp != null && /^[0-9a-f]{64}$/.test(String(repoFp))) rec.repoFingerprint = String(repoFp)
+    const launch = iLaunch >= 0 ? row[iLaunch] : null
+    if (launch != null && String(launch)) {
+      const bounded = boundIdentifier(String(launch), MAX_PROJECT_CODE_HASH_LENGTH, NO_CONTROL_CHARS_RE)
+      if (bounded !== null) rec.launchCodeHash = bounded
     }
     const act = iAct >= 0 ? row[iAct] : null
     if (act != null && String(act)) {
@@ -560,6 +633,24 @@ export function parseLogAnalyticsRows(
     }
     const qsrc = iQuerySource >= 0 ? row[iQuerySource] : null
     if (qsrc != null && String(qsrc)) rec.querySource = String(qsrc)
+    if (isThread) {
+      if (!rec.claudeSessionId || !rec.sourceRunId || !Number.isSafeInteger(tokens)) continue
+      const previous = codexPreviousObservation(row[iCodexPrevious], tsEvent)
+      if (previous) {
+        rec.codexPreviousObservedAt = previous
+        const usd = codexWireMicros(row[iCodexUsd], 99_999_999_999_999)
+        const source = CodexCostSourceSchema.safeParse(row[iCodexCostSource])
+        if (usd !== undefined && source.success) {
+          rec.codexUsdMicros = usd
+          rec.codexCostSource = source.data
+        }
+        if (usd === undefined && row[iCodexCostSource] === 'overlap-held') rec.codexPricingHeld = true
+        const credit = codexWireMicros(row[iCodexCredit], Number.MAX_SAFE_INTEGER)
+        if (credit !== undefined) rec.codexCreditMicros = credit
+      }
+      if (row[iCodexAccount] === 'personal' && !rec.openaiWorkspaceHash) rec.codexAccountClass = 'personal'
+      if (tokens === 0 && (tokenType !== 'output' || (rec.codexUsdMicros === undefined && rec.codexCreditMicros === undefined))) continue
+    }
     const lawCost = iLawCost >= 0 ? row[iLawCost] : null
     if (lawCost != null && lawCost !== '' && Number.isFinite(Number(lawCost))) {
       rec.lawCostUsd = Number(lawCost)
@@ -577,6 +668,12 @@ export function parseLogAnalyticsRows(
     out.push(rec)
   }
   return out
+}
+
+function codexWireMicros(value: unknown, limit: number): number | undefined {
+  if (typeof value !== 'number' && (typeof value !== 'string' || !/^\d{1,16}$/.test(value))) return
+  const micros = Number(value)
+  if (Number.isSafeInteger(micros) && micros >= 0 && micros <= limit) return micros
 }
 
 export function buildSignalUsageKql(sessionId: string, sinceTsEvent?: Date, window?: EventWindow): string {
@@ -873,6 +970,7 @@ export class LogAnalyticsReader implements TelemetryReader {
     sinceTsEvent?: Date,
     callerCounters?: ParseCounters,
     window?: EventWindow,
+    codexLateArrivals = false,
   ): Promise<UsageRecord[]> {
     assertSafeSessionId(sessionId)
     const { client, LogsQueryResultStatus, Durations } = await this.getClient()
@@ -884,7 +982,7 @@ export class LogAnalyticsReader implements TelemetryReader {
     }
     const result = await client.queryWorkspace(
       this.workspaceId,
-      buildSessionUsageKql(sessionId, sinceTsEvent, window),
+      buildSessionUsageKql(sessionId, sinceTsEvent, window, codexLateArrivals),
       queryTimespan(lookbackDays, Durations, window),
       queryOptions(window),
     )

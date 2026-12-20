@@ -18,6 +18,7 @@ import {
   type MyAiProjectRow,
   type MyAiToolSpend,
 } from '../../../../shared/usage/me-ai-budget'
+import { CODEX_TOOL, codexLowerBoundUsd } from '../../../../shared/usage/openai-surface'
 
 const Query = z.object({
   month: z.string().regex(MONTH_REGEX).optional(),
@@ -61,15 +62,16 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
       ? monthSpend
       : await myToolProjectSpend(tx, teammateId, rangeWindow, gates[1] ?? null, { withM365 })
 
-    const toolTotals = new Map<AiToolClass, { usd: number; credits: number; unpriced: number }>()
+    const toolTotals = new Map<AiToolClass, { usd: number; credits: number; unpriced: number; unpricedTokens: number }>()
     for (const r of monthSpend) {
-      const t = toolTotals.get(r.tool) ?? { usd: 0, credits: 0, unpriced: 0 }
+      const t = toolTotals.get(r.tool) ?? { usd: 0, credits: 0, unpriced: 0, unpricedTokens: 0 }
       t.usd += r.usd
       t.credits += r.credits
       t.unpriced += r.unpricedCredits
+      t.unpricedTokens += r.unpricedTokens
       toolTotals.set(r.tool, t)
     }
-    const projects = new Map<string, MyAiProjectRow & { sum: number }>()
+    const projects = new Map<string, MyAiProjectRow & { sum: number; lowerBound: boolean }>()
     for (const r of rangeSpend) {
       const key = r.projectId ?? ''
       const row = projects.get(key) ?? {
@@ -79,9 +81,18 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
         total_usd: '0.00',
         by_tool: [],
         sum: 0,
+        lowerBound: false,
       }
+      const unpriced = r.tool === CODEX_TOOL && r.unpricedTokens > 0
+      // why(invariant): the row's total is the raw known spend, floored once at the end when any of it is a lower bound (rounding each part first could claim a cent more than is known).
+      const usd = unpriced ? codexLowerBoundUsd(r.usd) : r.usd
       row.sum += r.usd
-      row.by_tool.push({ tool: r.tool, usd: r.usd.toFixed(2) })
+      if (unpriced) row.lowerBound = true
+      row.by_tool.push({
+        tool: r.tool,
+        usd: usd.toFixed(2),
+        ...(r.tool === CODEX_TOOL ? { unpriced } : {}),
+      })
       projects.set(key, row)
     }
     const monthStr = currentMonth
@@ -107,27 +118,32 @@ export default defineEventHandler(async (event): Promise<MyAiBudgetBody> => {
     const tools: MyAiToolSpend[] = []
     for (const tool of AI_TOOL_CLASSES) {
       const t = toolTotals.get(tool)
-      if (!t || (t.usd <= 0 && t.credits <= 0)) continue
+      const codexUnpriced = tool === CODEX_TOOL && (t?.unpricedTokens ?? 0) > 0
+      if (!t || (t.usd <= 0 && t.credits <= 0 && !codexUnpriced)) continue
       tools.push({
         tool,
-        spend_usd: t.usd.toFixed(2),
+        spend_usd: (codexUnpriced ? codexLowerBoundUsd(t.usd) : t.usd).toFixed(2),
         ...(tool === 'm365-copilot' ? { credits: String(Math.round(t.credits)) } : {}),
         ...(tool === 'm365-copilot' ? { unpriced: t.unpriced > 0 } : {}),
+        ...(tool === CODEX_TOOL ? { unpriced: codexUnpriced } : {}),
         ...(tool === 'm365-copilot' && t.unpriced > 0 ? { unpriced_credits: String(Math.round(t.unpriced)) } : {}),
         ...(tool === 'github-copilot' ? { included_usd: copilotIncludedUsd != null && copilotIncludedUsd > 0 ? copilotIncludedUsd.toFixed(2) : null } : {}),
       })
     }
 
     const rows = [...projects.values()]
-      .filter((p) => p.sum > 0)
+      .filter((p) => p.sum > 0 || p.by_tool.some((b) => b.unpriced === true))
       .sort((a, b) => b.sum - a.sum || (a.code ?? '').localeCompare(b.code ?? ''))
-      .map(({ sum, ...p }) => ({ ...p, total_usd: sum.toFixed(2) }))
+      .map(({ sum, lowerBound, ...p }) => ({ ...p, total_usd: (lowerBound ? codexLowerBoundUsd(sum) : sum).toFixed(2) }))
 
     return {
       month: monthStr,
       today: nowIso.slice(0, 10),
       tools,
-      total_usd: [...toolTotals.values()].reduce((a, t) => a + t.usd, 0).toFixed(2),
+      total_usd: (() => {
+        const known = [...toolTotals.values()].reduce((a, t) => a + t.usd, 0)
+        return ((toolTotals.get(CODEX_TOOL)?.unpricedTokens ?? 0) > 0 ? codexLowerBoundUsd(known) : known).toFixed(2)
+      })(),
       where_it_went: rows,
       window: { from: range.from, to: range.to, is_month: range.isMonth, month: range.monthStr },
     }

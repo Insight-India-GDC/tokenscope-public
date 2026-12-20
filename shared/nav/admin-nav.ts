@@ -117,6 +117,7 @@ export const ADMIN_NAV: AdminNavGroup[] = [
         items: [
           { label: 'Detection thresholds', to: '/admin/policies/detection-thresholds', access: 'admin', icon: 'pulse', testid: 'detection-thresholds' },
           { label: 'Project lifecycle', to: '/admin/policies/project-lifecycle', access: 'admin', icon: 'folder', testid: 'project-lifecycle' },
+          { label: 'Classification', to: '/admin/policies/classification', access: 'platform', icon: 'sliders', testid: 'classification' },
         ],
       },
       {
@@ -204,6 +205,7 @@ const POLICY_TESTIDS = [
   'directory-exclusions',
   'rate-cards',
   'provider-governance',
+  'classification',
   'client-connection',
   'preview-features',
 ] as const

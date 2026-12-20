@@ -18,6 +18,7 @@ import {
   PROJECT_AXIS_REMAINDER_KEY,
 } from '../../usage/complete-spend'
 import type { UsageWindow } from '../params'
+import { poolRowsOfWindow } from '../../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -56,21 +57,19 @@ function splitUnallocated(
   return rows
 }
 
+// why(invariant): a report window's budget is the budgets of the UTC months it touches added up (poolRowsOfWindow), so a two-month report counts both months, as its spend does.
 export async function fetchProjectBudgets(
   tx: Tx,
   projectIds: string[],
+  range: UsageWindow,
 ): Promise<Map<string, number>> {
   if (projectIds.length === 0) return new Map()
-  const ids = sql`${sql.param(projectIds)}::uuid[]`
   const rows = await tx.execute<{ project_id: string; alloc: string }>(sql`
-    SELECT a.scope_id::text AS project_id, COALESCE(SUM(a.budget_usd), 0)::text AS alloc
-    FROM allocation a
-    WHERE a.scope_type = 'project'
-      AND a.allocation_kind IN ('baseline', 'top-up')
-      AND a.teammate_id IS NULL
-      AND a.effective @> now()
-      AND a.scope_id = ANY(${ids})
-    GROUP BY a.scope_id`)
+    SELECT p.id::text AS project_id, COALESCE(SUM(c.budget_usd), 0)::text AS alloc
+    FROM project p
+    CROSS JOIN LATERAL (${poolRowsOfWindow(sql`p.id`, range)}) c
+    WHERE p.id = ANY(${sql.param(projectIds)}::uuid[])
+    GROUP BY p.id`)
   return new Map([...rows].map((r) => [r.project_id, Number(r.alloc)]))
 }
 
@@ -141,6 +140,7 @@ export async function fetchBudgetAxis(
   const budgets = await fetchProjectBudgets(
     tx,
     projects.map((p) => p.key),
+    range,
   )
   for (const p of projects) p.budgetUsd = budgets.get(p.key) ?? null
   const facts = await fetchProjectFacts(

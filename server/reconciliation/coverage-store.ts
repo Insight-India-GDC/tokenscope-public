@@ -144,17 +144,29 @@ export async function loadPersistedEnterpriseCoverage(
   }
 }
 
+// why(perf): one read, not two more per enterprise in turn; every page with the coverage line waits on its slowest phase, and each extra wave queues behind the page's heaviest reads.
 export async function loadAllPersistedCoverage(
   db: Db,
   opts: { now?: Date } = {},
 ): Promise<PersistedEnterpriseCoverage[]> {
   const now = opts.now ?? new Date()
-  const entRows = await db.execute<{ id: string }>(sql`
-    SELECT id::text AS id FROM provider_enterprise WHERE provider = 'github' ORDER BY display_name, id
+  const rows = await db.execute<{ id: string; census: CensusRow | null; orgs: OrgRow[] | null }>(sql`
+    SELECT e.id::text AS id,
+      (SELECT to_jsonb(c) FROM (
+         SELECT provider_enterprise_id::text AS provider_enterprise_id, available, capped, unavailable_reason,
+                org_count, observed_at::text AS observed_at, expires_at::text AS expires_at
+         FROM provider_enterprise_coverage_census WHERE provider_enterprise_id = e.id LIMIT 1) c) AS census,
+      (SELECT jsonb_agg(to_jsonb(o) ORDER BY o.org_login) FROM (
+         SELECT provider_enterprise_id::text AS provider_enterprise_id, org_login, state,
+                provider_org_id::text AS provider_org_id, observed_at::text AS observed_at, expires_at::text AS expires_at
+         FROM provider_org_coverage WHERE provider_enterprise_id = e.id) o) AS orgs
+    FROM provider_enterprise e
+    WHERE e.provider = 'github'
+    ORDER BY e.display_name, e.id
   `)
-  const out: PersistedEnterpriseCoverage[] = []
-  for (const r of entRows) {
-    out.push(await loadPersistedEnterpriseCoverage(db, r.id, { now }))
-  }
-  return out
+  return [...rows].map((r) => ({
+    enterpriseId: r.id,
+    census: censusFromRow(r.census ?? undefined, now),
+    orgs: (r.orgs ?? []).map((o) => orgFromRow(o, now)),
+  }))
 }

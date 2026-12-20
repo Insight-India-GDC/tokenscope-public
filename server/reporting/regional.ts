@@ -1,3 +1,4 @@
+import { CODEX_LABEL, CODEX_TOOL } from '../../shared/usage/openai-surface'
 import { sql, type SQL } from 'drizzle-orm'
 import { clampedFinance, clampedUsage, currentPlacementTeammates } from './engine/scope'
 import type { PeoplePageRequest } from './engine/people-page'
@@ -9,7 +10,7 @@ import type { ServerClock } from '../../shared/reports/clock'
 import { fetchUsageWeeklyLanes, fetchDailyMetrics } from './engine/usage-series'
 import { fetchUsageBudgetCoverage } from './engine/usage-coverage'
 import { fetchSpendTrend, fetchActiveTrend, type TrendPoint } from './engine/trend-series'
-import { fetchTierExposure } from './engine/tier-exposure'
+import { codexSourceOf, fetchTierExposure } from './engine/tier-exposure'
 import {
   fetchChargebackTrend,
   fetchChargebackLaneTrend,
@@ -134,7 +135,7 @@ export async function resolveRegionalScope(
 ): Promise<RegionalScope> {
   const isCrossRegion = opts?.crossRegion === true
   const isAdmin = caller.role === 'admin'
-  const isSubtree = caller.role === 'developer' || caller.role === 'manager'
+  const isSubtree = caller.role === 'developer' || caller.role === 'finops' || caller.role === 'manager'
   // why(rbac): an org-wide role without a cross-region grant is bound to its own region, as admin is.
   const isOrgWide = isOrgWideRole(caller.role)
   if (!isCrossRegion && !isAdmin && !isSubtree && !isOrgWide) {
@@ -292,6 +293,7 @@ export async function fetchRegionalPerPerson(
 export interface VendorSplit {
   claudeUsd: number
   copilotUsd: number
+  codexUsd: number
   otherUsd: number
 }
 
@@ -301,7 +303,7 @@ export async function fetchRegionalVendorSplit(
   range: UsageWindow,
 ): Promise<VendorSplit> {
   const [r] = [
-    ...(await tx.execute<{ claude: string; copilot: string; other: string }>(sql`
+    ...(await tx.execute<{ claude: string; copilot: string; codex: string; other: string }>(sql`
       SELECT ${vendorSplitAggregates}
       FROM v_usage_rollup_current u
       WHERE ${scope.usageScope('u.teammate_id')}
@@ -311,6 +313,7 @@ export async function fetchRegionalVendorSplit(
   return {
     claudeUsd: Number(r?.claude ?? 0),
     copilotUsd: Number(r?.copilot ?? 0),
+    codexUsd: Number(r?.codex ?? 0),
     otherUsd: Number(r?.other ?? 0),
   }
 }
@@ -440,6 +443,7 @@ export async function fetchRegionalTierExposure(
     tx,
     clampedFinance(scope.financeScope('region_id', 'cost_owning_unit_id')),
     window,
+    codexSourceOf(clampedUsage(scope.usageScope('u.teammate_id'))),
   )
 }
 
@@ -560,6 +564,8 @@ export async function fetchRegionalProviderSplit(
       ca_users: number
       ms_spend: string
       ms_users: number
+      codex_spend: string
+      codex_users: number
       ot_spend: string
       m365_credits: string | null
       m365_unpriced_credits: string | null
@@ -575,7 +581,9 @@ export async function fetchRegionalProviderSplit(
         COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${COPILOT_AGENT_TOOL})::int AS ca_users,
         COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${M365_COPILOT_TOOL}), 0)::text AS ms_spend,
         COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${M365_COPILOT_TOOL})::int AS ms_users,
-        ${m365Aggregates(sql`u.day`, sql`u.credits`)},
+        ${m365Aggregates(sql`u.day`)},
+        COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${CODEX_TOOL}), 0)::text AS codex_spend,
+        COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${CODEX_TOOL})::int AS codex_users,
         COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR u.tool IS NULL), 0)::text AS ot_spend,
         COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR u.tool IS NULL)::int AS ot_users
       FROM v_usage_rollup_current u
@@ -586,6 +594,9 @@ export async function fetchRegionalProviderSplit(
   return {
     claudeCode: { spendUsd: Number(row?.cc_spend ?? 0), activeUsers: Number(row?.cc_users ?? 0) },
     copilotCli: { spendUsd: Number(row?.cp_spend ?? 0), activeUsers: Number(row?.cp_users ?? 0) },
+    ...(Number(row?.codex_users ?? 0) > 0
+      ? { codex: { spendUsd: Number(row?.codex_spend ?? 0), activeUsers: Number(row?.codex_users ?? 0) } }
+      : {}),
     copilotAgent: { spendUsd: Number(row?.ca_spend ?? 0), activeUsers: Number(row?.ca_users ?? 0) },
     ...(Number(row?.ms_users ?? 0) > 0
       ? {
@@ -727,6 +738,7 @@ const TREND_CSV_LABELS: Record<TrendPoint['key'], string> = {
   'copilot-cli': 'GitHub Copilot',
   'copilot-agent': 'Copilot Coding Agent',
   'm365-copilot': MICROSOFT_LANE_LABEL,
+  [CODEX_TOOL]: CODEX_LABEL,
   other: 'Other',
 }
 

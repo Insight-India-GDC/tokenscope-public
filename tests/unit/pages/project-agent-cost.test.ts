@@ -69,7 +69,7 @@ async function mountPage(data: Payload, agentsLinked = 1) {
   vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
   vi.stubGlobal('useFetch', (url: string | (() => string)) => {
     const u = typeof url === 'function' ? url() : url
-    const key = u.endsWith('/outlook') ? 'outlook' : u.endsWith('/agents') ? 'agents' : u.includes('budget-requests') ? 'requests' : u.startsWith('/api/v1/me/projects/') ? 'project' : 'other'
+    const key = u.endsWith('/outlook') ? 'outlook' : u.endsWith('/agents') ? 'agents' : u.endsWith('/work-items') ? 'workItems' : u.endsWith('/spend-lines') ? 'spendLines' : u.includes('budget-requests') ? 'requests' : u.startsWith('/api/v1/me/projects/') ? 'project' : 'other'
     const data$: Ref<unknown> =
       key === 'project' ? ref(data)
       : key === 'outlook' ? ref({ sentence: 'ok', agents_linked: agentsLinked })

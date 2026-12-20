@@ -79,7 +79,7 @@ describe('resolveProjectCodeHash — F5 cwd .tokenscope derivation (per-project,
 
 describe('parseGithubOrg — org from a remote URL or slug', () => {
   it('parses https remotes', () => {
-    expect(parseGithubOrg('https://github.com/Insight-Services-APAC/a sibling project.git')).toBe('insight-services-apac')
+    expect(parseGithubOrg('https://github.com/Insight-Services-APAC/widgets.git')).toBe('insight-services-apac')
     expect(parseGithubOrg('https://github.com/acme/repo')).toBe('acme')
   })
   it('parses ssh / scp-style remotes', () => {

@@ -1,7 +1,9 @@
 import { BUDGET_TOOL_KEYS, type BudgetToolKey } from '#shared/schemas/ai-budget'
+import { fmtUsd } from '../../composables/useFormat'
 import { AI_BUDGET_VIEWS, type AiBudgetView } from '#shared/alerts/budget-links'
 import type { AiBudgetAudienceKind } from '#shared/auth/report-visibility'
 import type { BudgetStatus, FigureClass } from '#shared/ai-budget/types'
+import { codexLowerBoundUsd } from '#shared/usage/openai-surface'
 
 export interface AiBudgetSelection {
   view: AiBudgetView
@@ -48,6 +50,7 @@ export const TOOL_COLOUR: Record<BudgetToolKey, string> = {
   anthropic: 'var(--lane-claude)',
   github: 'var(--lane-copilot)',
   microsoft: 'var(--lane-m365)',
+  openai: 'var(--lane-openai)',
 }
 
 export const STATUS_WORD: Record<BudgetStatus, string> = {
@@ -75,17 +78,43 @@ export const CLASS_LABEL: Record<FigureClass, string> = {
 
 export const MIN_SETTLED_DAYS = 14
 
-export function noForecastText(reason: string | null, settledDays: number): string {
+// why(provider): a tool with no bill is waiting for one unless no chargeable organisation is connected; then the copy says there is nothing to wait for, in the capability's words.
+export const NOT_BILLED_CELL = 'Not billed'
+export const noBillCell = (notChargeable: string | null | undefined): string => (notChargeable ? NOT_BILLED_CELL : 'No bill yet')
+
+export function noForecastText(reason: string | null, settledDays: number, notChargeable?: string | null): string {
   if (reason === 'fewer-than-14-settled-days') {
     return `No forecast yet: needs ${MIN_SETTLED_DAYS} settled days (${settledDays} so far).`
   }
   if (reason === 'no-settled-days-in-window') return 'No forecast yet: no settled days this year.'
   if (reason === 'year-not-started') return 'No forecast: this year has not started.'
-  if (reason === 'no-bill') return 'No forecast yet: no bill received for this year.'
+  if (reason === 'no-bill') return notChargeable ? `No forecast. ${notChargeable}` : 'No forecast yet: no bill received for this year.'
   return 'No forecast yet.'
 }
 
 export function monthName(key: string): string {
   const names = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']
   return `${names[Number(key.slice(5, 7)) - 1] ?? key} ${key.slice(0, 4)}`
+}
+
+export function codexUsdText(usd: number | null, unpriced: boolean): string {
+  if (usd === null) return 'Unknown'
+  if (!unpriced) return fmtUsd(usd)
+  const floor = codexLowerBoundUsd(usd)
+  return floor === 0 ? 'Unknown' : `at least ${fmtUsd(floor)}`
+}
+
+export function toolAmountText(entry: { usd: string; unpriced?: boolean }): string {
+  return entry.unpriced ? codexUsdText(Number(entry.usd), true) : fmtUsd(entry.usd)
+}
+
+// why(invariant): a row whose tool split holds unpriced usage states its total as the Codex card does, a floored lower bound or Unknown, never a firm figure such as $0.00.
+export function splitHasUnpriced(split: readonly { unpriced?: boolean }[]): boolean {
+  return split.some((t) => t.unpriced === true)
+}
+
+// why(invariant): a figure already rounded to the cent cannot be floored back to a lower bound ($0.089 arrives as 0.09), so an unpriced row states the floored total its own tool split adds up to when one is given.
+export function rowAmountText(usd: string | number, split: readonly { unpriced?: boolean }[], lowerBoundUsd?: string | null): string {
+  if (!splitHasUnpriced(split)) return fmtUsd(usd)
+  return codexUsdText(Number(lowerBoundUsd ?? usd), true)
 }

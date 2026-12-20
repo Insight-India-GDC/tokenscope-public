@@ -13,6 +13,8 @@ import {
   type LeftFigure,
   type MyAiBudgetBody,
 } from '#shared/usage/me-ai-budget'
+import { codexLowerBoundUsd } from '#shared/usage/openai-surface'
+import { toolAmountText } from './view-state'
 
 interface Quota {
   total_usd: string
@@ -68,6 +70,7 @@ const resetsOn = computed(() => {
 })
 
 const LANE_COLOUR: Record<AiToolClass, string> = {
+  codex: 'var(--lane-openai)',
   claude: 'var(--lane-claude)',
   'github-copilot': 'var(--lane-copilot)',
   'm365-copilot': 'var(--lane-m365)',
@@ -86,6 +89,8 @@ const copilotLeft = computed<LeftFigure | null>(() =>
 
 const m365Entry = computed(() => data.value?.tools.find((t) => t.tool === 'm365-copilot') ?? null)
 const m365Unpriced = computed(() => m365Entry.value?.unpriced === true)
+const codexUnpriced = computed(() => data.value?.tools.some((t) => t.tool === 'codex' && t.unpriced === true) ?? false)
+const totalUnknown = computed(() => codexUnpriced.value && Number(data.value?.total_usd ?? 0) === 0)
 const m365UnpricedText = computed(() => {
   const n = Number(m365Entry.value?.unpriced_credits ?? 0)
   return n > 0 ? formatCredits(n) : 'Some credits'
@@ -110,7 +115,9 @@ const pctOf = (consumed: number | null, limit: number) =>
 
 interface CardView {
   tool: AiToolClass
-  spend: number
+  figure: string
+  unpriced: boolean
+  unknown: boolean
   left: LeftFigure | null
 }
 const cards = computed<CardView[]>(() =>
@@ -118,7 +125,9 @@ const cards = computed<CardView[]>(() =>
     .filter((t) => t.tool !== 'm365-copilot')
     .map((t) => ({
       tool: t.tool,
-      spend: Number(t.spend_usd),
+      figure: toolAmountText({ usd: t.spend_usd, unpriced: t.unpriced }),
+      unpriced: t.unpriced === true,
+      unknown: t.unpriced === true && codexLowerBoundUsd(Number(t.spend_usd)) === 0,
       left: t.tool === 'claude' ? claudeLeft.value : t.tool === 'github-copilot' ? copilotLeft.value : null,
     })),
 )
@@ -132,8 +141,9 @@ const hasAnyUsage = computed(() => (data.value?.tools.length ?? 0) > 0 || showM3
     <div class="flex flex-wrap items-baseline gap-x-3 gap-y-1">
       <h2 id="my-ai-heading" class="text-[15px] font-bold text-carbon">Your AI</h2>
       <span class="text-[11px] font-bold uppercase tracking-wide text-carbon-3" data-testid="my-ai-this-month">This month</span>
-      <span v-if="data" class="text-[22px] font-bold text-carbon leading-none" style="font-variant-numeric: tabular-nums" data-testid="my-ai-total">{{ fmtUsd(data.total_usd) }}</span>
+      <span v-if="data" class="text-[22px] font-bold text-carbon leading-none" style="font-variant-numeric: tabular-nums" data-testid="my-ai-total">{{ totalUnknown ? 'Unknown' : fmtUsd(data.total_usd) }}</span>
       <span v-if="data && m365Unpriced" class="text-xs text-carbon-3" data-testid="my-ai-total-incomplete">excludes Microsoft credits that are not priced</span>
+      <span v-if="data && codexUnpriced && !totalUnknown" class="text-xs text-carbon-3" data-testid="my-ai-total-codex-incomplete">excludes Codex usage that is not priced</span>
       <span v-if="data" class="text-xs text-carbon-3">{{ monthLabel }}, UTC days. What you used, not what is charged to a unit.</span>
     </div>
 
@@ -151,8 +161,11 @@ const hasAnyUsage = computed(() => (data.value?.tools.length ?? 0) > 0 || showM3
             <span class="inline-block w-2.5 h-2.5 rounded-full" :style="{ background: LANE_COLOUR[c.tool] }" aria-hidden="true" />
             {{ AI_TOOL_LABEL[c.tool] }}
           </div>
-          <div class="mt-2 text-[26px] font-bold text-carbon leading-none" style="font-variant-numeric: tabular-nums" :data-testid="`my-ai-spend-${c.tool}`">{{ fmtUsd(c.spend) }}</div>
-          <div class="text-[11.5px] text-carbon-3 mt-1">used this month</div>
+          <div class="mt-2 font-bold text-carbon leading-none" :class="c.unknown ? 'text-[18px]' : 'text-[26px]'" style="font-variant-numeric: tabular-nums" :data-testid="`my-ai-spend-${c.tool}`">{{ c.figure }}</div>
+          <div class="text-[11.5px] text-carbon-3 mt-1" :data-testid="`my-ai-used-${c.tool}`">{{ c.unknown ? 'used this month, amount unknown' : 'used this month' }}</div>
+          <p v-if="c.unpriced" class="text-[11.5px] text-carbon-3 mt-1" :data-testid="`my-ai-unpriced-${c.tool}`">
+            {{ c.unknown ? 'Too little of this usage is priced to show an amount: it is unknown, not $0.' : 'Some of this usage has no price yet, so the amount is a lower bound: the rest is unknown, not $0.' }}
+          </p>
           <template v-if="c.left">
             <p class="mt-3 text-[13px] text-carbon" :data-testid="`my-ai-left-${c.tool}`">
               <template v-if="c.left.overUsd > 0">

@@ -102,6 +102,12 @@ param telemetryDailyCapGb int = 0
 @description('Whether the anthropic-admin-api-key KV secret exists (the Anthropic admin key for the analytics poller, read as NUXT_ANTHROPIC_KEY_MAIN). Set true once the secret is in Key Vault.')
 param hasAnthropicKey bool = false
 
+@description('Link the existing OpenAI admin credential for openai-1.')
+param hasOpenAiAdminKey1 bool = false
+
+@description('Link the existing OpenAI admin credential for openai-2.')
+param hasOpenAiAdminKey2 bool = false
+
 // ── GitHub Copilot reconciliation PAT presence flags (F2 — GATED OFF) ──
 // TEMPLATE. The reconciliation worker runs IN THIS web-app process (the cron job
 // just HMAC-pings /api/v1/internal/run-worker/<name>), so the PAT env vars belong
@@ -264,6 +270,9 @@ param topupWarnUsd int = 50000
 @maxValue(12)
 param fyStartMonth int = 1
 
+@description('Switches on the 13-month retention jobs (PERSONAL_FIELD_REMOVAL_ENABLED, PROVIDER_LANE_ARCHIVE_ENABLED). Non-secret config.')
+param retentionJobsEnabled bool = false
+
 @description('Tags applied to every resource.')
 param tags object = {}
 
@@ -368,6 +377,13 @@ var anthropicSecrets = hasAnthropicKey ? [
     identity: identityId
   }
 ] : []
+
+var openAiAdminSlots = concat(hasOpenAiAdminKey1 ? [1] : [], hasOpenAiAdminKey2 ? [2] : [])
+var openAiAdminSecrets = [for number in openAiAdminSlots: {
+  name: 'openai-admin-key-${number}'
+  keyVaultUrl: '${keyVaultUri}secrets/openai-admin-key-${number}'
+  identity: identityId
+}]
 
 // GitHub credential slots: the generic ones first, then the superseded named
 // ones (F2 — GATED OFF; empty flags = no ref emitted).
@@ -484,7 +500,7 @@ var oidcModuleSecrets = hasOidcModuleSecrets ? [
   }
 ] : []
 
-var allSecrets = concat(requiredSecrets, anthropicSecrets, githubPatSecrets, appRoleSecrets, opsAlertSecrets, entraSecrets, oidcModuleSecrets)
+var allSecrets = concat(requiredSecrets, anthropicSecrets, openAiAdminSecrets, githubPatSecrets, appRoleSecrets, opsAlertSecrets, entraSecrets, oidcModuleSecrets)
 
 // ── Environment Variables ───────────────────────────────────────────
 
@@ -518,6 +534,10 @@ var baseEnvVars = [
   // Install default for the month the financial year starts in (server/db/financial-year.ts). A platform
   // admin's saved value in Admin, Settings wins over it. Non-secret.
   { name: 'NUXT_FY_START_MONTH', value: string(fyStartMonth) }
+  // The 13-month retention jobs read these on the web app, which runs every worker (docs/CONFIGURATION.md).
+  // A ternary, not string(): string(true) is 'True' and the code accepts only 'true'.
+  { name: 'PERSONAL_FIELD_REMOVAL_ENABLED', value: retentionJobsEnabled ? 'true' : 'false' }
+  { name: 'PROVIDER_LANE_ARCHIVE_ENABLED', value: retentionJobsEnabled ? 'true' : 'false' }
   // Entra directory people-picker (Region Leaders / Add-teammate): 'graph' = real
   // Microsoft Graph (User.Read.All, app-only via the OIDC app reg); unset/other =
   // the 6-person mock roster. ALL deployed envs use real Graph — the mock is for
@@ -626,6 +646,10 @@ var anthropicEnvVars = hasAnthropicKey ? [
 // envKeyForSecret('github', credential_secret_name) = NUXT_GITHUB_PAT_ + upper,
 // '-'→'_' (credentials.ts). NUXT_GITHUB_PAT_PARTNER_DEMO <- credential_secret_name
 // 'partner-demo'. Emitted only when the corresponding KV secret exists.
+var openAiAdminEnv = [for number in openAiAdminSlots: {
+  name: 'NUXT_OPENAI_ADMIN_KEY_OPENAI_${number}'
+  secretRef: 'openai-admin-key-${number}'
+}]
 var githubPatEnvVars = concat(
   // Generic slots: credential_secret_name 'github-<n>'.
   hasGithubPat1 ? [
@@ -816,7 +840,7 @@ resource containerApp 'Microsoft.App/containerApps@2024-03-01' = {
             cpu: json(appCpu ?? (environment == 'production' ? '1.0' : '0.5'))
             memory: appMemory ?? (environment == 'production' ? '2Gi' : '1Gi')
           }
-          env: concat(baseEnvVars, anthropicEnvVars, githubPatEnvVars, githubAppKeyEnvVars, appRoleEnvVars, opsAlertEnvVars, entraEnvVars, oidcModuleEnvVars, aiFoundryEnvVars, gitCommitShaEnvVars, telemetryReaderEnvVars, mailEnvVars, agentCostEnvVars, secretWriterEnvVars)
+          env: concat(baseEnvVars, anthropicEnvVars, openAiAdminEnv, githubPatEnvVars, githubAppKeyEnvVars, appRoleEnvVars, opsAlertEnvVars, entraEnvVars, oidcModuleEnvVars, aiFoundryEnvVars, gitCommitShaEnvVars, telemetryReaderEnvVars, mailEnvVars, agentCostEnvVars, secretWriterEnvVars)
           probes: [
             // Startup probe: gives the Nuxt server time to bind and run
             // any first-touch DB / Redis warmups. 5s initial delay +

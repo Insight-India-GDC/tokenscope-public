@@ -4,9 +4,10 @@ import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import { aiToolClassOf, type AiToolClass } from '../../shared/usage/me-ai-budget'
 import { previewSwitches } from '../db/preview-features'
 import { assignedOnlySql } from './assigned-only'
-import { m365UnpricedCreditsSql, rollupLive, liveOf } from './m365-lane'
+import { m365CreditsSql, m365UnpricedCreditsSql, rollupLive, liveOf } from './m365-lane'
 import { settledArm, splitBounds, type RollupGate } from './rollup-gate'
 import { liveRows } from './me-live-copy'
+import { rollupUnpricedTokens } from './codex-pricing'
 import type { SpendWindow } from './complete-spend'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
@@ -19,6 +20,7 @@ export interface MyToolProjectSpend {
   usd: number
   credits: number
   unpricedCredits: number
+  unpricedTokens: number
 }
 
 export async function myToolProjectSpend(
@@ -33,14 +35,16 @@ export async function myToolProjectSpend(
   const spend = gate && b
     ? sql`
         ${settledArm(b, sql`SELECT r.project_id, r.tool, r.cost_usd, r.credits,
-               COALESCE(${m365UnpricedCreditsSql(sql`r.day`, sql`r.credits`)}, 0) AS unpriced_credits
+               COALESCE(${m365UnpricedCreditsSql(sql`r.day`, m365CreditsSql(sql`r.tool`, sql`r.credits`))}, 0) AS unpriced_credits,
+               ${rollupUnpricedTokens('r')} AS unpriced_tokens
           FROM ${rollupLive} r
          WHERE r.teammate_id = ${teammateId}::uuid
            AND ${noM365(sql`r.tool`)}
            AND r.day >= ${b.rollupFrom}::date
            AND r.day <= ${b.rollupTo}::date`)}
         SELECT u.project_id, u.tool, u.cost_usd, COALESCE(u.credits, 0) AS credits,
-               COALESCE(${m365UnpricedCreditsSql(sql`(u.ts_event AT TIME ZONE 'UTC')::date`, sql`COALESCE(u.credits, 0)`)}, 0) AS unpriced_credits
+               COALESCE(${m365UnpricedCreditsSql(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}, 0) AS unpriced_credits,
+               COALESCE(u.unpriced_tokens, 0) AS unpriced_tokens
           FROM ${liveRows(gate, teammateId, b.liveFrom, window.endIso)} u
          WHERE u.teammate_id = ${teammateId}::uuid
            AND ${noM365(sql`u.tool`)}
@@ -48,7 +52,8 @@ export async function myToolProjectSpend(
            AND u.ts_event <  ${window.endIso}::timestamptz`
     : sql`
         SELECT u.project_id, u.tool, u.cost_usd, COALESCE(u.credits, 0) AS credits,
-               COALESCE(${m365UnpricedCreditsSql(sql`(u.ts_event AT TIME ZONE 'UTC')::date`, sql`COALESCE(u.credits, 0)`)}, 0) AS unpriced_credits
+               COALESCE(${m365UnpricedCreditsSql(sql`(u.ts_event AT TIME ZONE 'UTC')::date`)}, 0) AS unpriced_credits,
+               COALESCE(u.unpriced_tokens, 0) AS unpriced_tokens
           FROM ${liveOf('v_resolved_usage')} u
          WHERE u.teammate_id = ${teammateId}::uuid
            AND ${noM365(sql`u.tool`)}
@@ -63,11 +68,13 @@ export async function myToolProjectSpend(
     usd: string
     credits: string
     unpriced_credits: string
+    unpriced_tokens: string
   }>(sql`
     SELECT s.project_id::text AS project_id, p.code, p.display_name, s.tool,
            COALESCE(SUM(s.cost_usd), 0)::text AS usd,
            COALESCE(SUM(s.credits), 0)::text AS credits,
-           COALESCE(SUM(s.unpriced_credits), 0)::text AS unpriced_credits
+           COALESCE(SUM(s.unpriced_credits), 0)::text AS unpriced_credits,
+           COALESCE(SUM(s.unpriced_tokens), 0)::text AS unpriced_tokens
       FROM (${spend}) s
       LEFT JOIN project p ON p.id = s.project_id
      GROUP BY s.project_id, p.code, p.display_name, s.tool
@@ -82,10 +89,12 @@ export async function myToolProjectSpend(
     const usd = Number(r.usd)
     const credits = Number(r.credits)
     const unpricedCredits = Number(r.unpriced_credits)
+    const unpricedTokens = Number(r.unpriced_tokens)
     if (prev) {
       prev.usd += usd
       prev.credits += credits
       prev.unpricedCredits += unpricedCredits
+      prev.unpricedTokens += unpricedTokens
     } else {
       merged.set(key, {
         projectId: r.project_id,
@@ -95,6 +104,7 @@ export async function myToolProjectSpend(
         usd,
         credits,
         unpricedCredits,
+        unpricedTokens,
       })
     }
   }

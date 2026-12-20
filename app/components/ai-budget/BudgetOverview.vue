@@ -4,11 +4,13 @@ import UiCard from '../ui/Card.vue'
 import UiEmptyState from '../ui/EmptyState.vue'
 import EstimatedBadge from '../m365/EstimatedBadge.vue'
 import PreviewBadge from '../m365/PreviewBadge.vue'
+import UiBadge from '../ui/Badge.vue'
 import BudgetChart from './BudgetChart.vue'
 import BudgetStatusChip from './BudgetStatusChip.vue'
 import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import type { AiBudgetSummary } from '#shared/ai-budget/types'
-import { monthName, TOOL_COLOUR } from './view-state'
+import { providerOfFamily } from '#shared/usage/provider-family'
+import { codexUsdText, monthName, noBillCell, TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{ data: AiBudgetSummary; canSetBudgets: boolean }>()
 const emit = defineEmits<{ 'open-tool': [tool: string] }>()
@@ -24,8 +26,12 @@ const chartLabel = computed(() => {
 const barWidth = (spent: number, budget: number | null) =>
   budget && budget > 0 ? `${Math.min(100, Math.max(0, (spent / budget) * 100))}%` : '0%'
 const excludedNames = computed(() => s.value.forecast.excluded.map((e) => e.label).join(', '))
-const noBillNames = computed(() => s.value.tools.filter((t) => t.no_bill).map((t) => t.label))
-const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.days.length > 0))
+const noBillNames = computed(() => s.value.tools.filter((t) => t.no_bill && !t.not_chargeable_note).map((t) => t.label))
+const notChargeable = computed(() => s.value.tools.filter((t) => t.no_bill && t.not_chargeable_note))
+const copilotProvider = providerOfFamily('copilot')
+const githubNote = computed(() => s.value.tools.find((t) => t.tool === copilotProvider)?.not_chargeable_note ?? null)
+// why(provider): a tool with no chargeable organisation has no bill to settle, so its unsettled days are not a wait the page should announce.
+const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.days.length > 0 && !notChargeable.value.some((t) => t.tool === u.tool)))
 </script>
 
 <template>
@@ -66,8 +72,14 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
               · Microsoft 365 Copilot {{ usd(s.spent.microsoft_estimated_usd) }} <EstimatedBadge /> <PreviewBadge />
             </template>
           </div>
+          <div v-if="s.codex && (s.codex.indicative_usd !== null || s.codex.unpriced_months.length)" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-codex-indicative">
+            Not in this total: OpenAI Codex {{ s.codex.indicative_usd === null ? 'unknown' : codexUsdText(s.codex.indicative_usd, s.codex.unpriced_months.length > 0) }} <UiBadge kind="rag-amber">indicative</UiBadge>
+          </div>
           <div v-if="noBillNames.length" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-spent-left-out">
             Leaves out {{ noBillNames.join(', ') }}: no bill received yet.
+          </div>
+          <div v-for="t in notChargeable" :key="t.tool" class="text-[12px] text-carbon-2 mt-1" :data-testid="`ai-budget-not-chargeable-${t.tool}`">
+            Leaves out {{ t.label }}: {{ t.not_chargeable_note }}
           </div>
         </div>
         <div>
@@ -108,7 +120,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
           <summary class="cursor-pointer text-sm font-semibold text-brand-harmony">Show the months as a table</summary>
           <div class="overflow-x-auto mt-2">
             <table class="w-full text-[13px] tabular-nums">
-              <caption class="sr-only">Billed spend by month and tool, with budget and forecast. Microsoft 365 Copilot is estimated.</caption>
+              <caption class="sr-only">Billed spend by month and tool, with budget and forecast. Microsoft 365 Copilot is estimated. OpenAI Codex is indicative and not part of the spent column.</caption>
               <thead>
                 <tr class="text-left text-carbon-2">
                   <th scope="col" class="py-1 pr-3">Month</th>
@@ -116,6 +128,7 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
                   <th scope="col" class="py-1 pr-3 text-right">Claude</th>
                   <th scope="col" class="py-1 pr-3 text-right">GitHub Copilot</th>
                   <th scope="col" class="py-1 pr-3 text-right">Microsoft 365 Copilot (estimated) <PreviewBadge /></th>
+                  <th scope="col" class="py-1 pr-3 text-right">OpenAI Codex (indicative, not billed)</th>
                   <th scope="col" class="py-1 pr-3 text-right">Spent</th>
                   <th scope="col" class="py-1 text-right">Forecast</th>
                 </tr>
@@ -125,8 +138,9 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
                   <th scope="row" class="py-1 pr-3 text-left font-medium">{{ monthName(m.month) }}<span class="sr-only"> ({{ m.state }})</span></th>
                   <td class="py-1 pr-3 text-right">{{ usd(m.budget_usd) }}</td>
                   <td class="py-1 pr-3 text-right">{{ m.anthropic_usd === null ? 'No bill yet' : usd(m.anthropic_usd) }}</td>
-                  <td class="py-1 pr-3 text-right">{{ m.github_usd === null ? 'No bill yet' : usd(m.github_usd) }}</td>
+                  <td class="py-1 pr-3 text-right">{{ m.github_usd === null ? noBillCell(githubNote) : usd(m.github_usd) }}</td>
                   <td class="py-1 pr-3 text-right">{{ usd(m.microsoft_usd) }}</td>
+                  <td class="py-1 pr-3 text-right" :data-testid="`ai-budget-codex-month-${m.month}`">{{ m.openai_usd === null ? (m.state === 'projected' ? '–' : 'Unknown') : codexUsdText(m.openai_usd, s.codex?.unpriced_months.includes(m.month) ?? false) }}</td>
                   <td class="py-1 pr-3 text-right">{{ usd(m.spent_usd) }}</td>
                   <td class="py-1 text-right">{{ usd(m.forecast_usd) }}</td>
                 </tr>
@@ -142,17 +156,19 @@ const unsettledShown = computed(() => s.value.unsettled_days.filter((u) => u.day
             <h3 class="text-base font-bold text-carbon inline-flex items-center gap-2">
               <span class="inline-block w-3 h-3 rounded-full" :style="{ background: TOOL_COLOUR[t.tool] }" aria-hidden="true" />
               {{ t.label }}
-              <EstimatedBadge v-if="t.estimated" />
+              <UiBadge v-if="t.indicative" kind="rag-amber" data-testid="ai-budget-indicative-badge" title="Attributed Codex usage at TokenScope's rates; not a bill">indicative</UiBadge>
+              <EstimatedBadge v-else-if="t.estimated" />
               <PreviewBadge v-if="t.tool === 'microsoft'" />
             </h3>
             <BudgetStatusChip :status="t.status" :over-by-usd="t.over_by_usd" />
           </div>
           <dl class="grid grid-cols-3 gap-2 text-sm">
             <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Budget</dt><dd class="font-bold tabular-nums">{{ usd(t.budget_year_usd) }}</dd></div>
-            <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="t.no_bill ? `ai-budget-no-bill-${t.tool}` : undefined">{{ t.no_bill ? 'No bill yet' : usd(t.spent_usd) }}</dd></div>
+            <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="t.no_bill ? `ai-budget-no-bill-${t.tool}` : `ai-budget-tool-spent-${t.tool}`">{{ t.indicative && s.codex ? codexUsdText(s.codex.indicative_usd, s.codex.unpriced_months.length > 0) : t.no_bill ? noBillCell(t.not_chargeable_note) : usd(t.spent_usd) }}</dd></div>
             <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Forecast</dt><dd class="font-bold tabular-nums">{{ usd(t.forecast_year_usd) }}</dd></div>
           </dl>
-          <p v-if="t.status === 'no-forecast'" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-no-forecast">
+          <p v-if="t.indicative && s.codex" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-codex-note">{{ s.codex.note }}</p>
+          <p v-else-if="t.status === 'no-forecast'" class="text-[12px] text-carbon-2 mt-1" data-testid="ai-budget-no-forecast">
             No forecast yet. {{ s.forecast.excluded.find((e) => e.tool === t.tool)?.reason ?? '' }}
           </p>
           <button type="button" class="text-[12px] font-semibold text-brand-harmony underline mt-1" @click="emit('open-tool', t.tool)">

@@ -2,7 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
-import { copilotEngagement } from '../../../server/usage/copilot-engagement'
+import { copilotEngagement, copilotSurfaces } from '../../../server/usage/copilot-engagement'
 
 let t: TestDb
 let regionId = ''
@@ -18,6 +18,8 @@ async function ledgerRow(opts: {
   status?: string
   category?: string
   computedAt?: Date
+  usd?: string
+  surfaces?: string[]
 }): Promise<void> {
   await t.db.insert(schema.reconciliationRecord).values({
     teammateId,
@@ -31,7 +33,8 @@ async function ledgerRow(opts: {
     orgUnitId,
     actualQty: '100',
     actualUnitType: 'ai-credits',
-    actualUsd: '1.00',
+    actualUsd: opts.usd ?? '1.00',
+    ...(opts.surfaces ? { surfaces: opts.surfaces } : {}),
     otelAttributedUsd: '0',
     deltaUsd: '0',
     spendClass: 'indicative',
@@ -68,7 +71,15 @@ afterAll(async () => {
 
 beforeEach(async () => {
   await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+  await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid`
 })
+
+// why(invariant): the money per surface is the lane's, so a day's amounts are the rows the reconciliation wrote to unaccounted_usage, one per surface.
+async function laneRow(day: string, surface: 'interactive' | 'code-review' | 'coding-agent', usd: string): Promise<void> {
+  await t.db.insert(schema.unaccountedUsage).values({
+    teammateId, regionId, orgUnitId, day, tool: surface === 'coding-agent' ? 'copilot-agent' : 'copilot-cli', surface, costUsd: usd, tokens: 0n,
+  })
+}
 
 describe('copilotEngagement — T7', () => {
   it('sums the declared fields over the window and weights model shares by SUMMED interactions across features', async () => {
@@ -369,6 +380,84 @@ describe('copilotEngagement — T7', () => {
       'models',
       'harnesses',
       'ideActivityExcluded',
+      'surfaces',
     ])
+  })
+})
+
+describe('copilotSurfaces: money from the lane, labels where nothing splits', () => {
+  const items = (s: Awaited<ReturnType<typeof copilotSurfaces>>) => s?.items.map((i) => ('usd' in i ? [i.surface, i.usd] : [i.surface]))
+
+  it('prices each surface from the lane, in the fixed surface order, and says nothing for a single surface', async () => {
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_code_review', usd: '7.00' })
+    await laneRow('2026-06-10', 'code-review', '7.00')
+    expect(await copilotSurfaces(t.db, teammateId, WINDOW)).toBeNull()
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_interactive', usd: '20.00' })
+    await ledgerRow({ day: '2026-06-11', raw: { items: [] }, category: 'copilot_interactive', usd: '5.00' })
+    await ledgerRow({ day: '2026-06-11', raw: { items: [] }, category: 'copilot_coding_agent', usd: '4.00' })
+    await laneRow('2026-06-10', 'interactive', '20.00')
+    await laneRow('2026-06-11', 'interactive', '5.00')
+    await laneRow('2026-06-11', 'coding-agent', '4.00')
+    const out = await copilotSurfaces(t.db, teammateId, WINDOW)
+    expect(out?.mode).toBe('money')
+    expect(items(out)).toEqual([['interactive', '25.00'], ['code-review', '7.00'], ['coding-agent', '4.00']])
+  })
+
+  it('rows written the way the adapter writes them (with their one surface) still give money, not labels', async () => {
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_interactive', usd: '20.00', surfaces: ['interactive'] })
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_code_review', usd: '7.00', surfaces: ['code-review'] })
+    await laneRow('2026-06-10', 'interactive', '20.00')
+    await laneRow('2026-06-10', 'code-review', '7.00')
+    const out = await copilotSurfaces(t.db, teammateId, WINDOW)
+    expect(out?.mode).toBe('money')
+    expect(items(out)).toEqual([['interactive', '20.00'], ['code-review', '7.00']])
+  })
+
+  it('a day GitHub prices only as a whole is its own "not split" amount beside the surfaces that did split, never labelled', async () => {
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_interactive', usd: '20.00' })
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_code_review', usd: '7.00' })
+    await laneRow('2026-06-10', 'interactive', '20.00')
+    await laneRow('2026-06-10', 'code-review', '7.00')
+    await ledgerRow({ day: '2026-06-12', record: { used_cli: true, used_copilot_code_review_active: true }, usd: '10.00', surfaces: ['interactive', 'code-review'] })
+    await laneRow('2026-06-12', 'interactive', '10.00')
+    const out = await copilotSurfaces(t.db, teammateId, WINDOW)
+    expect(out?.mode).toBe('money')
+    expect(out?.items).toEqual([
+      { surface: 'interactive', label: 'CLI / IDE', usd: '20.00' },
+      { surface: 'code-review', label: 'Code review', usd: '7.00' },
+      { surface: 'unsplit', label: 'Not split by surface', usd: '10.00' },
+    ])
+  })
+
+  it('lists only the surfaces used, as labels with no money, when the rows name surfaces (App mode)', async () => {
+    await ledgerRow({ day: '2026-06-10', record: { used_cli: true }, usd: '20.00', surfaces: ['interactive', 'code-review'] })
+    await ledgerRow({ day: '2026-06-12', record: { used_copilot_code_review_active: true }, usd: '3.00', surfaces: ['code-review'] })
+    const out = await copilotSurfaces(t.db, teammateId, WINDOW)
+    expect(out).toEqual({
+      mode: 'labels',
+      items: [{ surface: 'interactive', label: 'CLI / IDE' }, { surface: 'code-review', label: 'Code review' }],
+    })
+  })
+
+  it('in a mixed window lists the surface a classic-PAT row priced beside the App labels, with no money', async () => {
+    await ledgerRow({ day: '2026-06-10', record: { used_cli: true }, usd: '20.00', surfaces: ['interactive'] })
+    await ledgerRow({ day: '2026-06-11', raw: { items: [] }, category: 'copilot_coding_agent', usd: '4.00' })
+    expect(await copilotSurfaces(t.db, teammateId, WINDOW)).toEqual({
+      mode: 'labels',
+      items: [{ surface: 'interactive', label: 'CLI / IDE' }, { surface: 'coding-agent', label: 'Coding agent' }],
+    })
+  })
+
+  it('an App-mode day with no usage flags is still App mode: no money split, no labels', async () => {
+    await ledgerRow({ day: '2026-06-10', record: { used_cli: false }, usd: '20.00', surfaces: [] })
+    await ledgerRow({ day: '2026-06-11', record: { used_cli: false }, usd: '5.00', category: 'copilot_code_review', surfaces: [] })
+    expect(await copilotSurfaces(t.db, teammateId, WINDOW)).toBeNull()
+  })
+
+  it('ignores rows outside the window and another surface of a superseded row', async () => {
+    await ledgerRow({ day: '2026-05-31', raw: { items: [] }, category: 'copilot_code_review', usd: '7.00' })
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_interactive', usd: '20.00' })
+    await ledgerRow({ day: '2026-06-10', raw: { items: [] }, category: 'copilot_code_review', usd: '9.00', status: 'superseded' })
+    expect(await copilotSurfaces(t.db, teammateId, WINDOW)).toBeNull()
   })
 })

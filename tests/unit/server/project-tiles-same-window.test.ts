@@ -92,11 +92,15 @@ vi.mock('../../../server/usage/complete-spend', async (importOriginal) => ({
   completeProjectSpendByMember: async (_tx: unknown, _id: string, w: { startIso: string; endIso: string }) => membersIn(w),
   completeProjectPeople: async (_tx: unknown, _id: string, w: { startIso: string; endIso: string }) => ({ members: membersIn(w), assigned: [] }),
   completeProjectMemberLaneExclusions: async () => ({ memberIngestOnlyUsd: 0, memberIngestOnlyTools: [] }),
-  completeProjectModelMix: async () => [],
-  completeProjectModelSeriesPair: async () => [[], []],
-  completeProjectTaggedDays: async () => new Set(),
-  completeProjectSpendByActivity: async () => [],
   projectAssignedFreshness: async () => null,
+}))
+const floor = { archivedThrough: null, windowReachesBelow: false }
+vi.mock('../../../server/usage/spend', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../server/usage/spend')>()),
+  spendModelMix: async () => ({ rows: [], floor, totalUsd: 0 }),
+  spendModelSeriesWithTaggedDays: async () => ({ series: [{ rows: [], floor }, { rows: [], floor }], taggedDays: new Set() }),
+  spendByActivity: async () => ({ rows: [], floor }),
+  spendBySurface: async () => ({ rows: [], floor, personDays: [] }),
 }))
 
 const { default: projectHandler } = await import('../../../server/api/v1/me/projects/[code]/index.get')

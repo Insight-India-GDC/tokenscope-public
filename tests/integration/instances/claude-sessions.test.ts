@@ -152,4 +152,31 @@ describe('POST /instances/:id/claude-sessions', () => {
     expect(await call(instanceId, token, { claudeSessionId: ids[0] })).toEqual({ status: 204 })
     expect((await reports(instanceId)).length).toBe(REPORTS_PER_HOUR)
   })
+
+  it('stores the repo fingerprint and launch hash, fills them on a later report only while empty, and 400s a malformed one', async () => {
+    const instanceId = await enrolInstance(ownerId)
+    const token = await tokenFor(ownerId)
+    const FP = 'a'.repeat(64)
+    const LAUNCH = 'b'.repeat(64)
+    const setSwitch = (on: number) => t.client`
+      UPDATE governance_setting SET value_numeric = ${on}
+       WHERE scope_type = 'platform' AND key = 'work.detection_source'`
+    await t.client`
+      UPDATE governance_setting SET value_numeric = 0
+       WHERE scope_type = 'platform' AND key = 'work.detection_on_from'`
+    await setSwitch(0)
+    expect(await call(instanceId, token, { claudeSessionId: SESSION, repoFingerprint: FP, launchCodeHash: LAUNCH })).toEqual({ status: 204 })
+    const [off] = await t.client<{ repo_fingerprint: string | null }[]>`
+      SELECT repo_fingerprint FROM session_instance_report
+       WHERE instance_id = ${instanceId}::uuid AND claude_session_id = ${SESSION}`
+    expect(off).toEqual({ repo_fingerprint: null })
+    await setSwitch(1)
+    expect(await call(instanceId, token, { claudeSessionId: SESSION, repoFingerprint: FP, launchCodeHash: LAUNCH })).toEqual({ status: 204 })
+    expect(await call(instanceId, token, { claudeSessionId: SESSION, repoFingerprint: 'c'.repeat(64) })).toEqual({ status: 204 })
+    const [row] = await t.client<{ repo_fingerprint: string | null; launch_code_hash: string | null }[]>`
+      SELECT repo_fingerprint, launch_code_hash FROM session_instance_report
+       WHERE instance_id = ${instanceId}::uuid AND claude_session_id = ${SESSION}`
+    expect(row).toEqual({ repo_fingerprint: FP, launch_code_hash: LAUNCH })
+    expect((await call(instanceId, token, { claudeSessionId: SESSION, repoFingerprint: 'not-hex' })).status).toBe(400)
+  })
 })

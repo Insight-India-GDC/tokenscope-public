@@ -2,7 +2,7 @@ import { join, posix, win32 } from 'node:path'
 import { existsSync } from 'node:fs'
 import { assertSafeEndpoint, unsafeEndpointError } from './endpoint-guard.mjs'
 
-export const TOOLS = ['claude-code', 'copilot-cli']
+export const TOOLS = ['claude-code', 'copilot-cli', 'codex']
 
 function assertTool(tool) {
   if (!TOOLS.includes(tool)) throw new Error(`unknown tool: ${tool}`)
@@ -75,7 +75,7 @@ export function attrsTool(attrs) {
 
 export function resolveStorePath(tool, dir) {
   const own = deviceStorePath(tool, dir)
-  if (existsSync(own)) return own
+  if (tool === 'codex' || existsSync(own)) return own
   const legacy = legacyStorePath(dir)
   return existsSync(legacy) ? legacy : own
 }

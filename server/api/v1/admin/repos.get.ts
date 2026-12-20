@@ -13,7 +13,7 @@ const Query = z.object({
 
 interface Row extends Record<string, unknown> {
   id: string
-  repo_full_name: string
+  repo_full_name: string | null
   repo_provider: string
   project_code: string
   project_display_name: string
@@ -37,15 +37,15 @@ export default defineEventHandler(async (event) => {
              rpm.last_sync_at::text AS last_sync_at
       FROM repo_project_map rpm
       JOIN project p ON p.id = rpm.project_id
-      WHERE p.region_id = ${query.region}::uuid
-      ORDER BY rpm.repo_full_name
+      WHERE p.region_id = ${query.region}::uuid AND rpm.effective_to IS NULL
+      ORDER BY rpm.repo_full_name NULLS LAST, rpm.id
       LIMIT ${query.limit} OFFSET ${query.offset}
     `)
     const totalRows = await tx.execute<{ total: string }>(sql`
       SELECT COUNT(*)::text AS total
       FROM repo_project_map rpm
       JOIN project p ON p.id = rpm.project_id
-      WHERE p.region_id = ${query.region}::uuid
+      WHERE p.region_id = ${query.region}::uuid AND rpm.effective_to IS NULL
     `)
     return { rows: [...dataRows], total: Number([...totalRows][0]?.total ?? 0) }
   })

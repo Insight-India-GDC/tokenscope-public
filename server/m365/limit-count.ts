@@ -189,7 +189,7 @@ export async function limitCountFor(
       const window = { startIso: `${monthStart}T00:00:00.000Z`, endIso: nowIso }
       const rollup = await projectTotalsBasis(db as never, nowIso, window)
       const spend = await completeProjectSpend(db as never, window, { projectIds, rollup })
-      const caps = await fetchProjectAllocations(db as never, projectIds, nowIso)
+      const caps = await fetchProjectAllocations(db as never, projectIds, window)
       const open = new Set(projectIds.filter((id) => (caps.get(id) ?? 0) > 0 && (spend.get(id)?.costUsd ?? 0) < caps.get(id)!))
       left = new Set(memberships.filter((m) => open.has(m.project_id)).map((m) => m.teammate_id))
     }

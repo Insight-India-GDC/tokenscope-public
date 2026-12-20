@@ -129,6 +129,9 @@ param enableFrontDoor = false           // three-phase apply, docs/DEPLOY-AZURE.
 // set false if your subscription cannot register it.
 // param deployAzureMonitorWorkspace = false
 // param alertNotificationEmail = 'ops@example.com'
+// Two named owners, written as the resource group's owner and owner-secondary tags:
+// param resourceGroupOwner = 'first.owner@example.com'
+// param resourceGroupOwnerSecondary = 'second.owner@example.com'
 // param anthropicApiEndpoint = 'https://api.anthropic.com'   // with ANTHROPIC_API_KEY set
 
 param keyVaultCreateMode = 'default'    // 'recover' to redeploy within KV soft-delete

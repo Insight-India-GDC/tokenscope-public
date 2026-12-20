@@ -42,7 +42,7 @@ OAuth consent → global config), then **tag each repo** with a committed
 1. `/mcp` opens a browser consent at `/api/v1/oauth/authorize`. The PKCE exchange at `/api/v1/oauth/token` gives the MCP client a `tokenscope.read` + `tag` token, and the MCP tools start working.
 2. The `tokenscope-setup` prompt calls `provision_emit`. It locates or creates this device's `instance_attestation` and returns a single-use handoff code that expires in about five minutes. The code passes through the chat; the durable credential never does.
 3. The agent runs the redeem helper for its lane (see [Setup lanes](#setup-lanes-node-or-powershell-on-windows)): `plugin/scripts/claude-redeem.mjs`, or `claude-redeem.ps1` on Windows without Node. It POSTs the code to `/api/v1/setup/redeem`. The response carries `instance_id`, `bearer_endpoint`, the durable `tokenscope.emit` refresh token and `telemetry.claude`. The script writes them to the install's `settings.json` (`~/.claude`, or the install's own `CLAUDE_CONFIG_DIR` when it passes the gate in `plugin/scripts/claude-config-dir.mjs`) and to the device store `~/.tokenscope/config.claude-code.json`.
-4. The `project` prompt writes a one-line `.tokenscope` file holding the project code; the developer commits it. The plugin's `SessionStart` hook reads it, computes `sha256(code)` and writes `OTEL_RESOURCE_ATTRIBUTES` (a local `tokenscope.instance_id`, `project.code_hash`, `tool`, plus `tokenscope.activity` when the folder sets a default activity in that same file's `tokenscope.activity`) into the repo's gitignored `.claude/settings.local.json`. `/tokenscope:activity` tags the running session itself. The hook writes no helper, endpoint or credential there (see [Project tag in the repo file](#project-tag-in-the-repo-file)).
+4. The `project` prompt writes a one-line `.tokenscope` file holding the project code; the developer commits it. The plugin's `SessionStart` hook reads it, computes `sha256(code)` and writes `OTEL_RESOURCE_ATTRIBUTES` (a local `tokenscope.instance_id`, `project.code_hash`, `tool`, plus `tokenscope.activity` when the folder sets a default activity in that same file's `tokenscope.activity`) into the repo's gitignored `.claude/settings.local.json`. `/tokenscope:activity` sets what the running session is working on from now on (an activity and optionally a work item, through the MCP tool `set_work`, source `person`). Two sources can do it without effort: detection (on unless an admin switched it off or the person opted out; `PostToolUse` and `PostToolUseFailure` hooks, `plugin/hooks/work-detect-hook.mjs`, rules in `plugin/scripts/work-rules.mjs`, metadata only, no model; cached per device in `work-settings.claude-code.json` and fetched at session start; a command that matches no rule ends the label with a stretch that has no activity) and the assistant (opt-in). `plugin/scripts/set-work.mjs` is the command line any tool can call. The hook writes no helper, endpoint or credential there (see [Project tag in the repo file](#project-tag-in-the-repo-file)).
 5. Claude Code reads its settings once, at startup. The session in which the hook writes the repo file still emits under the old attributes; the next launch carries the project claim.
 6. Claude Code gets its export headers from the headers helper for its OS (`otel-headers-helper.sh` on POSIX, `otel-headers-helper.ps1` on Windows; [ADR-0015](Design-Decisions.md#adr-0015--native-client-runtime-per-os)). It trades the refresh token for a `tokenscope.emit` access token and calls `GET /api/v1/instances/{id}/bearer`, which returns an Azure Monitor token minted from the app's managed identity.
 7. Claude Code sends OTLP `api_request` log events, with that bearer, to the data collection endpoint. The DCR lands them in `OTelLogs`.
@@ -135,11 +135,32 @@ in a `--settings-path` / `--state-dir` value.
 The reusable spine is the **MCP server** (`plugin/.mcp.json` → `/api/v1/mcp`):
 every MCP client supports tools + prompts, so this is the cross-client surface.
 
-- **MCP tools** (talk to the server): `list_my_projects`, `list_activity_types`,
+- **MCP tools** (talk to the server): `list_my_projects`, `list_activity_types` (pass `project_id` or `session_id` for the budget's preset),
   `my_usage`, `tag_session`, `request_project`, `resolve_repo_project`,
-  `provision_emit`.
+  `provision_emit`, `list_recent_sessions`, `reclassify_sessions`, `explain_spend`.
+  `explain_spend` lists what makes up a budget's spend in a UTC month (default the
+  current one): each session and each provider-billed day, largest first (at most
+  60, with the total for all), with the tool and Copilot surface, the cost and
+  tokens in the month, a session's lifetime cost when it spans months, its
+  activities and how it landed on the budget. Costs are gross usage. A member sees
+  their own lines; the budget's project manager sees everyone's.
+  `list_recent_sessions` lists the person's own sessions of the last 1 to 7 UTC
+  days on all their devices (at most 500): device name, first and last time, the
+  repository fingerprint (the working folder is not stored), work items, budgets
+  and activities with their cost, and whether part of the cost sits on an ended
+  budget or below the archive floor. `reclassify_sessions` takes up to 20 groups
+  of up to 200 sessions (500 in all), each with a reason, an optional budget and
+  an optional activity. Each session goes through the same path as `tag_session`
+  (membership, ended budget, archive floor, ownership), and a session that
+  cannot change is skipped with its reason while the rest of the group applies.
+  A group's activity relabels the whole of a session used in the last 7 days,
+  from its first row, as the person's own word, and outranks every other source;
+  `set_work` with source `person` reaches back 7 days too, and the other sources
+  keep 24 hours. Each applied group writes one `sessions-reclassified` audit
+  event (reason, session ids, budget, activity, the amounts that left each
+  budget), and `session-tagged` events carry `previous_project_id`.
 - **MCP skills** (clients that support MCP skills, Claude Code among them): `setup`,
-  `tag`, `project`, `usage` and `how-we-attribute`. The client shows them under the
+  `tag`, `project`, `usage`, `reclassify` and `how-we-attribute`. The client shows them under the
   server's name. `how-we-attribute` is written for the person asking: their
   region's activity types and the tagging guidance an admin wrote on the
   Activity tags page, or a line saying none has been written.
@@ -154,9 +175,21 @@ every MCP client supports tools + prompts, so this is the cross-client surface.
   open the project request as a form (Business Units from the person's own
   region only; an admin still approves it in TokenScope). Declining tags nothing.
   Clients without forms get the same text answers as before.
+  `reclassify_sessions` asks once per group that moves spend between budgets: one
+  form lists every such group with the amount leaving each budget, and the answer
+  is tied to those exact amounts, so a group whose amounts changed before the
+  answer is asked again. Each group is a choice of Move or Leave where it is,
+  defaulting to Move; a single-session move in `tag_session` asks the same way.
+  An answer that leaves a group out or cannot be read is asked again; the form is
+  shown again at most twice in all, then what is still unanswered is reported as
+  not confirmed and stays where it is. Decline
+  or Cancel leaves every group on the form where it is. Each group left where it
+  was is recorded in the audit log. A group that
+  only sets an activity, or only places unplaced spend, needs no approval. A
+  client without forms gets a refusal and nothing moves.
 - **MCP prompts** (for clients without skills, surfaced in Claude Code's slash menu
   tagged **(MCP)**): `tokenscope-setup`, `tag`, `project`, `usage`,
-  `how-we-attribute`. With the plugin installed, use the plugin command
+  `reclassify`, `how-we-attribute`. With the plugin installed, use the plugin command
   `/tokenscope:setup` for setup; without it, the `setup` skill or the
   `tokenscope-setup` prompt. A prompt tells
   the agent which tools to call; the agent does the genuinely local steps — a
@@ -237,6 +270,7 @@ Both marketplaces are named `tokenscope`; switching means
 | `/tokenscope:setup`                | Set up TokenScope on this device — connect + provision emitting in one OAuth consent. The **local counterpart** to the `tokenscope-setup` MCP prompt: it calls `provision_emit`/`my_usage` and runs the local redeem helper, so the durable emit credential is redeemed process→process, never via chat. | `provision_emit` + `my_usage` (MCP) + local `device-id.mjs` and `claude-redeem.mjs` (their `.ps1` twins on Windows without Node) |
 | `/tokenscope:status`               | Report whether your sessions are emitting **and** whether the MCP is connected — the 3-state verdict (🟢 emit+MCP / 🟡 emit-only / 🔴 not emitting). It names this install's device as the Account page shows it, and whether the folder's project tag is billable (or why that could not be checked). A Copilot CLI emission failure on the same machine is reported separately (`copilot_lane_failure`), never as a Claude one.                                                                                                                                                     | local emit probe (the OS's headers helper → `/bearer`) + MCP-auth probe |
 | `/tokenscope:statusline [on\|off]` | Install/remove the status line (Claude Code's own emission health + MCP-connection state + session id; a failing Copilot CLI emitter on the same machine never turns it red).                                                                                                                                                                                                                    | local-only                                                               |
+| `/tokenscope:import`              | Import this device's usage from before it was set up (the 31 days before setup), straight to TokenScope, once per device; dry run first. |
 | `/tokenscope:backfill`             | Re-emit recent local Claude usage that may have been dropped (short emission-gap catch-up).                                                                                                                                                                                                              | local-only                                                               |
 
 Each script resolves the API base via `api-base.mjs`, most explicit first: the

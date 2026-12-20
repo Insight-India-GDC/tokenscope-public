@@ -75,6 +75,8 @@ describe('distribution manifest — S1: every file under plugin/scripts/ must be
     ...walk(join(ROOT, 'copilot-plugin/skills'), /\.md$/),
     join(ROOT, 'scripts/sync-copilot-plugin.mjs'),
     join(ROOT, 'scripts/check-copilot-plugin-sync.mjs'),
+    join(ROOT, 'scripts/package-codex.mjs'),
+    ...walk(join(ROOT, 'codex-plugin', 'skills'), /\.md$/),
   ]
 
   it('every plugin/scripts/*.{mjs,sh} file is named somewhere OUTSIDE its own content', () => {

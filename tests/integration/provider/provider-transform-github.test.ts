@@ -284,6 +284,22 @@ describe('G2 — the money is at DAY grain and a ratio cannot be written', () =>
     await expect(write('github', null)).resolves.toBeDefined()
   })
 
+  it('the schema lets only a billing-item cost type carry a model and a cost on a github row', async () => {
+    const write = (costType: string) =>
+      t.client`
+        INSERT INTO provider_usage_fact (source, provider, teammate_id, date, tool, model, cost_type, cost_usd)
+        VALUES (${GH_SOURCE}, 'github', ${teammateId}::uuid, ${DAY}::date, 'copilot-cli', 'gpt-5', ${costType}, 1.000000)`
+
+    for (const refused of ['ai-credits', 'ai-credits-billed', 'x-ai-credits-billed:interactive', 'AI-CREDITS-BILLED:interactive']) {
+      await expect(write(refused)).rejects.toThrow(/github_money_grain_chk/)
+    }
+    await expect(write('ai-credits-billed:code-review')).resolves.toBeDefined()
+    await expect(
+      t.client`INSERT INTO provider_usage_fact (source, provider, teammate_id, date, tool, model, cost_type, cost_usd, input_tokens)
+               VALUES (${GH_SOURCE}, 'github', ${teammateId}::uuid, ${DAY}::date, 'copilot-cli', 'gpt-5', 'ai-credits-billed:interactive', 1.000000, 5)`,
+    ).rejects.toThrow(/measure_chk/)
+  })
+
   it('CLI tokens land at DAY grain with model NULL, and are absent when the wire is silent', async () => {
     await reconcile([metricsRecord({ credits: 100, cliTokens: { prompt: 900, output: 100 } })])
     await transformGithub()

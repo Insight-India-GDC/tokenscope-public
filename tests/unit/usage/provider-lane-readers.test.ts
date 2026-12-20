@@ -249,7 +249,7 @@ describe('every reader of the provider lane is listed with its floor path', () =
     expect(table).not.toMatch(/\bcompare\s*:/)
     expect(table).not.toMatch(/\bsql`/)
     const probes = readFileSync(join(ROOT, PROBE_FILE), 'utf8')
-    for (const reader of ['teammateWindowDaily', 'completeProjectModelMix', 'unitUsageByUnit', 'billedByUnit', 'usageMonthFloor', 'fetchBilledAxis', 'fetchTierExposure']) {
+    for (const reader of ['teammateWindowDaily', 'spendModelMix', 'unitUsageByUnit', 'billedByUnit', 'usageMonthFloor', 'fetchBilledAxis', 'fetchTierExposure']) {
       expect(probes, `a probe calls ${reader}`).toContain(`${reader}(`)
     }
   })

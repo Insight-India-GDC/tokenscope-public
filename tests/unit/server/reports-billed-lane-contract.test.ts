@@ -73,8 +73,12 @@ describe('the provider-measure authority is the only place the split is written'
     const tier = stripComments(
       readFileSync(join(ROOT, 'server', 'reporting', 'engine', 'tier-exposure.ts'), 'utf8'),
     )
+    const { exposureKind } = await import('../../../shared/usage/provider-capabilities')
     expect(providerMeasure('github')).toBe('consumption')
-    expect(tier).toMatch(/provider === 'github' \? 'mix-only'/)
+    expect(tier).not.toMatch(/provider === 'github'/)
+    expect(exposureKind('github', false)).toBe('mix-only')
+    expect(exposureKind('github', true)).toBe('cost-and-tokens')
+    expect(exposureKind('anthropic', false)).toBe('cost-and-tokens')
 
     expect(providerMeasure('anthropic')).toBe('billed')
     expect(providerMeasure('some-future-provider')).toBe('billed')

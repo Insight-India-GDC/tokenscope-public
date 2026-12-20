@@ -240,7 +240,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
             <TeammatePicker v-model="pm" testid="approve-pm" :disabled="!pending" />
           </div>
           <label class="text-xs">
-            <span :class="labelClass">Budget (USD)</span>
+            <span :class="labelClass">Budget a month (USD)</span>
             <input v-model="budgetUsd" type="text" inputmode="decimal" :class="inputClass" class="font-mono" data-testid="approve-budget">
           </label>
           <div class="grid grid-cols-2 gap-2 text-xs">

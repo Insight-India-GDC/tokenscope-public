@@ -46,7 +46,7 @@ export async function runBudgetAlert(
   // why(invariant): a project with only agent cost still has a total to judge, so projects with agent links join the scan; off, this reads nothing.
   const agentTotals = await fetchAgentTotalsForProjects(db, await projectsWithAgentLinks(db, spentOn, monthStartIso.slice(0, 10)), monthStartIso.slice(0, 10), clock.today, clock.settledThrough)
   for (const id of agentTotals.keys()) if (!spentOn.includes(id)) spentOn.push(id)
-  const capByProject = await fetchProjectAllocations(db, spentOn, now.toISOString())
+  const capByProject = await fetchProjectAllocations(db, spentOn, spendWindow)
   const capped = [...capByProject].filter(([, cap]) => cap > 0).map(([id]) => id)
   const rows =
     capped.length === 0

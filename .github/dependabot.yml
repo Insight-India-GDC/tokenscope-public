@@ -5,6 +5,9 @@ updates:
     schedule:
       interval: weekly
     open-pull-requests-limit: 10
+    groups:
+      npm-all:
+        patterns: ["*"]
     # S12: let a freshly-published release age 7 days before dependabot
     # proposes it — cheap hardening against a compromised-maintainer publish
     # landing here on day zero, before the wider ecosystem has had a chance
@@ -36,6 +39,9 @@ updates:
     directory: "/"
     schedule:
       interval: weekly
+    groups:
+      actions-all:
+        patterns: ["*"]
     # S12: same reasoning as the npm block above — 7-day cooldown before a
     # freshly-published action release is proposed. No `ignore:` here either.
     cooldown:
@@ -46,6 +52,7 @@ updates:
       - "/tools/fake-azure-monitor"
 
       - "/tools/synthetic-anthropic-api"
+      - "/tools/synthetic-openai-api"
     schedule:
       interval: weekly
     # The base images are pinned by digest, so a retagged upstream image
@@ -54,3 +61,6 @@ updates:
     # in the npm block: take it only as a runtime move to an LTS line.
     cooldown:
       default-days: 7
+    groups:
+      docker-all:
+        patterns: ["*"]

@@ -12,6 +12,7 @@ export const RECOVERY_BUDGET_MS = 90_000
 export const SCHEDULED_LOOKBACK_DAYS = 7
 export const SCHEDULED_INTERVAL_HOURS = 24
 export const STARVE_MINUTES = 30
+export const DAY_ATTEMPTS = 3
 
 const DAY_MS = 24 * 60 * 60 * 1000
 
@@ -166,16 +167,31 @@ export async function runTelemetryRecovery(
     const deadline = Date.now() + budgetMs
     const reader = readerFor(lookback)
     while (cursor < ids.length) {
-      const joined = await runReadJoiner(db, reader, {
-        sessionIds: [ids[cursor]!],
-        deepRescan: true,
-        scoped: true,
-        now,
-        window: dayWindow(requestedAt, lookback, day),
-      })
-      lookbackDaysApplied = joined.lookbackDaysApplied ?? lookbackDaysApplied
-      const dayErrors = joined.errors + joined.signalErrors
-      rowsThisRun += joined.attributionRowsWritten
+      // why(invariant): a day that errored is read again before the cursor moves on; a later day that runs out of time is left for the next run, the run's first day is not, so a record that always fails cannot stall the request.
+      let dayErrors = 0
+      let dayRows = 0
+      for (let attempt = 1; attempt <= DAY_ATTEMPTS; attempt++) {
+        const joined = await runReadJoiner(db, reader, {
+          sessionIds: [ids[cursor]!],
+          deepRescan: true,
+          scoped: true,
+          now,
+          window: dayWindow(requestedAt, lookback, day),
+        })
+        lookbackDaysApplied = joined.lookbackDaysApplied ?? lookbackDaysApplied
+        dayErrors = joined.errors + joined.signalErrors
+        dayRows += joined.attributionRowsWritten
+        if (dayErrors === 0 || Date.now() >= deadline) break
+      }
+      rowsThisRun += dayRows
+      if (dayErrors > 0 && Date.now() >= deadline && daysThisRun > 0) {
+        await db.execute(sql`
+          UPDATE telemetry_recovery_request
+             SET rows_written = rows_written + ${dayRows}, claimed_at = now()
+           WHERE id = ${req.id}::uuid
+        `)
+        break
+      }
       errorsThisRun += dayErrors
       daysThisRun += 1
       heapPeak = Math.max(heapPeak, process.memoryUsage().heapUsed)
@@ -191,7 +207,7 @@ export async function runTelemetryRecovery(
            SET cursor_index = ${cursor},
                cursor_day = ${day},
                instances_processed = ${cursor},
-               rows_written = rows_written + ${joined.attributionRowsWritten},
+               rows_written = rows_written + ${dayRows},
                errors = errors + ${dayErrors},
                claimed_at = now()
          WHERE id = ${req.id}::uuid

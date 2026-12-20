@@ -13,6 +13,7 @@ export const CODE_PATHS = [
   'lib',
   'plugin',
   'copilot-plugin',
+  'codex-plugin',
   'drizzle',
   'scripts',
   'tools',
@@ -28,6 +29,36 @@ export const CODE_PATHS = [
   'vitest.config.ts',
   'Dockerfile',
 ]
+
+// why(invariant): the owner may tune RISK_PATHS; a push touching none needs no recorded review, GitHub's Copilot PR review covers every push
+export const RISK_PATHS = [
+  'server/usage/',
+  'server/reconciliation/',
+  'server/attribution/',
+  'server/ai-budget/',
+  'server/utils/tag-session',
+  'server/mcp/reclassify',
+  'server/mcp/flows',
+  'server/mcp/forms',
+  'server/workers/',
+  'drizzle/migrations/',
+  'server/auth/',
+  'server/db/rls',
+  'server/db/request-rls',
+  'server/db/machine-rls',
+  'server/middleware/',
+  'shared/auth/',
+  'infra/',
+  '.github/workflows/',
+  'tools/publish/',
+  'scripts/build.sh',
+]
+
+export const REVIEW_PROMPT = 'scripts/external-review-prompt.md'
+
+export function isRiskPath(file) {
+  return RISK_PATHS.some((p) => String(file).startsWith(p))
+}
 
 export function isPush(command) {
   return pushCommands(command).length > 0 || (mayRunGit(command) && unmodelledForm(command) !== null)
@@ -82,6 +113,79 @@ export function reviewedFingerprints(text) {
   )
 }
 
+export function parseLedger(text) {
+  return String(text ?? '')
+    .split('\n')
+    .map((l) => l.split('\t').map((c) => c.trim()))
+    .filter((c) => c[0])
+    .map(([fp, sha, at, file, credits, tokens, findings]) => ({
+      fp,
+      sha: sha || null,
+      at: at || null,
+      file: file || null,
+      credits: credits && credits !== '-' ? Number(credits) : null,
+      tokens: tokens && tokens !== '-' ? tokens : null,
+      findings: findings && findings !== '-' ? Number(findings) : null,
+    }))
+}
+
+const scale = (n) => {
+  const m = /^([\d.,]+)([kKmM]?)$/.exec(n)
+  return m ? Number(m[1].replace(/,/g, '')) * { '': 1, k: 1e3, m: 1e6 }[m[2].toLowerCase()] : null
+}
+
+export function parseReviewOutput(text) {
+  const t = String(text ?? '')
+  const credits = /^\s*AI Credits\s+([\d.,]+)/m.exec(t)
+  const tokens = /^\s*Tokens\s+↑\s*([\d.,]+[kKmM]?)[^\n]*?↓\s*([\d.,]+[kKmM]?)/m.exec(t)
+  return {
+    credits: credits ? Number(credits[1].replace(/,/g, '')) : null,
+    tokens: tokens ? `↑${tokens[1]} ↓${tokens[2]}` : null,
+    findings: (t.match(/^\d+\. \*\*/gm) ?? []).length,
+  }
+}
+
+export function ledgerLine({ fp, sha, at, file }, parsed) {
+  return `${fp}\t${sha}\t${at}\t${file}\t${parsed.credits ?? '-'}\t${parsed.tokens ?? '-'}\t${parsed.findings ?? '-'}\n`
+}
+
+export function formatReport(entries) {
+  const out = []
+  let credits = 0
+  let up = 0
+  let down = 0
+  let findings = 0
+  for (const e of entries) {
+    out.push(
+      `${(e.at ?? '?').slice(0, 10)}  credits ${e.credits ?? '-'}  tokens ${e.tokens ?? '-'}  findings ${e.findings ?? '-'}  ${(e.sha ?? '').slice(0, 10)}`,
+    )
+    credits += e.credits ?? 0
+    findings += e.findings ?? 0
+    const m = /^↑(\S+) ↓(\S+)$/.exec(e.tokens ?? '')
+    if (m) {
+      up += scale(m[1]) ?? 0
+      down += scale(m[2]) ?? 0
+    }
+  }
+  out.push(`total: ${entries.length} reviews, credits ${Math.round(credits * 100) / 100}, tokens ↑${Math.round(up)} ↓${Math.round(down)}, findings ${findings}`)
+  return out.join('\n')
+}
+
+export function earlierReviewCovers(shas, newRisk, git = gitDefault) {
+  if (!Array.isArray(newRisk)) return false
+  const risky = new Set(newRisk)
+  for (const sha of shas) {
+    try {
+      git(['merge-base', '--is-ancestor', sha, 'HEAD'])
+      const since = git(['diff', '--name-only', '-z', '--no-renames', '--no-relative', sha, 'HEAD']).split('\0').filter(Boolean)
+      if (!since.some((f) => risky.has(f))) return true
+    } catch {
+      continue
+    }
+  }
+  return false
+}
+
 export function newCodeFiles(base, git = gitDefault) {
   try {
     const pathspecs = CODE_PATHS.map((p) => `:(top)${p}`)
@@ -111,14 +215,16 @@ function pushBase(git = gitDefault) {
   }
 }
 
-export function decide({ command, head, base, reviewed, branch = null, pushRedirected = false, newCode = null }) {
+export function decide({ command, head, base, reviewed, branch = null, pushRedirected = false, newCode = null, newRisk = null, coveredEarlier = false }) {
   if (!isPush(command)) return { allow: true, reason: 'not a push' }
   if (pushSkipsReview(command)) return { allow: true, reason: 'skipped explicitly' }
   const unmodelled = unmodelledForm(command, branch, pushRedirected)
   if (unmodelled) return { allow: false, unmodelled }
   if (head === base) return { allow: true, reason: 'no code change' }
   if (Array.isArray(newCode) && newCode.length === 0) return { allow: true, reason: 'only code already on origin/main' }
+  if (Array.isArray(newRisk) && newRisk.length === 0) return { allow: true, reason: 'no risk path touched' }
   if (reviewed.has(head)) return { allow: true, reason: 'reviewed' }
+  if (coveredEarlier) return { allow: true, reason: 'reviewed at an earlier head; no risk path touched since' }
   return { allow: false }
 }
 
@@ -126,15 +232,19 @@ function judge(command, extra = {}) {
   const base = pushBase()
   const ledger = ledgerPath()
   const newCode = newCodeFiles(base)
+  const newRisk = Array.isArray(newCode) ? newCode.filter(isRiskPath) : null
+  const text = existsSync(ledger) ? readFileSync(ledger, 'utf8') : ''
   const d = decide({
     command,
     head: codeFingerprint('HEAD'),
     base: codeFingerprint(base),
-    reviewed: reviewedFingerprints(existsSync(ledger) ? readFileSync(ledger, 'utf8') : ''),
+    reviewed: reviewedFingerprints(text),
     newCode,
+    newRisk,
+    coveredEarlier: newRisk?.length ? earlierReviewCovers(parseLedger(text).map((e) => e.sha).filter(Boolean), newRisk) : false,
     ...extra,
   })
-  return { d, base, newCode }
+  return { d, base, newCode, newRisk }
 }
 
 function listed(files) {
@@ -157,7 +267,7 @@ function main(argv) {
     }
     if (!isPush(command)) return 0
     try {
-      const { d, base, newCode } = judge(command, {
+      const { d, base, newRisk } = judge(command, {
         branch: currentBranch(gitDefault),
         pushRedirected: pushConfigRedirects(gitDefault),
       })
@@ -165,11 +275,11 @@ function main(argv) {
         deny(`External-review gate: cannot check this push: ${d.unmodelled}.`)
       } else if (!d.allow) {
         deny(
-          `External-review gate: this push changes code (${CODE_PATHS.join(', ')}) against ${base} and no external review is recorded for it` +
-            (newCode?.length ? ` (new here, not on origin/main: ${listed(newCode)}). ` : '. ') +
-            `Run an external review of \`git diff ${base}...HEAD\` (CLAUDE.md "Review shapes": copilot or another non-Claude executor), ` +
-            'do ONE fix pass, then `node scripts/check-external-review.mjs --record <review-output-file>` and push again. ' +
-            'Emergency only: prefix the push with SKIP_EXTERNAL_REVIEW=1.',
+          `External-review gate: this push changes a risk path against ${base} and no external review is recorded for it` +
+            (newRisk?.length ? ` (${listed(newRisk)}). ` : '. ') +
+            `Run ONE external review at the ready head of the PR with the template ${REVIEW_PROMPT} (review the whole PR: \`git diff origin/main...HEAD\`; ` +
+            'copilot or another non-Claude executor), do ONE fix pass, then `node scripts/check-external-review.mjs --record <review-output-file>` and push again. ' +
+            `Risk paths: ${RISK_PATHS.join(', ')}. Emergency only: prefix the push with SKIP_EXTERNAL_REVIEW=1.`,
         )
       }
     } catch {
@@ -184,12 +294,23 @@ function main(argv) {
       return 2
     }
     const fp = codeFingerprint('HEAD')
-    appendFileSync(ledgerPath(), `${fp}\t${gitDefault(['rev-parse', 'HEAD'])}\t${new Date().toISOString()}\t${resolve(file)}\n`)
-    console.log(`recorded: code state ${fp.slice(0, 12)} reviewed (${file})`)
+    const parsed = parseReviewOutput(readFileSync(file, 'utf8'))
+    appendFileSync(
+      ledgerPath(),
+      ledgerLine({ fp, sha: gitDefault(['rev-parse', 'HEAD']), at: new Date().toISOString(), file: resolve(file) }, parsed),
+    )
+    console.log(
+      `recorded: code state ${fp.slice(0, 12)} reviewed (${file}); credits ${parsed.credits ?? '-'}, tokens ${parsed.tokens ?? '-'}, findings ${parsed.findings}`,
+    )
+    return 0
+  }
+  if (argv[0] === '--report') {
+    const ledger = ledgerPath()
+    console.log(formatReport(parseLedger(existsSync(ledger) ? readFileSync(ledger, 'utf8') : '')))
     return 0
   }
   if (argv[0] === '--status') {
-    const { d, base, newCode } = judge('git push', {
+    const { d, base, newCode, newRisk } = judge('git push', {
       branch: currentBranch(gitDefault),
       pushRedirected: pushConfigRedirects(gitDefault),
     })
@@ -198,11 +319,11 @@ function main(argv) {
         ? `push refused whatever the review: ${d.unmodelled}`
         : d.allow
           ? `push allowed (${d.reason}, against ${base})`
-          : `push needs an external review (code changed against ${base}${newCode?.length ? `; new here, not on origin/main: ${listed(newCode)}` : ''})`,
+          : `push needs an external review (risk path changed against ${base}${newRisk?.length ? `: ${listed(newRisk)}` : newCode ? '' : ' (change set unknown)'})`,
     )
     return 0
   }
-  console.error('usage: --hook | --record <review-output-file> | --status')
+  console.error('usage: --hook | --record <review-output-file> | --report | --status')
   return 2
 }
 

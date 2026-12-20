@@ -70,6 +70,7 @@ var workers = [
   // Reconciliation engine (Phase 0 foundation). Clean no-op until adapters register
   // (no reconciled provider scope / no resolver) — safe to schedule now.
   { name: 'reconciliation-sync', cron: '0 */1 * * *' }
+  { name: 'openai-workspace-sync', cron: '15 */2 * * *' }
   { name: 'identity-sync', cron: '0 3 * * *' }
   // §A usage completeness: per-(teammate, day) API-vs-OTel reconciliation (unaccounted +
   // over-emission).
@@ -169,6 +170,7 @@ var workers = [
   // Weekly per-teammate burn-rate spike nudge (governance-dial threshold, region
   // overridable). Same §A COMPLETE spend source.
   { name: 'velocity-watch', cron: '50 23 * * 0' }
+  { name: 'finops-levers', cron: '20 * * * *' }
   { name: 'pending-placement-gc', cron: '0 4 * * *' }
   // Workstream B (governance is data): bounded/resumable historical
   // governance-key backfill (provider_org_id/provider_enterprise_id on

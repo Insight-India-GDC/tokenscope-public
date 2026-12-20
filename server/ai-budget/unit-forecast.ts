@@ -32,7 +32,7 @@ import type {
 } from '../../shared/ai-budget/unit-forecast'
 import { BILLED_TOTAL_CLASSES, providerPredicate } from '../billed/billed-classes'
 import { billedSettled, contiguousThrough } from '../billed/billed-settled'
-import { cheaperModelPriceRatio, fetchCatalog, fetchRateLines, resolveTier } from '../usage/insights'
+import { fetchCatalog, fetchRateLines, notPricedText, priceFrontierMove, resolveTier } from '../usage/insights'
 import { rollupLive } from '../usage/m365-lane'
 import { readUnitBudgetMonths } from './budget-reader'
 import {
@@ -107,22 +107,21 @@ async function readGithubShape(tx: Tx, unitId: string, from: string, to: string)
     SELECT r.period_date::text AS day, SUM(r.actual_usd)::text AS usd
       FROM reconciliation_record r
      WHERE r.provider = 'github' AND r.cost_owning_unit_id = ${unitId}::uuid
-       AND r.category IN ('copilot_interactive', 'copilot_coding_agent')
+       AND r.category IN ('copilot_interactive', 'copilot_code_review', 'copilot_coding_agent')
        AND r.status IN ('proposed', 'applied')
        AND r.period_date >= ${from}::date AND r.period_date < ${to}::date
      GROUP BY r.period_date`)
   return new Map([...rows].map((r) => [r.day, Number(r.usd)]))
 }
 
-async function readModelSpend(tx: Tx, unitId: string, window: { from: string; to: string }): Promise<{ model: string | null; usd: number }[]> {
-  const rows = await tx.execute<{ model: string | null; usd: string }>(sql`
-    SELECT r.model, SUM(r.cost_usd)::text AS usd
+async function readModelSpend(tx: Tx, unitId: string, window: { from: string; to: string }): Promise<{ tool: string; model: string | null; usd: number }[]> {
+  const rows = await tx.execute<{ tool: string; model: string | null; usd: string }>(sql`
+    SELECT r.tool, r.model, SUM(r.cost_usd)::text AS usd
       FROM ${rollupLive} r ${placedInUnit(unitId)}
      WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date AND ${providerPredicate('anthropic', sql`r.tool`)}
-     GROUP BY r.model
-     HAVING SUM(r.cost_usd) > 0
-     ORDER BY SUM(r.cost_usd) DESC, r.model NULLS LAST`)
-  return [...rows].map((r) => ({ model: r.model, usd: Number(r.usd) }))
+     GROUP BY r.tool, r.model
+     HAVING SUM(r.cost_usd) > 0`)
+  return [...rows].map((r) => ({ tool: r.tool, model: r.model, usd: Number(r.usd) }))
 }
 
 async function readTypicalPerson(tx: Tx, unitId: string, window: { from: string; to: string }): Promise<UnitForecastTypicalPerson[]> {
@@ -343,13 +342,21 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
   let modelMix: UnitForecastModelMix | null = null
   const totalUsd = spend.reduce((a, r) => a + r.usd, 0)
   if (totalUsd > 0) {
-    const [catalog, lines] = await Promise.all([fetchCatalog(tx), fetchRateLines(tx)])
-    const rows = spend.map((r) => ({ model: r.model ?? 'unknown', tier: r.model === null ? null : resolveTier(r.model, catalog), usd: round2(r.usd) }))
+    const [catalog, lines] = await Promise.all([fetchCatalog(tx), fetchRateLines(tx, { costOwningUnitId: unitId })])
+    const byModel = new Map<string | null, number>()
+    for (const r of spend) byModel.set(r.model, (byModel.get(r.model) ?? 0) + r.usd)
+    const rows = [...byModel]
+      .sort((a, b) => b[1] - a[1] || (a[0] === null ? 1 : b[0] === null || a[0] < b[0] ? -1 : 1))
+      .map(([model, usd]) => ({ model: model ?? 'unknown', tier: model === null ? null : resolveTier(model, catalog), usd: round2(usd) }))
     const frontier = rows.filter((r) => r.tier === 'frontier')
     const classified = rows.filter((r) => r.tier !== null).reduce((a, r) => a + r.usd, 0)
     const frontierUsd = frontier.reduce((a, r) => a + r.usd, 0)
-    const top = [...frontier].sort((a, b) => b.usd - a.usd)[0]?.model ?? null
-    const { ratio, method } = cheaperModelPriceRatio(lines, top ?? '')
+    const top = frontier[0]?.model ?? null
+    const move = priceFrontierMove(
+      spend.flatMap((r) => (r.model !== null && resolveTier(r.model, catalog) === 'frontier' ? [{ tool: r.tool, model: r.model, cost_usd: r.usd }] : [])),
+      lines,
+    )
+    const priced = move.pricedUsd > 0
     modelMix = {
       window: mixWindow,
       windowMonths: MIX_MONTHS,
@@ -358,8 +365,11 @@ export async function loadUnitForecast(tx: Tx, args: { unitId: string; clock: Se
       frontierMonthlyUsd: round2(frontierUsd / MIX_MONTHS),
       frontierShare: classified > 0 ? Number((frontierUsd / classified).toFixed(4)) : null,
       topFrontierModel: top,
-      cheaperModelPriceRatio: Number(ratio.toFixed(4)),
-      ratioMethod: method,
+      pricedFrontierUsd: round2(move.pricedUsd),
+      cheaperModelPriceRatio: priced ? Number((1 - move.saving / move.pricedUsd).toFixed(4)) : null,
+      frontierGaps: move.gaps,
+      ratioMethod: priced ? "each frontier model's own rate line against the newest workhorse line on its card" : 'not priced',
+      notPriced: priced ? null : notPricedText(move.unpricedModels.filter((m) => !move.noWorkhorseModels.includes(m)), move.noWorkhorseModels),
       rows,
     }
   }

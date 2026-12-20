@@ -44,7 +44,7 @@
           "has_open_review": false
         }
       ],
-      "cost_centre": "APAC · CTO APAC",
+      "cost_centre": "APAC \u00b7 CTO APAC",
       "billing_states": [
         {
           "tool": "claude-code",
@@ -70,10 +70,73 @@
       }
     },
     "window_days": 30,
-    "series": [],
-    "series_by_model": [],
+    "series": [
+      {
+        "day": "2026-04-25",
+        "cost_usd": "13.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-05",
+        "cost_usd": "350.00",
+        "tokens": 700000
+      },
+      {
+        "day": "2026-05-10",
+        "cost_usd": "5.00",
+        "tokens": 10000
+      },
+      {
+        "day": "2026-05-14",
+        "cost_usd": "11.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-15",
+        "cost_usd": "7.00",
+        "tokens": 1000
+      }
+    ],
+    "series_by_model": [
+      {
+        "day": "2026-04-25",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "13.00"
+      },
+      {
+        "day": "2026-05-05",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "350.00"
+      },
+      {
+        "day": "2026-05-10",
+        "model": "Not split by model",
+        "cost_usd": "5.00"
+      },
+      {
+        "day": "2026-05-14",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "11.00"
+      },
+      {
+        "day": "2026-05-15",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "7.00"
+      }
+    ],
     "mix": {
-      "by_model": [],
+      "by_model": [
+        {
+          "model": "claude-sonnet-4-6",
+          "tokens": 703000,
+          "cost_usd": "381.00"
+        },
+        {
+          "model": "Not split by model",
+          "tokens": 10000,
+          "cost_usd": "5.00"
+        }
+      ],
       "by_token_type": [],
       "buckets": [
         {
@@ -135,10 +198,11 @@
       }
     },
     "fidelity": {
-      "window_cost_usd": "0.00",
+      "window_cost_usd": "386.00",
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
+    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -403,7 +467,7 @@
           "has_open_review": false
         }
       ],
-      "cost_centre": "APAC · CTO APAC",
+      "cost_centre": "APAC \u00b7 CTO APAC",
       "billing_states": [
         {
           "tool": "claude-code",
@@ -429,10 +493,73 @@
       }
     },
     "window_days": 30,
-    "series": [],
-    "series_by_model": [],
+    "series": [
+      {
+        "day": "2026-04-25",
+        "cost_usd": "13.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-05",
+        "cost_usd": "350.00",
+        "tokens": 700000
+      },
+      {
+        "day": "2026-05-10",
+        "cost_usd": "5.00",
+        "tokens": 10000
+      },
+      {
+        "day": "2026-05-14",
+        "cost_usd": "11.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-15",
+        "cost_usd": "7.00",
+        "tokens": 1000
+      }
+    ],
+    "series_by_model": [
+      {
+        "day": "2026-04-25",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "13.00"
+      },
+      {
+        "day": "2026-05-05",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "350.00"
+      },
+      {
+        "day": "2026-05-10",
+        "model": "Not split by model",
+        "cost_usd": "5.00"
+      },
+      {
+        "day": "2026-05-14",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "11.00"
+      },
+      {
+        "day": "2026-05-15",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "7.00"
+      }
+    ],
     "mix": {
-      "by_model": [],
+      "by_model": [
+        {
+          "model": "claude-sonnet-4-6",
+          "tokens": 703000,
+          "cost_usd": "381.00"
+        },
+        {
+          "model": "Not split by model",
+          "tokens": 10000,
+          "cost_usd": "5.00"
+        }
+      ],
       "by_token_type": [],
       "buckets": [
         {
@@ -494,10 +621,11 @@
       }
     },
     "fidelity": {
-      "window_cost_usd": "0.00",
+      "window_cost_usd": "386.00",
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
+    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -766,7 +894,7 @@
           "has_open_review": false
         }
       ],
-      "cost_centre": "APAC · CTO APAC",
+      "cost_centre": "APAC \u00b7 CTO APAC",
       "billing_states": [
         {
           "tool": "claude-code",
@@ -792,10 +920,73 @@
       }
     },
     "window_days": 30,
-    "series": [],
-    "series_by_model": [],
+    "series": [
+      {
+        "day": "2026-04-25",
+        "cost_usd": "13.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-05",
+        "cost_usd": "350.00",
+        "tokens": 700000
+      },
+      {
+        "day": "2026-05-10",
+        "cost_usd": "5.00",
+        "tokens": 10000
+      },
+      {
+        "day": "2026-05-14",
+        "cost_usd": "11.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-15",
+        "cost_usd": "7.00",
+        "tokens": 1000
+      }
+    ],
+    "series_by_model": [
+      {
+        "day": "2026-04-25",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "13.00"
+      },
+      {
+        "day": "2026-05-05",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "350.00"
+      },
+      {
+        "day": "2026-05-10",
+        "model": "Not split by model",
+        "cost_usd": "5.00"
+      },
+      {
+        "day": "2026-05-14",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "11.00"
+      },
+      {
+        "day": "2026-05-15",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "7.00"
+      }
+    ],
     "mix": {
-      "by_model": [],
+      "by_model": [
+        {
+          "model": "claude-sonnet-4-6",
+          "tokens": 703000,
+          "cost_usd": "381.00"
+        },
+        {
+          "model": "Not split by model",
+          "tokens": 10000,
+          "cost_usd": "5.00"
+        }
+      ],
       "by_token_type": [],
       "buckets": [
         {
@@ -857,10 +1048,11 @@
       }
     },
     "fidelity": {
-      "window_cost_usd": "0.00",
+      "window_cost_usd": "386.00",
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
+    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -1164,7 +1356,7 @@
           "has_open_review": false
         }
       ],
-      "cost_centre": "APAC · CTO APAC",
+      "cost_centre": "APAC \u00b7 CTO APAC",
       "billing_states": [
         {
           "tool": "claude-code",
@@ -1190,10 +1382,73 @@
       }
     },
     "window_days": 30,
-    "series": [],
-    "series_by_model": [],
+    "series": [
+      {
+        "day": "2026-04-25",
+        "cost_usd": "13.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-05",
+        "cost_usd": "350.00",
+        "tokens": 700000
+      },
+      {
+        "day": "2026-05-10",
+        "cost_usd": "5.00",
+        "tokens": 10000
+      },
+      {
+        "day": "2026-05-14",
+        "cost_usd": "11.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-15",
+        "cost_usd": "7.00",
+        "tokens": 1000
+      }
+    ],
+    "series_by_model": [
+      {
+        "day": "2026-04-25",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "13.00"
+      },
+      {
+        "day": "2026-05-05",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "350.00"
+      },
+      {
+        "day": "2026-05-10",
+        "model": "Not split by model",
+        "cost_usd": "5.00"
+      },
+      {
+        "day": "2026-05-14",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "11.00"
+      },
+      {
+        "day": "2026-05-15",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "7.00"
+      }
+    ],
     "mix": {
-      "by_model": [],
+      "by_model": [
+        {
+          "model": "claude-sonnet-4-6",
+          "tokens": 703000,
+          "cost_usd": "381.00"
+        },
+        {
+          "model": "Not split by model",
+          "tokens": 10000,
+          "cost_usd": "5.00"
+        }
+      ],
       "by_token_type": [],
       "buckets": [
         {
@@ -1255,10 +1510,11 @@
       }
     },
     "fidelity": {
-      "window_cost_usd": "0.00",
+      "window_cost_usd": "386.00",
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
+    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {
@@ -1528,7 +1784,7 @@
           "has_open_review": false
         }
       ],
-      "cost_centre": "APAC · CTO APAC",
+      "cost_centre": "APAC \u00b7 CTO APAC",
       "billing_states": [
         {
           "tool": "claude-code",
@@ -1554,10 +1810,73 @@
       }
     },
     "window_days": 30,
-    "series": [],
-    "series_by_model": [],
+    "series": [
+      {
+        "day": "2026-04-25",
+        "cost_usd": "13.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-05",
+        "cost_usd": "350.00",
+        "tokens": 700000
+      },
+      {
+        "day": "2026-05-10",
+        "cost_usd": "5.00",
+        "tokens": 10000
+      },
+      {
+        "day": "2026-05-14",
+        "cost_usd": "11.00",
+        "tokens": 1000
+      },
+      {
+        "day": "2026-05-15",
+        "cost_usd": "7.00",
+        "tokens": 1000
+      }
+    ],
+    "series_by_model": [
+      {
+        "day": "2026-04-25",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "13.00"
+      },
+      {
+        "day": "2026-05-05",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "350.00"
+      },
+      {
+        "day": "2026-05-10",
+        "model": "Not split by model",
+        "cost_usd": "5.00"
+      },
+      {
+        "day": "2026-05-14",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "11.00"
+      },
+      {
+        "day": "2026-05-15",
+        "model": "claude-sonnet-4-6",
+        "cost_usd": "7.00"
+      }
+    ],
     "mix": {
-      "by_model": [],
+      "by_model": [
+        {
+          "model": "claude-sonnet-4-6",
+          "tokens": 703000,
+          "cost_usd": "381.00"
+        },
+        {
+          "model": "Not split by model",
+          "tokens": 10000,
+          "cost_usd": "5.00"
+        }
+      ],
       "by_token_type": [],
       "buckets": [
         {
@@ -1619,10 +1938,11 @@
       }
     },
     "fidelity": {
-      "window_cost_usd": "0.00",
+      "window_cost_usd": "386.00",
       "advisory_cost_usd": "0.00"
     },
     "insights": [],
+    "finops_sees_insights": false,
     "freshness_minutes_ago": "<stable>",
     "aggregate_refreshed_minutes_ago": null,
     "hero_tiles": {

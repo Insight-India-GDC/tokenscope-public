@@ -285,6 +285,33 @@ describe('seats', () => {
     }
   })
 
+  it('FinOps reads seats by the same rule as this endpoint: a connected tenant whose licences were read', async () => {
+    const { opportunities } = await import('../../../server/finops/opportunities')
+    const { resolveServerClock } = await import('../../../shared/reports/clock')
+    const m365Row = async () =>
+      (await opportunities(t.db as never, resolveServerClock(new Date()), null)).licence.find((l) => l.lever === 'm365-copilot-seats')
+    const both = async () => ({
+      endpoint: ((await seatsGet(routeEvent({ method: 'GET', session: platform() }))) as { units: unknown[] }).units.length > 0,
+      finops: (await m365Row())?.unavailable === null,
+      why: (await m365Row())?.unavailable,
+    })
+    expect(await both()).toEqual({ endpoint: true, finops: true, why: null })
+    await t.client`UPDATE m365_seat_read SET licences_read_at = NULL`
+    try {
+      expect(await both()).toEqual({ endpoint: false, finops: false, why: 'not-read' })
+    } finally {
+      await t.client`UPDATE m365_seat_read SET licences_read_at = now()`
+    }
+    const off = await t.client<{ tenant_id: string }[]>`
+      UPDATE m365_tenant SET disconnected_at = now() WHERE disconnected_at IS NULL RETURNING tenant_id`
+    expect(off.length).toBeGreaterThan(0)
+    try {
+      expect(await both()).toEqual({ endpoint: false, finops: false, why: 'not-connected' })
+    } finally {
+      await t.client`UPDATE m365_tenant SET disconnected_at = NULL WHERE tenant_id = ANY(${off.map((r) => r.tenant_id)})`
+    }
+  })
+
   it('no units before a directory read with licences', async () => {
     await t.client`UPDATE m365_seat_read SET licences_read_at = NULL`
     try {

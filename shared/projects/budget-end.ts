@@ -1,4 +1,6 @@
 
+import { shiftUtcDay } from '../reports/clock'
+
 // why(invariant): the warning opens this many UTC days before the last budget day, on the page and in the Inbox alike.
 export const BUDGET_END_WARN_DAYS = 14
 
@@ -13,7 +15,7 @@ export interface BudgetEndFacts {
 
 export interface BudgetEndState {
   lastBudgetDay: string
-  projectLastDay: string
+  projectLastDay: string | null
   daysLeft: number
 }
 
@@ -27,30 +29,29 @@ export function utcDaysBetween(from: string, to: string): number {
 export function budgetEndsWithNothingAfter(f: BudgetEndFacts): BudgetEndState | null {
   if (f.projectEnded || f.openEnded || f.lastBudgetDay === null) return null
   if (f.acknowledgedDay === f.lastBudgetDay) return null
-  // why(invariant): a project with no end date is not warned about; the alert is about a budget that stops short of a known end.
-  if (f.projectLastDay === null || f.projectLastDay <= f.lastBudgetDay) return null
+  // why(invariant): a project that has not ended and has no end date carries on past any budget day; one with an end date only when that end is later.
+  if (f.projectLastDay !== null && f.projectLastDay <= f.lastBudgetDay) return null
   const daysLeft = utcDaysBetween(f.today, f.lastBudgetDay)
   if (daysLeft > BUDGET_END_WARN_DAYS) return null
   return { lastBudgetDay: f.lastBudgetDay, projectLastDay: f.projectLastDay, daysLeft }
 }
 
-const daysInMonth = (y: number, m0: number): number => new Date(Date.UTC(y, m0 + 1, 0)).getUTCDate()
-const dayMs = (day: string): number => Date.parse(`${day}T00:00:00.000Z`)
+const monthIndex = (day: string): number => Number(day.slice(0, 4)) * 12 + Number(day.slice(5, 7)) - 1
+const isMonthStart = (day: string): boolean => day.slice(8, 10) === '01'
+const monthStartOf = (index: number): string => `${Math.floor(index / 12)}-${String((index % 12) + 1).padStart(2, '0')}-01`
+const isUtcMidnight = (iso: string): boolean => /^T00:00:00(\.0+)?Z$/.test(iso.slice(10))
 
-// why(invariant): a stretch of UTC days counts each calendar month by the share of it covered, so a whole month is 1 and a half month 0.5, whatever the month's length.
-export function monthsSpanned(fromDay: string, untilDay: string): number {
-  let months = 0
-  let cursor = dayMs(fromDay)
-  const end = dayMs(untilDay)
-  while (cursor < end) {
-    const d = new Date(cursor)
-    const dim = daysInMonth(d.getUTCFullYear(), d.getUTCMonth())
-    const monthEnd = Date.UTC(d.getUTCFullYear(), d.getUTCMonth() + 1, 1)
-    const stop = Math.min(end, monthEnd)
-    months += (stop - cursor) / 86_400_000 / dim
-    cursor = stop
-  }
-  return months
+// why(invariant): a budget is in force in full in every UTC calendar month its '[)' range touches, so a range ending mid-month covers the rest of that month: its cover ends at the first UTC month start at or after its exclusive end (the end itself when it is one).
+export function coverEndOf(untilIso: string): string {
+  const day = untilIso.slice(0, 10)
+  if (isMonthStart(day) && isUtcMidnight(untilIso)) return untilIso
+  return `${monthStartOf(monthIndex(day) + 1)}T00:00:00.000000Z`
+}
+
+// why(invariant): the UTC calendar months a stretch [fromDay, untilDay) touches, each counted whole, however little of it the stretch covers.
+export function monthsTouched(fromDay: string, untilDay: string): number {
+  if (!(untilDay > fromDay)) return 0
+  return monthIndex(shiftUtcDay(untilDay, -1)) - monthIndex(fromDay) + 1
 }
 
 export interface RenewalTerms {
@@ -59,13 +60,24 @@ export interface RenewalTerms {
   months: number
 }
 
-// why(invariant): a budget is a period total, so renewing is the last budget's per-month rate (its total, top-ups included, over its months) times the months renewed.
-export function renewalTerms(last: { totalUsd: number; fromDay: string; untilDay: string }, renew: { fromDay: string; untilDay: string }): RenewalTerms | null {
-  const lastMonths = monthsSpanned(last.fromDay, last.untilDay)
-  const months = monthsSpanned(renew.fromDay, renew.untilDay)
-  if (!(lastMonths > 0) || !(months > 0)) return null
-  const rate = last.totalUsd / lastMonths
-  return { monthlyUsd: Math.round(rate * 100) / 100, totalUsd: Math.round(rate * months * 100) / 100, months }
+// why(invariant): a baseline budget is an amount a month, in force in full in every UTC calendar month it touches, so renewing keeps that amount a month and the total is that amount times the whole months the renewal touches, never prorated; one-off top-ups are not carried into it.
+export function renewalTerms(monthlyUsd: number, renew: { fromDay: string; untilDay: string }): RenewalTerms | null {
+  const months = monthsTouched(renew.fromDay, renew.untilDay)
+  if (!(monthlyUsd > 0) || !(months > 0)) return null
+  const monthly = Math.round(monthlyUsd * 100) / 100
+  return { monthlyUsd: monthly, totalUsd: Math.round(monthly * months * 100) / 100, months }
+}
+
+// why(invariant): a project with no end date renews for as long again as its last budget, from the month start its cover ends at; whole calendar months renew as the same number of months, any other period as the same number of UTC days. A budget that lapsed long ago renews by as many whole periods as it takes to cover today, so one Renew closes the gap instead of filling one past period at a time.
+export function renewalUntilDay(last: { fromDay: string; untilDay: string }, startDay: string, today: string): string | null {
+  const days = utcDaysBetween(last.fromDay, last.untilDay)
+  if (!(days > 0)) return null
+  const months = isMonthStart(last.fromDay) && isMonthStart(last.untilDay) && isMonthStart(startDay) ? monthIndex(last.untilDay) - monthIndex(last.fromDay) : null
+  let until = startDay
+  do {
+    until = months !== null ? monthStartOf(monthIndex(until) + months) : shiftUtcDay(until, days)
+  } while (until <= today)
+  return until
 }
 
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec']

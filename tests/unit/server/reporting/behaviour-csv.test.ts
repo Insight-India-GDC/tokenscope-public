@@ -1,7 +1,7 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
 import { tierExposureToCsv, perDeveloperToCsv } from '../../../../server/reporting/behaviour-csv'
-import { buildTierExposure } from '../../../../server/reporting/engine/tier-exposure'
+import { buildTierExposure } from './tier-fixture'
 import { buildPerDeveloperSeries } from '../../../../shared/reports/per-developer'
 import type { CatalogEntry } from '../../../../server/usage/insights'
 
@@ -56,9 +56,21 @@ describe('tierExposureToCsv', () => {
     expect(github).toEqual(['(no data yet),github,,,interactions,2026-06-01'])
   })
 
-  it('carries a mix-only provider’s credits on their own unbanded row', () => {
+  it('exports wholly unpriced Codex usage as an indicative unbanded row with its tokens', () => {
+    const codex = buildTierExposure(
+      [fact({ provider: 'openai', model: 'gpt-5', tokens: '400', token_rows: 1, unpriced: true })],
+      CATALOG,
+      new Set(['openai']),
+      WINDOW,
+    )
+    const out = tierExposureToCsv(codex, META).trim().split('\n')
+    expect(out).toContain('(unbanded — indicative),openai,0.00,400,tokens,2026-06-01')
+    expect(out.some((l) => l.startsWith('# openai (Codex) is indicative'))).toBe(true)
+  })
+
+  it('carries money the provider gave no model for on its own unbanded row', () => {
     const mixed = buildTierExposure(
-      [fact({ provider: 'github', model: 'gpt-5-mini', spend: '250.00' })],
+      [fact({ provider: 'github', model: null, spend: '250.00' })],
       CATALOG,
       new Set(['anthropic', 'github']),
       WINDOW,

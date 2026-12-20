@@ -30,6 +30,29 @@ export function flagValue(argv, i, flag, { allowLeadingDash = false } = {}) {
   return v
 }
 
+const HANDOFF_STDIN_MAX = 1024
+
+// why(security): the handoff code is single use and argv is visible to every local user in `ps`; stdin is not, so a caller on a shared host passes it here instead of --handoff-code.
+export async function readHandoffCodeFromStdin(stream = process.stdin) {
+  let text = ''
+  stream.setEncoding('utf8')
+  // why(security): stop at the first newline so a parent that writes the code but keeps stdin open cannot hang the redeem
+  for await (const chunk of stream) {
+    text += chunk
+    const eol = text.search(/[\r\n]/)
+    if (eol >= 0) {
+      text = text.slice(0, eol)
+      break
+    }
+    if (text.length > HANDOFF_STDIN_MAX) throw argvError('handoff code on stdin is too long', 'stdin-too-long')
+  }
+  if (text.length > HANDOFF_STDIN_MAX) throw argvError('handoff code on stdin is too long', 'stdin-too-long')
+  const code = text.trim()
+  if (!code) throw argvError('--handoff-code-stdin was given but stdin held no code', 'stdin-empty')
+  if (/\s/.test(code)) throw argvError('handoff code on stdin must be a single token', 'stdin-malformed')
+  return code
+}
+
 export function assertKnownFlag(token) {
   if (typeof token === 'string' && token.startsWith('--')) {
     throw argvError(`unknown flag: ${safeToken(token)}`, 'unknown-flag')

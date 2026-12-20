@@ -5,7 +5,7 @@ import { Socket } from 'node:net'
 import { readFileSync } from 'node:fs'
 import { getPublicRequestURL, isPublicOriginTrusted } from '../../../server/utils/public-url'
 import authServerMetadataHandler from '../../../server/routes/.well-known/oauth-authorization-server.get'
-import { handleProtectedResourceMetadata } from '../../../server/routes/.well-known/oauth-protected-resource/handler'
+import { handleProtectedResourceMetadata } from '../../../server/auth/protected-resource-metadata'
 
 function makeEvent(headers: Record<string, string>): H3Event {
   const req = new IncomingMessage(new Socket())
@@ -135,7 +135,7 @@ describe('.well-known OAuth metadata handlers — Vary + Cache-Control (cache-po
     varyOrNonPublicCacheControl(event.node.res as ServerResponse)
   })
 
-  it('oauth-protected-resource/handler.ts emits a Vary covering the forwarded-host headers (or a non-public Cache-Control)', () => {
+  it('protected-resource-metadata emits a Vary covering the forwarded-host headers (or a non-public Cache-Control)', () => {
     delete process.env.AZURE_FRONT_DOOR_ID
     delete process.env.APP_PUBLIC_ORIGIN
     const event = makeEvent({})

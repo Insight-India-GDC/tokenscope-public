@@ -405,7 +405,7 @@ describe('runReadJoiner — session_assignment fallback (§13)', () => {
     expect(y[0]!.project_id).toBeNull()
   })
 
-  it('emitted hash still WINS over the assignment (B′ precedence)', async () => {
+  it("the person's tag wins over an emitted hash", async () => {
     const reader = new StubReader(
       new Map([[INST, [
         { tokens: 1500, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-05-24T16:04:00Z', claudeSessionId: CONV_X, projectCodeHash: 'h-bhp-anl' },
@@ -416,7 +416,7 @@ describe('runReadJoiner — session_assignment fallback (§13)', () => {
     const r = await t.client<{ project_id: string }[]>`
       SELECT project_id::text AS project_id FROM attribution_record
       WHERE instance_id = ${INST}::uuid AND tokens = 1500`
-    expect(r[0]!.project_id).toBe('99999999-9999-9999-9999-999999999999')
+    expect(r[0]!.project_id).toBe('44444444-4444-4444-4444-444444444444')
   })
 
   it('stamps the conversation activity onto newly-joined rows (mig 0020)', async () => {

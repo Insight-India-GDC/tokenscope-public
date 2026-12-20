@@ -1,9 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import {
-  buildTierExposure,
-  type TierExposureFactRow,
-} from '../../../../server/reporting/engine/tier-exposure'
+import { buildTierExposure, type Fixture } from './tier-fixture'
 import type { CatalogEntry } from '../../../../server/usage/insights'
 
 const CATALOG: CatalogEntry[] = [
@@ -20,7 +17,7 @@ const CATALOG: CatalogEntry[] = [
 const BOTH = new Set(['anthropic', 'github'])
 const WINDOW = { from: '2026-06-01', to: '2026-06-02' }
 
-function row(over: Partial<TierExposureFactRow> = {}): TierExposureFactRow {
+function row(over: Partial<Fixture> = {}): Fixture {
   return {
     provider: 'anthropic',
     model: 'claude-opus-5',
@@ -93,7 +90,7 @@ describe('buildTierExposure — no fan-out on an overlapping catalog pattern', (
 describe('buildTierExposure — unknown models are shown, never folded into economy', () => {
   it('puts an unseeded model in `unclassified`, with its money intact', () => {
     const out = buildTierExposure(
-      [row({ model: 'gemini-3-ultra', spend: '75.00' })],
+      [row({ model: 'acme-coder-xl', spend: '75.00' })],
       CATALOG,
       BOTH,
       WINDOW,
@@ -106,7 +103,7 @@ describe('buildTierExposure — unknown models are shown, never folded into econ
     const out = buildTierExposure(
       [
         row({ model: null, spend: '10.00' }),
-        row({ model: 'gemini-3-ultra', spend: '20.00' }),
+        row({ model: 'acme-coder-xl', spend: '20.00' }),
       ],
       CATALOG,
       BOTH,
@@ -157,11 +154,11 @@ describe('buildTierExposure — a band with no consumption SAYS SO rather than r
   })
 })
 
-describe('buildTierExposure — a mix-only provider never has its money banded', () => {
-  it('carries Copilot credits whole, with zero in every band', () => {
+describe('buildTierExposure — Copilot money is banded where GitHub billing priced it by model', () => {
+  it('carries day totals whole, with zero in every band, and says why from the rows\' own gap', () => {
     const out = buildTierExposure(
       [
-        row({ provider: 'github', model: 'gpt-5-mini', spend: '250.00' }),
+        row({ provider: 'github', model: null, spend: '250.00' }),
         row({ provider: 'github', model: 'gpt-5-mini', interactions: '80', interaction_rows: 1 }),
         row({ provider: 'github', model: 'gpt-4o', interactions: '20', interaction_rows: 1 }),
       ],
@@ -176,12 +173,57 @@ describe('buildTierExposure — a mix-only provider never has its money banded',
     expect(g.bandedSpendUsd).toBe(0)
     expect(g.bands.every((b) => b.spendUsd === 0)).toBe(true)
     expect(g.unbandedSpendUsd).toBe(250)
-    expect(g.unbandedNote).toMatch(/no model split/i)
-    expect(g.unbandedNote).not.toMatch(/ai_credits_used/)
+    expect(g.unbandedNote).toMatch(/only the day's total/)
+    expect(g.unbandedNote).not.toMatch(/no model split/i)
 
     expect(band(out, 'github', 'economy').consumptionSharePct).toBeCloseTo(0.8, 9)
     expect(band(out, 'github', 'mid').consumptionSharePct).toBeCloseTo(0.2, 9)
     expect(band(out, 'github', 'economy').spendSharePct).toBeNull()
+  })
+
+  it('bands billed per-model money by tier and states no limit when every row has its model', () => {
+    const out = buildTierExposure(
+      [
+        row({ provider: 'github', model: 'gpt-5-mini', spend: '250.00' }),
+        row({ provider: 'github', model: 'gpt-4o', spend: '50.00' }),
+        row({ provider: 'github', model: 'gpt-5-mini', interactions: '80', interaction_rows: 1 }),
+        row({ provider: 'github', model: 'gpt-4o', interactions: '20', interaction_rows: 1 }),
+      ],
+      CATALOG,
+      BOTH,
+      WINDOW,
+    )
+    const g = arm(out, 'github')
+    expect(g.kind).toBe('cost-and-tokens')
+    expect(g.unit).toBe('interactions')
+    expect(g.bandedSpendUsd).toBe(300)
+    expect(g.unbandedSpendUsd).toBe(0)
+    expect(band(out, 'github', 'economy').spendUsd).toBe(250)
+    expect(band(out, 'github', 'mid').spendUsd).toBe(50)
+    expect(g.unbandedNote).toBeNull()
+    expect(g.contextWindow).toBeNull()
+  })
+
+  it('a window with both keeps the day-total money in its own band and names it with the day-grain note', () => {
+    const out = buildTierExposure(
+      [
+        row({ provider: 'github', model: 'gpt-5-mini', spend: '250.00' }),
+        row({ provider: 'github', model: null, spend: '40.00' }),
+      ],
+      CATALOG,
+      BOTH,
+      WINDOW,
+    )
+    const g = arm(out, 'github')
+    expect(g.kind).toBe('cost-and-tokens')
+    expect(g.bandedSpendUsd).toBe(290)
+    expect(band(out, 'github', 'no-model').spendUsd).toBe(40)
+    expect(g.unbandedNote).toMatch(/only the day's total/)
+  })
+
+  it('Anthropic money with no model is never described as a day-grain limit', () => {
+    const out = buildTierExposure([row({ model: null, spend: '10.00' })], CATALOG, BOTH, WINDOW)
+    expect(arm(out, 'anthropic').unbandedNote).toBeNull()
   })
 })
 

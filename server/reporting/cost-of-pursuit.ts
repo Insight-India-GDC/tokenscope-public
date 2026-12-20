@@ -4,7 +4,7 @@ import { csvEscape, csvMetaLine } from '../utils/csv-escape'
 import { buildCostOfPursuit, type CostOfPursuit } from '../../shared/schemas/pursuit-outcome'
 import { yearToDate, type FinancialCalendar } from '../../shared/reports/financial-year'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
-import { m365Aggregates, m365DisclosureOf, mergeM365Disclosures, rollupLive, type M365AggregateRow } from '../usage/m365-lane'
+import { m365Aggregates, m365CreditsSql, m365DisclosureOf, mergeM365Disclosures, rollupLive, type M365AggregateRow } from '../usage/m365-lane'
 
 const NO_DAY = 'no completed day yet this financial year'
 
@@ -52,7 +52,7 @@ export async function fetchCostOfPursuit(tx: Tx, frame: CostOfPursuitFrame, regi
     )
     SELECT s.outcome,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE s.is_pursuit OR (u.day < s.changed_on AND (s.pursuit_from IS NULL OR u.day >= s.pursuit_from))), 0)::text AS usd,
-           ${m365Aggregates(sql`u.day`, sql`CASE WHEN s.is_pursuit OR (u.day < s.changed_on AND (s.pursuit_from IS NULL OR u.day >= s.pursuit_from)) THEN u.credits END`)}
+           ${m365Aggregates(sql`u.day`, m365CreditsSql(sql`u.tool`, sql`CASE WHEN s.is_pursuit OR (u.day < s.changed_on AND (s.pursuit_from IS NULL OR u.day >= s.pursuit_from)) THEN u.credits END`))}
       FROM scope s
       JOIN ${rollupLive} u ON u.project_id = s.id
        AND u.day >= ${frame.from}::date AND u.day <= ${frame.to}::date

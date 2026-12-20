@@ -1,3 +1,5 @@
+import { CODEX_TOOL, type CodexProviderRemainder } from '../../shared/usage/openai-surface'
+import { codexCreditEstimate, codexEstimatedUsd, codexMissingRate, codexNativeUsd, codexPricing } from '../usage/codex-pricing'
 import { sql } from 'drizzle-orm'
 import { ACTIVITY_LABEL_MAX, PROJECT_NAME_MAX, cleanDisplayText } from '../../shared/schemas/display-text'
 import { settledArm, splitBounds, type RollupGate } from '../usage/rollup-gate'
@@ -25,6 +27,8 @@ import { baseAllowanceUsd } from './base-allowance'
 import { M365_TOOL, m365RowVisibleSql, hasAmountSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 import { rollupLive, liveOf } from '../usage/m365-lane'
+import { notQuarantinedSql } from '../usage/session-economics'
+import { projectMonthBudget, utcMonthStartOf } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -97,6 +101,8 @@ export interface SurfaceSpend {
 }
 
 export interface UsageSummary {
+  codex?: NonNullable<ReturnType<typeof localCodexUsageOf>>
+  codex_provider?: CodexProviderRemainder
   month_to_date: string
   total_cost_usd: string
   assigned_cost_usd?: string
@@ -112,11 +118,94 @@ export interface UsageSummary {
   note: string
 }
 
+interface UsageFreshnessRow extends Record<string, unknown> {
+  last_event_at: string | null
+  codex_tokens: string | null
+  codex_usd: string | null
+  codex_estimated: boolean | null
+  codex_missing: boolean | null
+  codex_native_usd: boolean | null
+  codex_estimated_usd: boolean | null
+  codex_credits: string | null
+  provider_tokens: string | null
+  provider_usd: string | null
+  provider_credits: string | null
+}
+
+type UsageWindow = { startIso: string; endIso: string }
+
+function localCodexUsageOf(row: UsageFreshnessRow | undefined) {
+  if (!row || row.codex_tokens === null) return null
+  const pricing = codexPricing(
+    row.codex_estimated === true, row.codex_missing === true,
+    row.codex_native_usd === true, row.codex_estimated_usd === true,
+  )
+  const attributedUsd = pricing && pricing !== 'rate-unavailable' ? Number(row.codex_usd).toFixed(2) : null
+  return {
+    source: 'otel-observed' as const,
+    reconciliation: 'pending' as const,
+    pricing,
+    tokens: Number(row.codex_tokens),
+    estimated_usd: !row.codex_native_usd && (row.codex_estimated || row.codex_estimated_usd) ? attributedUsd : null,
+    attributed_usd: attributedUsd,
+    openai_credit_estimate: row.codex_credits,
+  }
+}
+
+function codexProviderRemainderOf(row: UsageFreshnessRow | undefined): CodexProviderRemainder | null {
+  if (!row || (row.provider_usd === null && row.provider_credits === null && row.provider_tokens === null)) {
+    return null
+  }
+  return {
+    source: 'api-reconciled',
+    cost_usd: row.provider_usd,
+    credits: row.provider_credits,
+    tokens: row.provider_tokens === null ? null : Number(row.provider_tokens),
+  }
+}
+
+function readUsageFreshness(tx: Tx, teammateId: string, window: UsageWindow) {
+  const lastDayInclusive = new Date(Date.parse(window.endIso) - 1).toISOString().slice(0, 10)
+  return tx.execute<UsageFreshnessRow>(sql`
+    SELECT (
+      SELECT MAX(ts_event)::text FROM attribution_record WHERE teammate_id = ${teammateId}::uuid
+    ) AS last_event_at, local.*, provider.*
+    FROM (
+      SELECT SUM(ar.tokens)::text AS codex_tokens, SUM(ar.cost_usd)::text AS codex_usd,
+             bool_or(ar.rate_card_id IS NOT NULL) AS codex_estimated,
+             bool_or(${codexMissingRate}) AS codex_missing,
+             bool_or(${codexNativeUsd}) AS codex_native_usd,
+             bool_or(${codexEstimatedUsd}) AS codex_estimated_usd,
+             ${codexCreditEstimate} AS codex_credits
+        FROM instance_attestation i
+       -- why(perf): keep the ledger read parameterised by Codex instance so Postgres can use attribution_record_instance_ts.
+       CROSS JOIN LATERAL (
+         SELECT a.tokens, a.cost_usd, a.rate_card_id, a.metadata
+           FROM attribution_record a
+          WHERE a.instance_id = i.instance_id AND a.teammate_id = ${teammateId}::uuid AND a.tool = 'codex'
+            AND a.ts_event >= ${window.startIso}::timestamptz AND a.ts_event < ${window.endIso}::timestamptz
+            AND ${notQuarantinedSql(teammateId, sql`COALESCE(a.claude_session_id, a.instance_id::text)`)}
+          OFFSET 0
+       ) ar
+       WHERE i.teammate_id = ${teammateId}::uuid AND i.tool = 'codex'
+    ) local
+    CROSS JOIN (
+      SELECT SUM(NULLIF(tokens, 0))::text AS provider_tokens,
+             SUM(NULLIF(cost_usd, 0))::text AS provider_usd,
+             SUM(NULLIF(credits, 0))::text AS provider_credits
+        FROM unaccounted_usage
+       WHERE teammate_id = ${teammateId}::uuid AND tool = ${CODEX_TOOL} AND source = 'api-reconciled'
+         AND day >= ${window.startIso.slice(0, 10)}::date AND day <= ${lastDayInclusive}::date
+         AND (tokens > 0 OR cost_usd <> 0 OR credits <> 0)
+    ) provider`)
+}
+
 export async function getMyUsage(
   tx: Tx,
   teammateId: string,
   now: Date = new Date(),
   gateIn: RollupGate | null | PromiseLike<RollupGate | null> = null,
+  codexWindow?: UsageWindow,
 ): Promise<UsageSummary> {
   const monthStartIso = monthStartIsoFor(now)
   const monthEnd = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth() + 1, 1))
@@ -198,14 +287,8 @@ export async function getMyUsage(
                  AND al.scope_id = p.id
                  AND al.allocation_kind = 'baseline'
                  AND al.teammate_id IS NULL
-                 AND al.effective @> ${nowIso}::timestamptz)
-            THEN (SELECT SUM(al.budget_usd)::text
-               FROM allocation al
-              WHERE al.scope_type = 'project'
-                AND al.scope_id = p.id
-                AND al.allocation_kind IN ('baseline', 'top-up')
-                AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)')
-                AND al.teammate_id IS NULL)
+                 AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)'))
+            THEN ${projectMonthBudget(sql`p.id`, utcMonthStartOf(sql`${monthStartIso}::timestamptz`))}::text
             END,
             (SELECT SUM(al.budget_usd)::text
                FROM allocation al
@@ -214,13 +297,7 @@ export async function getMyUsage(
                 AND al.allocation_kind IN ('baseline', 'top-up')
                 AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)')
                 AND al.teammate_id = ${teammateId}::uuid),
-            (SELECT SUM(al.budget_usd)::text
-               FROM allocation al
-              WHERE al.scope_type = 'project'
-                AND al.scope_id = p.id
-                AND al.allocation_kind IN ('baseline', 'top-up')
-                AND al.effective && tstzrange(${monthStartIso}::timestamptz, ${monthEndIso}::timestamptz, '[)')
-                AND al.teammate_id IS NULL),
+            ${projectMonthBudget(sql`p.id`, utcMonthStartOf(sql`${monthStartIso}::timestamptz`))}::text,
             '0'
           ) AS allocation_total_usd,
           p.allocation_mode AS allocation_mode,
@@ -254,13 +331,10 @@ export async function getMyUsage(
 
   const baseAllowance = await baseAllowanceUsd(tx)
 
+  const mtdWindow = { startIso: monthStartIso, endIso: spendEndIso }
   const [rows, freshRows, { unallocated, tagged_spend }, surfaces] = await Promise.all([
     readBuckets(),
-    timePhase('mu-fresh', () => tx.execute<{ last_event_at: string | null }>(
-      sql`SELECT MAX(ts_event)::text AS last_event_at
-            FROM attribution_record
-           WHERE teammate_id = ${teammateId}::uuid`,
-    )),
+    timePhase('mu-fresh', () => readUsageFreshness(tx, teammateId, codexWindow ?? mtdWindow)),
     timePhase('mu-unallocated', async () =>
       getUnallocatedSummary(tx, teammateId, monthStartIso, baseAllowance, spendEndIso, await gateIn),
     ),
@@ -284,7 +358,11 @@ export async function getMyUsage(
   const freshnessMinutesAgo =
     lastEventMs === null ? 0 : Math.max(0, Math.round((now.getTime() - lastEventMs) / 60_000))
 
+  const codex = localCodexUsageOf(freshRows[0])
+  const codexProvider = codexProviderRemainderOf(freshRows[0])
   return {
+    ...(codex ? { codex } : {}),
+    ...(codexProvider ? { codex_provider: codexProvider } : {}),
     month_to_date: monthStartIso.slice(0, 7),
     total_cost_usd: totalCost.toFixed(2),
     ...(assignedCost > 0 ? { assigned_cost_usd: assignedCost.toFixed(2) } : {}),

@@ -22,6 +22,7 @@ import { useMyAssignmentsRead } from '../composables/useMyAssignments'
 import type { MonthRecapShown } from '../components/home/RecapCard.vue'
 import { recapForm } from '#shared/usage/month-review'
 import type { MyDefaultsResponse } from '../components/me/assignment-notice-copy'
+import type { CopilotDefaultProject, RepoGroup } from '#shared/projects/repo-group'
 
 interface Bucket {
   project_code: string
@@ -279,6 +280,13 @@ const myDefaultsRead = useMyAssignmentsRead<MyDefaultsResponse>('/api/v1/me/defa
 const offerHasDefault = computed<boolean | null>(() =>
   myDefaultsRead.ready.value ? (myDefaultsRead.data.value?.defaults.length ?? 0) > 0 : null,
 )
+// why(invariant): repo groups and the default Copilot project are offered only when the read answered; an unknown answer offers nothing, and the groups come from the worklist response as the server built them.
+const repoGroups = computed<RepoGroup[]>(() => untagged.value?.repo_groups ?? [])
+const { data: copilotDefault, refresh: refreshCopilotDefault } = useLazyFetch<CopilotDefaultProject | null>('/api/v1/me/copilot-default-project', {
+  server: false,
+  default: () => null,
+})
+const copilotDaysWaiting = computed(() => unaccounted.value.filter((d) => d.tool.startsWith('copilot')).length)
 const offerProjectCount = computed(() => (isEmptyAccount.value || myProjectsError.value ? 0 : (myProjects.value?.projects.length ?? 0)))
 
 useActivityFirstPage()
@@ -346,12 +354,13 @@ function openTagM365(m: WorklistM365Session) {
     credits: m.credits,
   }
 }
-function openTagBulk(sel: { sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number }) {
+function openTagBulk(sel: { sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number; openai_credits?: number }) {
   tagSession.value = {
     session_id: '',
     instance_id: null,
     tool: 'claude-code',
     cost_usd: sel.cost_usd,
+    openai_credits: sel.openai_credits,
     tokens: 0,
     last_event: '',
     project_id: null,
@@ -366,7 +375,7 @@ function openTagBulk(sel: { sessions: string[]; unaccounted: string[]; m365_sess
 }
 
 async function onWorklistChanged() {
-  await Promise.all([refreshUntagged(), refreshUsage(), refreshSuggestions()])
+  await Promise.all([refreshUntagged(), refreshUsage(), refreshSuggestions(), refreshCopilotDefault(), refreshMyProjects()])
 }
 
 function openTagUnaccounted(u: WorklistDay) {
@@ -382,6 +391,7 @@ function openTagUnaccounted(u: WorklistDay) {
     assign_url: `/api/v1/me/unaccounted/${u.id}/assign`,
     subject_kind: 'day',
     subject_label: u.day,
+    openai_credits: u.openai_credits,
   }
 }
 
@@ -542,6 +552,7 @@ const softCapTickPct = computed(() =>
           :clients="[
             { tool: 'claude-code', enabled: isClientEnabled('claude-code') },
             { tool: 'copilot-cli', enabled: isClientEnabled('copilot-cli') },
+            { tool: 'codex', enabled: isClientEnabled('codex') },
           ]"
           @connect="(k) => (connectGuide = k)"
         />
@@ -576,7 +587,7 @@ const softCapTickPct = computed(() =>
             your <NuxtLink to="/account" class="text-brand-harmony font-semibold hover:underline">account page</NuxtLink>.
           </p>
           <p v-else class="text-sm text-carbon-2 mt-1.5">
-            Connect Claude Code or GitHub Copilot CLI once per machine and your token spend lands here automatically,
+            Connect Claude Code, GitHub Copilot CLI or OpenAI Codex once per machine and your token spend lands here automatically,
             usually within a few minutes of your next session. Full step-by-step guides live on your
             <NuxtLink to="/account" class="text-brand-harmony font-semibold hover:underline">account page</NuxtLink>.
           </p>
@@ -611,6 +622,16 @@ const softCapTickPct = computed(() =>
           >
             <Icon name="logos:github-copilot" class="text-base" aria-hidden="true" />
             Connect Copilot
+          </button>
+          <button
+            v-if="isClientEnabled('codex')"
+            type="button"
+            class="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg border border-carbon/15 bg-carbon/5 hover:bg-carbon/10 transition-colors text-sm font-semibold text-carbon cursor-pointer"
+            data-testid="onboarding-connect-codex"
+            @click="connectGuide = 'codex'"
+          >
+            <Icon :name="clientMeta('codex').icon" class="text-base" aria-hidden="true" />
+            Connect Codex
           </button>
         </div>
       </div>
@@ -905,6 +926,20 @@ const softCapTickPct = computed(() =>
       </UiCard>
     </div>
 
+
+    <HomeRepoGroupOffer
+      :groups="repoGroups"
+      :projects="myProjects?.projects ?? []"
+      :sessions="untagged?.sessions ?? []"
+      @changed="onWorklistChanged"
+    />
+    <HomeCopilotDefaultProjectOffer
+      v-if="copilotDefault?.available !== false"
+      :projects="myProjects?.projects ?? []"
+      :current="copilotDefault"
+      :copilot-days="copilotDaysWaiting"
+      @changed="onWorklistChanged"
+    />
 
     <HomeNeedsTaggingPanel
       :sessions="needsTaggingSessions"

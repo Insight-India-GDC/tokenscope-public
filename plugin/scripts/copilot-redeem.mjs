@@ -18,7 +18,7 @@ import { isMainModule } from './is-main.mjs'
 import https from 'node:https'
 import http from 'node:http'
 import { assertSafeEndpoint, unsafeEndpointError } from './endpoint-guard.mjs'
-import { copilotSettingsPath, readCopilotSettings, extensionsOn, legacyConfigOverrides } from './copilot-emit.mjs'
+import { copilotSettingsPath, readCopilotSettings, extensionsOn, extensionsMode, legacyConfigOverrides } from './copilot-emit.mjs'
 import { discoverMcpOrigin } from './mcp-origin.mjs'
 import { realHome } from './real-home.mjs'
 import { deviceStorePath, assertStoreConsistent } from './device-store.mjs'
@@ -27,6 +27,7 @@ import {
   assertConfinedPath,
   assertKnownFlag,
   flagValue,
+  readHandoffCodeFromStdin,
 } from './argv-guard.mjs'
 
 const BLOCK_START = '# >>> TokenScope >>>'
@@ -69,10 +70,13 @@ const SHELL_RC_BASENAMES = [
 
 // why(security): the argv is whatever the model wrote and this process spends a live single-use handoff code, so unknown flags are refused.
 function parseArgs(argv) {
-  const out = { handoffCode: null, apiBase: null, shellRc: null, remove: false }
+  const out = { handoffCode: null, handoffStdin: false, apiBase: null, shellRc: null, remove: false }
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     switch (flag) {
+      case '--handoff-code-stdin':
+        out.handoffStdin = true
+        break
       case '--handoff-code':
         out.handoffCode = flagValue(argv, ++i, flag, { allowLeadingDash: true })
         break
@@ -186,7 +190,8 @@ function removeBlock(content) {
 export { copilotSettingsPath }
 
 export function enableExtensionsFeature(path = copilotSettingsPath(), { log } = {}) {
-  const HAND_EDIT = 'add "enabledFeatureFlags": { "EXTENSIONS": true } and "extensions": { "mode": "load_only" } to it'
+  const HAND_EDIT =
+    'set "enabledFeatureFlags": { "EXTENSIONS": true } and "extensions": { "enabled": true } in it, and delete any "mode": "load_only" or "mode": "disabled" under "extensions" (Copilot reads both as off, and rewrites load_only to disabled the first time you run copilot -p)'
   const manual = (why) => {
     log?.(`[tokenscope] Could not update ${path} (${why}). Enable Copilot extensions yourself: ${HAND_EDIT}, then re-run setup.`)
     return 'manual'
@@ -208,37 +213,24 @@ export function enableExtensionsFeature(path = copilotSettingsPath(), { log } = 
     if (extensionsOn({ ...settings, ...over })) return 'already'
     return manual("Copilot's config.json defines enabledFeatureFlags or extensions, which override settings.json; move them into settings.json")
   }
-  const mode = settings.extensions?.mode
-  if (mode === 'disabled') return manual('extensions are disabled in it')
+  // why(invariant): setup cannot tell a `load_only`/`disabled` it or Copilot wrote from the user's own choice, so it never rewrites either: it says exactly what to change.
+  if (extensionsMode(settings) === 'off') return manual('extensions are off in it: Copilot reads extensions.mode "load_only" or "disabled", or extensions.enabled false, as off')
   const on = extensionsOn(settings)
-  const modeNote = (m) =>
-    m === undefined
-      ? ` Extension mode is the default (the agent can create and load extensions); for load_only, ${HAND_EDIT.replace(/^add .* and /, 'add ')}.`
-      : ` Extension mode is ${m}, as you set it.`
   if (link || jsonc) {
     if (!on) return manual(link ? 'symlink' : 'it has comments; edit it by hand')
-    log?.(`[tokenscope] Copilot extensions are already enabled in ${path}.${modeNote(mode)}`)
+    log?.(`[tokenscope] Copilot extensions are already enabled in ${path}.`)
     return 'already'
   }
-  const wantMode = mode === undefined
-  if (on && !wantMode) return 'already'
+  if (on) return 'already'
   const flags = settings.enabledFeatureFlags
   settings.enabledFeatureFlags = { ...(flags && typeof flags === 'object' && !Array.isArray(flags) ? flags : {}), EXTENSIONS: true }
-  if (wantMode) {
-    const ext = settings.extensions
-    settings.extensions = { ...(ext && typeof ext === 'object' && !Array.isArray(ext) ? ext : {}), mode: 'load_only' }
-  }
   try {
     mkdirSync(dirname(path), { recursive: true, mode: 0o700 })
     writeFileAtomic(path, JSON.stringify(settings, null, 2) + '\n', 0o600)
   } catch (err) {
-    if (on) {
-      log?.(`[tokenscope] Copilot extensions are already enabled; could not set load_only in ${path} (${err.code ?? 'unwritable'}).`)
-      return 'already'
-    }
     return manual(err.code ?? err.message)
   }
-  log?.(`[tokenscope] Enabled Copilot extensions in ${path} (extension mode: ${settings.extensions?.mode ?? 'default'}).`)
+  log?.(`[tokenscope] Enabled Copilot extensions in ${path}.`)
   return 'enabled'
 }
 
@@ -432,6 +424,10 @@ export function assertSafeRedeemBundle(bundle) {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
+  if (args.handoffStdin && !args.remove) {
+    if (args.handoffCode) throw new Error('give the handoff code on stdin or as an argument, not both')
+    args.handoffCode = await readHandoffCodeFromStdin()
+  }
   const rcTargets = detectShellRcTargets(args.shellRc)
 
   if (args.remove) {
@@ -441,7 +437,7 @@ async function main() {
   }
 
   if (!args.handoffCode) {
-    console.error('[tokenscope] --handoff-code is required')
+    console.error('[tokenscope] --handoff-code is required (or --handoff-code-stdin with the code on stdin)')
     process.exit(1)
   }
 

@@ -21,7 +21,7 @@ import { decodeExportLogsServiceRequest } from './otlp-protobuf.js'
 
 const port = Number(process.env.PORT || 8080)
 
-/** @typedef {{tokens:number, tokenType:string, model:string, tsEvent:string, sourceRunId?:string, organizationId?:string, projectCodeHash?:string, activity?:string, claudeSessionId?:string, nanoAiu?:number, querySource?:string, lawCostUsd?:number}} UsageRecord */
+/** @typedef {{tokens:number, tokenType:string, model:string, tsEvent:string, sourceRunId?:string, organizationId?:string, openaiWorkspaceHash?:string, projectCodeHash?:string, activity?:string, claudeSessionId?:string, backfill?:boolean, nanoAiu?:number, querySource?:string, lawCostUsd?:number, codexUsdMicros?:number, codexCostSource?:'native-usd'|'estimated-usd', codexCreditMicros?:number, codexPreviousObservedAt?:string, codexAccountClass?:'personal'}} UsageRecord */
 /** @type {Map<string, UsageRecord[]>} */
 const usageBySession = new Map()
 // CONVERSATION KEY (Claude's session.id, falling back to the instance id when a
@@ -54,7 +54,9 @@ async function readBody(req) {
 
 function addUsage(sid, rec) {
   const list = usageBySession.get(sid) ?? []
-  list.push(rec)
+  list.push(rec.querySource === 'codex-thread-usage'
+    ? { ...rec, codexIngestedAt: new Date().toISOString() }
+    : rec)
   usageBySession.set(sid, list)
 }
 
@@ -70,6 +72,36 @@ function attrsToObject(attrs) {
       v.boolValue
   }
   return out
+}
+
+function usageMicros(value, max = Number.MAX_SAFE_INTEGER) {
+  return Number.isSafeInteger(value) && value >= 0 && value <= max ? value : undefined
+}
+
+function isoObservation(value) {
+  if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?Z$/.test(value)) return undefined
+  const time = new Date(value)
+  if (!Number.isFinite(time.getTime())) return undefined
+  const normalized = time.toISOString()
+  return normalized.slice(0, 19) === value.slice(0, 19) ? normalized : undefined
+}
+
+function codexThreadFields(tool, attributes) {
+  if (tool !== 'codex' || attributes.query_source !== 'codex-thread-usage') return {}
+  const costSource = attributes['tokenscope.codex.cost_source']
+  const usdMicros = usageMicros(attributes['tokenscope.codex.usd_micros'], 99_999_999_999_999)
+  const creditMicros = usageMicros(attributes['tokenscope.codex.credit_micros'])
+  const previous = isoObservation(attributes['tokenscope.codex.previous_observed_at'])
+  const hasUsd = usdMicros !== undefined && (costSource === 'native-usd' || costSource === 'estimated-usd')
+  return {
+    ...(hasUsd ? { codexUsdMicros: usdMicros, codexCostSource: costSource } : {}),
+    ...(usdMicros === undefined && costSource === 'overlap-held' ? { codexPricingHeld: true } : {}),
+    ...(creditMicros !== undefined ? { codexCreditMicros: creditMicros } : {}),
+    ...(previous === undefined ? {} : { codexPreviousObservedAt: previous }),
+    ...(attributes['tokenscope.codex.account_class'] === 'personal' && !attributes['tokenscope.openai_workspace_hash']
+      ? { codexAccountClass: 'personal' }
+      : {}),
+  }
 }
 
 // Normalise an OTLP/HTTP logs payload (Claude api_request events) into UsageRecords.
@@ -91,6 +123,7 @@ function ingestOtlpLogs(payload) {
     // The folder's default activity (#475): raw here, like the LAW column; the
     // joiner keeps it only when it names an active activity_type.
     const activity = resource['tokenscope.activity'] || undefined
+    const backfill = String(resource['tokenscope.backfill']).toLowerCase() === 'true'
     for (const sl of rl.scopeLogs ?? []) {
       for (const lr of sl.logRecords ?? []) {
         const a = attrsToObject(lr.attributes)
@@ -133,9 +166,14 @@ function ingestOtlpLogs(payload) {
           a['cost_usd'] != null && Number.isFinite(Number(a['cost_usd']))
             ? Number(a['cost_usd'])
             : undefined
-        for (const [field, unit] of Object.entries(TOKEN_FIELD_TO_UNIT)) {
-          const tokens = Number(a[field] ?? 0)
-          if (!Number.isFinite(tokens) || tokens <= 0) continue
+        const codex = codexThreadFields(resource.tool, a)
+        const tokenRows = Object.entries(TOKEN_FIELD_TO_UNIT)
+          .map(([field, unit]) => [Number(a[field] ?? 0), unit])
+          .filter(([tokens]) => Number.isFinite(tokens) && tokens > 0)
+        if (!tokenRows.length && (codex.codexUsdMicros !== undefined || codex.codexCreditMicros !== undefined)) {
+          tokenRows.push([0, 'output'])
+        }
+        for (const [tokens, unit] of tokenRows) {
           addUsage(sid, {
             tokens,
             tokenType: unit,
@@ -143,12 +181,15 @@ function ingestOtlpLogs(payload) {
             tsEvent: ts,
             sourceRunId: runId,
             organizationId: a['organization.id'],
+            openaiWorkspaceHash: a['tokenscope.openai_workspace_hash'],
             projectCodeHash,
             activity,
             claudeSessionId: a['session.id'],
+            backfill: backfill || undefined,
             nanoAiu,
             querySource,
             lawCostUsd,
+            ...codex,
           })
           meta.tokens += tokens
           recordsAdded += 1
@@ -263,6 +304,6 @@ const server = createServer(async (req, res) => {
   send(res, 404, { error: 'not found', path: url.pathname })
 })
 
-server.listen(port, '0.0.0.0', () => {
-  console.log(`fake-azure-monitor (OTLP telemetry store) listening on :${port}`)
+server.listen(port, process.env.HOST || '0.0.0.0', () => {
+  console.log(`fake-azure-monitor (OTLP telemetry store) listening on :${server.address().port}`)
 })

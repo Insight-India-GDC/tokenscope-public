@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import type { AnthropicApiKind } from './adapters/registry'
+import { OPENAI_BILLING_PLANS } from '../../shared/admin/openai-billing-plan'
 
 export const PROVIDERS = ['anthropic', 'github'] as const
 export const RECONCILIATION_MODES = ['reconciled', 'indicative'] as const
@@ -31,6 +32,8 @@ export const credentialSecretNameSchema = z.preprocess(
 
 export const apiKindSchema = z.enum(ANTHROPIC_API_KINDS as [AnthropicApiKind, ...AnthropicApiKind[]])
 export const providerSchema = z.enum(PROVIDERS)
+export const enterpriseProviderSchema = z.enum([...PROVIDERS, 'openai'])
+export const openaiBillingPlanSchema = z.enum(OPENAI_BILLING_PLANS)
 export const reconciliationModeSchema = z.enum(RECONCILIATION_MODES)
 export const billingSchema = z.enum(BILLING)
 export const overageAllocationPolicySchema = z.enum(OVERAGE_ALLOCATION_POLICIES)
@@ -44,6 +47,7 @@ export const githubAppIdSchema = z.preprocess(
 )
 
 export type Provider = (typeof PROVIDERS)[number]
+export type EnterpriseProvider = z.infer<typeof enterpriseProviderSchema>
 export type ReconciliationMode = (typeof RECONCILIATION_MODES)[number]
 export type Billing = (typeof BILLING)[number]
 export type OverageAllocationPolicy = (typeof OVERAGE_ALLOCATION_POLICIES)[number]
@@ -79,7 +83,7 @@ export function validateReconciledCredential(
 }
 
 export function canonicaliseExternalId(
-  provider: Provider,
+  provider: EnterpriseProvider,
   externalId: string,
 ): { value: string } | { error: string } {
   const lowered = externalId.trim().toLowerCase()
@@ -87,5 +91,37 @@ export function canonicaliseExternalId(
   if (provider === 'github' && !LOWERCASE_SLUG_RE.test(lowered)) {
     return { error: 'github external_id must look like a slug — letters, numbers and hyphens (e.g. insight-services)' }
   }
+  if (provider === 'openai' && !z.uuid().safeParse(lowered).success) {
+    return { error: 'OpenAI workspace ID must be a UUID' }
+  }
   return { value: lowered }
+}
+
+export function validateEnterpriseSettings(
+  provider: EnterpriseProvider,
+  input: {
+    openaiBillingPlan?: z.infer<typeof openaiBillingPlanSchema>
+    billing?: Billing
+    githubAppId?: string | null
+    flatSeatPriceUsd?: number | null
+    includedAllowanceUsd?: number | null
+    overageAllocationPolicy?: OverageAllocationPolicy
+  },
+): string | null {
+  if (provider !== 'openai') {
+    return input.openaiBillingPlan === undefined
+      ? null
+      : 'openaiBillingPlan is only valid for an OpenAI workspace'
+  }
+  if (input.billing === 'billed') return 'OpenAI workspace billing policy must be tracked'
+  if (
+    input.githubAppId != null ||
+    input.flatSeatPriceUsd != null ||
+    input.includedAllowanceUsd != null ||
+    (input.overageAllocationPolicy !== undefined &&
+      input.overageAllocationPolicy !== 'consumption-share')
+  ) {
+    return 'GitHub billing and credential fields are only valid for a GitHub enterprise'
+  }
+  return null
 }

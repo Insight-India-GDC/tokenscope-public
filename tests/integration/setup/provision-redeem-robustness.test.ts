@@ -75,10 +75,10 @@ function parseToolJson(result: unknown): Record<string, unknown> {
 }
 const isErr = (res: unknown) => (res as { isError?: boolean }).isError === true
 
-async function provision(client: McpRpcClient, instanceId?: string) {
+async function provision(client: McpRpcClient, instanceId?: string, tool?: string) {
   const res = await client.callTool({
     name: 'provision_emit',
-    arguments: instanceId ? { instance_id: instanceId } : {},
+    arguments: { ...(instanceId && { instance_id: instanceId }), ...(tool && { tool }) },
   })
   return { res, body: parseToolJson(res) }
 }
@@ -146,6 +146,54 @@ async function liveEmitCredentials(instanceId: string): Promise<number> {
      WHERE instance_id = ${instanceId}::uuid AND scope = 'tokenscope.emit' AND revoked_at IS NULL`
   return Number(rows[0]!.n)
 }
+
+describe('Codex emit enrolment', () => {
+  it('provisions and redeems a confirmed Codex instance with a normalized emitter bundle', async () => {
+    const client = await connectDirect(t.db as never, bearerTeammate(), {
+      publicOrigin: 'http://localhost:3450',
+    })
+    try {
+      const { body } = await provision(client, undefined, 'codex')
+      const instanceId = body.instance_id as string
+      expect(body).toMatchObject({
+        tool: 'codex',
+        redeem_url: 'http://localhost:3450/api/v1/setup/redeem',
+      })
+      expect(body).not.toHaveProperty('oauth_refresh_token')
+      const input = { handoff_code: body.handoff_code, instance_id: instanceId }
+      const out = await redeem(input)
+      expect(out).toMatchObject({
+        instance_id: instanceId,
+        tool: 'codex',
+        bearer_endpoint: `http://localhost:3450/api/v1/instances/${instanceId}/bearer`,
+        oauth_token_endpoint: 'http://localhost:3450/api/v1/oauth/token',
+        oauth_refresh_token: expect.any(String),
+      })
+      expect(out.telemetry).toEqual({
+        codex: {
+          TOKENSCOPE_LOGS_ENDPOINT: 'http://localhost:3450/azmon-stub/v1/logs',
+          TOKENSCOPE_LOGS_PROTOCOL: 'http/protobuf',
+          OTEL_RESOURCE_ATTRIBUTES: `tokenscope.instance_id=${instanceId},tool=codex`,
+        },
+      })
+      const [instance] = await t.client`
+        SELECT tool, identity_state, teammate_id::text FROM instance_attestation
+         WHERE instance_id = ${instanceId}::uuid
+      `
+      expect(instance).toEqual({ tool: 'codex', identity_state: 'confirmed', teammate_id: teammateId })
+      await expect(redeem(input)).rejects.toMatchObject({ statusCode: 401 })
+
+      const otherTool = await client.callTool({
+        name: 'provision_emit',
+        arguments: { instance_id: instanceId, tool: 'claude-code' },
+      })
+      expect(isErr(otherTool)).toBe(true)
+      expect(await liveEmitCredentials(instanceId)).toBe(1)
+    } finally {
+      await client.close()
+    }
+  })
+})
 
 describe('AUTH-1 — /setup/redeem rolls back to a redeemable handoff on failure', () => {
   it('an audit failure mid-redeem leaves the handoff redeemable and the OLD credential live; retry succeeds', async () => {

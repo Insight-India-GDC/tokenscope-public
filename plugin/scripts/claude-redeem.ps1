@@ -116,11 +116,12 @@ function Get-TsFlagValue($Argv, [int]$Index, [string]$Flag, [bool]$AllowLeadingD
 
 
 function Read-TsArgs($Argv) {
-  $out = @{ HandoffCode = $null; ApiBase = $null; InstanceId = $null; SettingsPath = $null; StateDir = $null }
+  $out = @{ HandoffCode = $null; HandoffStdin = $false; ApiBase = $null; InstanceId = $null; SettingsPath = $null; StateDir = $null }
   $i = 0
   while ($i -lt $Argv.Count) {
     $flag = [string]$Argv[$i]
     switch -CaseSensitive ($flag) {
+      '--handoff-code-stdin' { $out.HandoffStdin = $true }
       '--handoff-code' { $i++; $out.HandoffCode = Get-TsFlagValue $Argv $i $flag $true }
       '--api-base' { $i++; $out.ApiBase = Get-TsFlagValue $Argv $i $flag $false }
       '--instance-id' { $i++; $out.InstanceId = Get-TsFlagValue $Argv $i $flag $false }
@@ -752,8 +753,24 @@ function Invoke-TsRedeem([string]$Url, [string]$Body) {
 
 function Invoke-TsMain($Argv) {
   $a = Read-TsArgs $Argv
+  if ($a.HandoffStdin) {
+    # why(security): argv is visible to other local users; stdin is not
+    if ($a.HandoffCode) { throw (New-TsError 'give the handoff code on stdin or as an argument, not both' 'extra-argument') }
+    # why(security): read the first line one character at a time so the 1024 limit holds while the producer is still writing
+    $stdinBuf = New-Object System.Text.StringBuilder
+    while ($true) {
+      $ch = [Console]::In.Read()
+      if ($ch -lt 0 -or $ch -eq 10 -or $ch -eq 13) { break }
+      [void]$stdinBuf.Append([char]$ch)
+      if ($stdinBuf.Length -gt 1024) { throw (New-TsError 'handoff code on stdin is too long' 'stdin-too-long') }
+    }
+    $stdinText = $stdinBuf.ToString().Trim()
+    if (-not $stdinText) { throw (New-TsError '--handoff-code-stdin was given but stdin held no code' 'stdin-empty') }
+    if ($stdinText -match '\s') { throw (New-TsError 'handoff code on stdin must be a single token' 'stdin-malformed') }
+    $a.HandoffCode = $stdinText
+  }
   if (-not $a.HandoffCode) {
-    Write-TsErr '[tokenscope] handoff code is required (pass it as the first argument or via --handoff-code)'
+    Write-TsErr '[tokenscope] handoff code is required (pass it as the first argument, via --handoff-code, or on stdin with --handoff-code-stdin)'
     return 1
   }
   $profileRoot = Get-TsProfileRoot

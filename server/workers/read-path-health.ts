@@ -14,6 +14,9 @@ const NO_SUCCESS_WINDOW_MS = 30 * 60 * 1000
 
 const ALL_FAULT_MIN_SESSIONS = 2
 
+// why(provider): a cron run starts some seconds late, so the run one probe window after a landing can read 15m03s
+const RUN_START_JITTER_MS = 60_000
+
 export interface ReaderRun {
   status: string
   startedAtMs: number
@@ -42,7 +45,7 @@ export function streakSourceCoverage(
   lastLandingMs: number | null = null,
   lastLandingFinishedMs: number | null = null,
 ): SourceCoverageStatus {
-  const windowMs = SOURCE_COVERAGE_WINDOW_MINUTES * 60_000
+  const windowMs = SOURCE_COVERAGE_WINDOW_MINUTES * 60_000 + RUN_START_JITTER_MS
   const oldestMs = streak.length > 0 ? streak[streak.length - 1]!.startedAtMs : null
   const withinWindowAfter = (r: { startedAtMs: number }, fromMs: number) =>
     r.startedAtMs >= fromMs && r.startedAtMs - fromMs <= windowMs

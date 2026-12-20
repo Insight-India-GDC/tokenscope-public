@@ -26,12 +26,14 @@ export function readSessionActivity(sessionId, dir = claudeInstallStateDir()) {
   return e && typeof e === 'object' ? e : null
 }
 
-export function recordSessionActivity({ sessionId, activity, project = null, now = new Date() }, dir = claudeInstallStateDir()) {
+export function recordSessionActivity({ sessionId, activity, project = null, workItem = null, now = new Date() }, dir = claudeInstallStateDir()) {
   if (typeof sessionId !== 'string' || !SESSION_ID.test(sessionId)) throw new Error('session id is not a Claude session id')
   if (typeof activity !== 'string' || activity.length > 64 || !LABEL.test(activity)) throw new Error('activity is not a label')
   if (project !== null && (typeof project !== 'string' || !CODE.test(project))) throw new Error('project is not a project code')
+  if (workItem !== null && (typeof workItem !== 'string' || workItem.length > 120 || !LABEL.test(workItem))) throw new Error('work item is not a label')
   const all = readAll(dir)
-  all[sessionId] = { activity: activity.trim() || null, project, at: now.toISOString() }
+  const item = workItem?.trim() || null
+  all[sessionId] = { activity: activity.trim() || null, project, ...(item ? { work_item: item } : {}), at: now.toISOString() }
   const kept = Object.fromEntries(
     Object.entries(all)
       .sort(([, a], [, b]) => String(b?.at ?? '').localeCompare(String(a?.at ?? '')))
@@ -47,7 +49,7 @@ export function recordSessionActivity({ sessionId, activity, project = null, now
 function parseArgs(argv) {
   const out = {}
   for (let i = 0; i < argv.length; i += 2) {
-    const key = { '--session': 'sessionId', '--activity': 'activity', '--project': 'project' }[argv[i]]
+    const key = { '--session': 'sessionId', '--activity': 'activity', '--project': 'project', '--work-item': 'workItem' }[argv[i]]
     if (!key || key in out || i + 1 >= argv.length) throw new Error(`unexpected argument: ${argv[i]}`)
     out[key] = argv[i + 1]
   }
@@ -57,7 +59,7 @@ function parseArgs(argv) {
 if (isMainModule(import.meta.url)) {
   try {
     const a = parseArgs(process.argv.slice(2))
-    const saved = recordSessionActivity({ sessionId: a.sessionId, activity: a.activity ?? '', project: a.project || null })
+    const saved = recordSessionActivity({ sessionId: a.sessionId, activity: a.activity ?? '', project: a.project || null, workItem: a.workItem || null })
     process.stdout.write(`${JSON.stringify({ ok: true, ...saved })}\n`)
   } catch (err) {
     process.stderr.write(`[tokenscope] ${err instanceof Error ? err.message : String(err)}\n`)

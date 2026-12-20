@@ -20,6 +20,16 @@ interface Row extends Record<string, unknown> {
   scope: 'global' | 'region'
 }
 
+interface UseCaseRow extends Record<string, unknown> {
+  id: string
+  activity_type_id: string
+  region_id: string | null
+  label: string
+  is_standard: boolean
+  sort_order: number
+  is_active: boolean
+}
+
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   const query = await getValidated(event, Query)
@@ -32,8 +42,8 @@ export default defineEventHandler(async (event) => {
 
   await requireRegionScope(event, regionId)
 
-  const rows = await withRequestRls(event, async (tx) =>
-    tx.execute<Row>(sql`
+  const { rows, useCases } = await withRequestRls(event, async (tx) => ({
+    rows: await tx.execute<Row>(sql`
       SELECT id::text AS id,
              region_id::text AS region_id,
              label,
@@ -43,10 +53,30 @@ export default defineEventHandler(async (event) => {
              part,
              CASE WHEN region_id IS NULL THEN 'global' ELSE 'region' END AS scope
         FROM activity_type
+       WHERE (region_id IS NULL OR region_id = ${regionId}::uuid)
+         AND superseded_by IS NULL
+       ORDER BY (region_id IS NOT NULL), sort_order, lower(label)
+    `),
+    useCases: await tx.execute<UseCaseRow>(sql`
+      SELECT id::text AS id,
+             activity_type_id::text AS activity_type_id,
+             region_id::text AS region_id,
+             label,
+             is_standard,
+             sort_order,
+             is_active
+        FROM activity_use_case
        WHERE region_id IS NULL OR region_id = ${regionId}::uuid
        ORDER BY (region_id IS NOT NULL), sort_order, lower(label)
     `),
-  )
+  }))
+
+  const useCasesByActivity = new Map<string, UseCaseRow[]>()
+  for (const u of useCases) {
+    const list = useCasesByActivity.get(u.activity_type_id) ?? []
+    list.push(u)
+    useCasesByActivity.set(u.activity_type_id, list)
+  }
 
   return {
     region_id: regionId,
@@ -59,6 +89,15 @@ export default defineEventHandler(async (event) => {
       is_active: r.is_active,
       part: r.part,
       scope: r.scope,
+      use_cases: (useCasesByActivity.get(r.id) ?? []).map((u) => ({
+        id: u.id,
+        region_id: u.region_id,
+        label: u.label,
+        is_standard: u.is_standard,
+        sort_order: Number(u.sort_order),
+        is_active: u.is_active,
+        scope: u.region_id === null ? 'global' : ('region' as 'global' | 'region'),
+      })),
     })),
   }
 })

@@ -1,5 +1,6 @@
 import { dateTimeFormat } from '#shared/format/date-time-format'
 import { getCurrentInstance } from 'vue'
+import { CODEX_LABEL, CODEX_TOOL } from '#shared/usage/openai-surface'
 import { toolLabel } from '#shared/usage/surface'
 import { githubSurfaceAdapter } from '#shared/usage/github-surface'
 import { formatMonthWords } from '#shared/format/month-words'
@@ -24,6 +25,13 @@ export function fmtUsd(
 // why(perf): toLocaleString with options builds a new number formatter on every call, and Home formats every amount on it while hydrating; the two formats are built once.
 const USD_CENTS = new Intl.NumberFormat('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
 const USD_WHOLE = new Intl.NumberFormat('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })
+const OPENAI_CREDITS = new Intl.NumberFormat('en-US', { maximumFractionDigits: 4 })
+
+export function fmtProviderDayAmount(usd: string | number, openaiCredits?: string | number): string {
+  if (openaiCredits === undefined) return fmtUsd(usd)
+  const credits = `${OPENAI_CREDITS.format(Number(openaiCredits))} OpenAI credits`
+  return Number(usd) === 0 ? credits : `${fmtUsd(usd)} · ${credits}`
+}
 
 export function fmtTokens(n: number | string | null | undefined): string {
   if (n == null || n === '') return EM_DASH
@@ -201,6 +209,7 @@ const GITHUB_TOOL_LABELS: Readonly<Record<string, string>> = Object.fromEntries(
 
 export function clientMeta(tool: string): { icon: string; name: string } {
   const t = (tool || '').toLowerCase()
+  if (t === CODEX_TOOL) return { icon: 'simple-icons:openai', name: CODEX_LABEL }
   const gh = GITHUB_TOOL_LABELS[t]
   if (gh) return { icon: 'logos:github-copilot', name: gh }
   if (t.includes('copilot') || t === 'cop') return { icon: 'logos:github-copilot', name: 'Copilot' }

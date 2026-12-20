@@ -1,6 +1,6 @@
 import { z } from 'zod'
 
-export const CONNECT_CLIENTS = ['claude-code', 'copilot-cli'] as const
+export const CONNECT_CLIENTS = ['claude-code', 'copilot-cli', 'codex'] as const
 export type ConnectClient = (typeof CONNECT_CLIENTS)[number]
 
 export const CLAUDE_PLUGIN_DEFAULT_ORIGIN = ''
@@ -12,6 +12,7 @@ export interface ClientConnectionPolicy {
   marketplaceName: string
   claudePlugin: string
   copilotPlugin: string
+  codexPlugin: string
   enabledClients: ConnectClient[]
   supportUrl: string | null
 }
@@ -22,7 +23,8 @@ export const DEFAULT_CLIENT_CONNECTION: ClientConnectionPolicy = {
   marketplaceName: 'tokenscope',
   claudePlugin: 'tokenscope',
   copilotPlugin: 'tokenscope-copilot',
-  enabledClients: ['claude-code', 'copilot-cli'],
+  codexPlugin: 'tokenscope',
+  enabledClients: ['claude-code', 'copilot-cli', 'codex'],
   supportUrl: null,
 }
 
@@ -86,11 +88,11 @@ export function managedSettingsJson(
   return JSON.stringify(servedPluginSettings(claudeMarketplaceUrl), null, 2)
 }
 
-export const CONNECT_GUIDES = ['claude-desktop', 'claude-cli', 'copilot-cli'] as const
+export const CONNECT_GUIDES = ['claude-desktop', 'claude-cli', 'copilot-cli', 'codex'] as const
 export type ConnectGuideKind = (typeof CONNECT_GUIDES)[number]
 
 export function guideClient(kind: ConnectGuideKind): ConnectClient {
-  return kind === 'copilot-cli' ? 'copilot-cli' : 'claude-code'
+  return kind === 'copilot-cli' || kind === 'codex' ? kind : 'claude-code'
 }
 
 // why(security): every value but the support link lands in a command the user pastes, so formats exclude whitespace and shell metacharacters, % included.
@@ -129,6 +131,7 @@ export const ClientConnectionBody = z
     marketplace_name: z.string().regex(PLUGIN_NAME, 'marketplace name must match [a-z0-9-]{1,64}'),
     claude_plugin: z.string().regex(PLUGIN_NAME, 'plugin name must match [a-z0-9-]{1,64}'),
     copilot_plugin: z.string().regex(PLUGIN_NAME, 'plugin name must match [a-z0-9-]{1,64}'),
+    codex_plugin: z.string().regex(PLUGIN_NAME, 'plugin name must match [a-z0-9-]{1,64}'),
     enabled_clients: z
       .array(z.enum(CONNECT_CLIENTS))
       .min(1, 'enable at least one client')

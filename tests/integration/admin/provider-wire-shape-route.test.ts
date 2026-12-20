@@ -1,5 +1,6 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest'
+import { randomUUID } from 'node:crypto'
 import { createServer, type Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import { sql } from 'drizzle-orm'
@@ -23,6 +24,10 @@ const RECENT_DAY = new Date(NOW_MS - DAY_MS).toISOString().slice(0, 10)
 const OLDER_DAY = new Date(NOW_MS - 2 * DAY_MS).toISOString().slice(0, 10)
 const COPILOT_STORED_DAY = new Date(NOW_MS - 3 * DAY_MS).toISOString().slice(0, 10)
 let stubRequests: string[] = []
+const openaiWorkspace = '9a1e0000-0000-4000-8000-000000000005'
+const unknownField = 'opaque_private_handle'
+const hostileValue = 'fixture-body-marker'
+const hostileEmail = 'somebody@example.test'
 
 function ev(opts: { body?: unknown; session: Session; origin?: string }) {
   const headers: Record<string, string> = {
@@ -67,6 +72,21 @@ function startStub(): Promise<void> {
     stub = createServer((req, res) => {
       const path = (req.url ?? '').split('?')[0] ?? ''
       stubRequests.push(req.url ?? '')
+      if (path === `/v1/analytics/workspaces/${openaiWorkspace}/usage`) {
+        res.writeHead(200, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({
+          object: 'page',
+          data: [{ client: hostileValue, user_id: hostileValue, [unknownField]: hostileEmail }],
+          has_more: false,
+          next_page: null,
+        }))
+        return
+      }
+      if (path === `/v1/manage/workspaces/${openaiWorkspace}/users`) {
+        res.writeHead(403, { 'content-type': 'application/json' })
+        res.end(JSON.stringify({ detail: hostileValue, email: hostileEmail }))
+        return
+      }
       if (path === '/v1/organizations/analytics/user_usage_report') {
         res.writeHead(200, { 'content-type': 'application/json' })
         res.end(
@@ -210,6 +230,59 @@ describe('nothing configured', () => {
     expect(row!.payload.phase).toBe('attempt')
     expect(row!.payload.mode).toBe('stored')
     expect(typeof row!.payload.day).toBe('string')
+  })
+})
+
+describe('targeted OpenAI live shape', () => {
+  it('limits the probe to the selected workspace and returns only safe shape evidence', async () => {
+    const [config] = await t.db.insert(schema.providerEnterprise).values({
+      provider: 'openai',
+      externalId: openaiWorkspace,
+      displayName: 'Private workspace display',
+      credentialSecretName: 'wire-openai',
+      openaiBillingPlan: 'enterprise-usd',
+    }).returning({ id: schema.providerEnterprise.id })
+    const apiKey = randomUUID()
+    vi.stubEnv('NUXT_OPENAI_ADMIN_KEY_WIRE_OPENAI', apiKey)
+    vi.stubEnv('NUXT_OPENAI_API_BASE', stubUrl)
+    try {
+      const start = stubRequests.length
+      const body = { mode: 'live', day: RECENT_DAY, openaiEnterpriseId: config!.id }
+      const report = await handler(ev({ session: platform(), body }))
+      expect(report.stored).toEqual([])
+      expect(report.live.map((surface) => [surface.id, surface.status])).toEqual([
+        ['openai-workspace-usage', 'ok'],
+        ['openai-workspace-members', 'errored'],
+      ])
+      expect(report.live[1]).toMatchObject({ error: { status: 403 } })
+      const serialized = JSON.stringify(report)
+      expect(serialized).toContain('data[].user_id')
+      expect(serialized).toContain('<redacted-key>')
+      for (const value of [apiKey, config!.id, openaiWorkspace, hostileEmail, hostileValue, unknownField, 'Private workspace display', 'distinctValues']) {
+        expect(serialized).not.toContain(value)
+      }
+      expect(stubRequests.slice(start)).toHaveLength(2)
+      const audits = await t.db.execute<{ event_type: string; payload: unknown }>(sql`
+        SELECT event_type, payload FROM audit_event WHERE subject_id = ${config!.id}::uuid
+        ORDER BY event_type
+      `)
+      expect([...audits].map((row) => row.event_type)).toEqual([
+        'provider-wire-shape-probe-attempted',
+        'provider-wire-shape-probed',
+      ])
+      expect(JSON.stringify([...audits])).not.toMatch(/fixture-body-marker|somebody@example\.test|opaque_private_handle/)
+      const collected = stubRequests.slice(start).map((path) => new URL(path, stubUrl))
+      const usage = collected.find((url) => url.pathname.includes('/analytics/'))!
+      expect(usage.searchParams.get('start_time')).toBe(String(Date.parse(RECENT_DAY) / 1_000))
+      expect(usage.searchParams.get('end_time')).toBe(String(Date.parse(RECENT_DAY) / 1_000 + 86_400))
+      await expectStatus(ev({ session: admin(), body }), 403)
+      await expectStatus(ev({ session: platform(), body: { ...body, mode: 'stored' } }), 400)
+      await expectStatus(ev({ session: platform(), body: { ...body, openaiEnterpriseId: randomUUID() } }), 404)
+      await expectStatus(ev({ session: platform(), body: { ...body, day: new Date().toISOString().slice(0, 10) } }), 400)
+      expect(stubRequests.slice(start)).toHaveLength(2)
+    } finally {
+      vi.unstubAllEnvs()
+    }
   })
 })
 

@@ -42,6 +42,27 @@ and `type`. If it reports the code is not a member project, do not write the fil
 re-pick from `list_my_projects`. `resolve_repo_project` resolves by project
 **code** or **code_hash** only — never your repo path or working directory.
 
+### Step 3b: Offer "bind for everyone" (only when the repo has no `.tokenscope`)
+
+When the repository has **no `.tokenscope` file yet**, offer two ways to tie it to
+the budget and let the user pick:
+
+- **Bind for everyone** (no file to commit): call **`bind_repo`** with `project` set
+  to the chosen code and `repository` set to the repository's `origin` remote
+  (`git remote get-url origin`; the first remote when there is no `origin`). Say
+  plainly what it does before you call it: TokenScope records the repository's name
+  against the budget (project members and admins can see it), and from then on the
+  budget's members' new work in this repository lands in it with no tagging. It does
+  not move past work, and people who are not members of the budget are not placed.
+  If the call is refused (the repository is already bound to another budget, or the
+  user may not bind for this one), tell the user the reason it gives and offer the
+  file instead.
+- **Commit a `.tokenscope` file**: the steps below. Choose it when the user wants the
+  tag to travel with the repository, for example for people outside this
+  organisation's TokenScope or for a fork.
+
+If the repository already has a `.tokenscope`, skip this step.
+
 ### Step 4: Write `.tokenscope`
 
 Write a file named exactly `.tokenscope` at the **repository root**. It MUST be the
@@ -74,7 +95,11 @@ from an indented `code:` line under `project:`, so on those a bare one-line file
 
 ### Step 5: Confirm and advise committing
 
-Tell the user:
+If you bound the repository with **`bind_repo`** instead of writing a file, say so:
+the repository is bound to **{code}** for the budget's members, nothing needs
+committing, and a member's work in it is placed in the budget from now on.
+
+If you wrote a `.tokenscope` file, tell the user:
 
 - The repo is now bound to budget **{code}** ({display_name}).
 - **Commit `.tokenscope`** so teammates in this repo attribute to the same budget.

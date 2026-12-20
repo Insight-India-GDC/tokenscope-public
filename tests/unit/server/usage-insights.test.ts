@@ -1,9 +1,12 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs'
 import { describe, it, expect } from 'vitest'
 import {
   blendedCostPerTurn,
   compoundSavings,
   detectFindings,
+  frontierGapsOf,
+  priceFrontierMove,
   resolveTier,
   THRESHOLDS,
   type CatalogEntry,
@@ -36,6 +39,21 @@ const cell = (over: Partial<InsightCell>): InsightCell => ({
   cost_usd: 0,
   ...over,
 })
+
+const ownLines = (model: string, input: number, output: number, cacheRead: number): RateLineLite[] => [
+  { unit: 'input', model, unit_qty: 1_000_000, unit_cost_usd: input },
+  { unit: 'output', model, unit_qty: 1_000_000, unit_cost_usd: output },
+  { unit: 'cache-read', model, unit_qty: 1_000_000, unit_cost_usd: cacheRead },
+]
+
+const MODEL_LINES: RateLineLite[] = [
+  ...WILDCARD_LINES,
+  ...ownLines('claude-fable-5', 15, 75, 1.5),
+  ...ownLines('claude-opus-4-8', 5, 25, 0.5),
+  ...ownLines('claude-sonnet-4-6', 3, 15, 0.3),
+]
+const FABLE_RATIO = 0.0246 / 0.123
+const OPUS_RATIO = 0.0246 / 0.041
 
 const byId = (cells: InsightCell[], lines = WILDCARD_LINES) =>
   new Map(detectFindings(cells, CATALOG, lines).map((f) => [f.id, f]))
@@ -87,6 +105,54 @@ describe('cache-hit-starvation', () => {
     expect(byId(mk(1_500_000, 500_000)).get('cache-hit-starvation')).toBeUndefined()
     expect(byId(mk(190_000, 60_000)).get('cache-hit-starvation')).toBeUndefined()
   })
+
+  it('prices each model at its own rates, and leaves an OpenAI model unpriced without its own line', () => {
+    const codex = (input: number, cacheRead: number) => [
+      cell({ tool: 'codex', model: 'gpt-5-codex', token_type: 'input', tokens: input, cost_usd: 0 }),
+      cell({ tool: 'codex', model: 'gpt-5-codex', token_type: 'cache-read', tokens: cacheRead, cost_usd: 0 }),
+    ]
+    const wildcardOnly = byId(codex(1_900_000, 600_000)).get('cache-hit-starvation')!
+    expect(wildcardOnly.estimated_monthly_savings_usd).toBeNull()
+
+    const openAiLines: RateLineLite[] = [
+      ...WILDCARD_LINES,
+      { unit: 'input', model: 'gpt-5-codex', unit_qty: 1_000_000, unit_cost_usd: 1.25, scope: 'openai:codex' },
+      { unit: 'cache-read', model: 'gpt-5-codex', unit_qty: 1_000_000, unit_cost_usd: 0.125, scope: 'openai:codex' },
+    ]
+    const mixed = [...mk(950_000, 300_000).slice(0, 2), ...codex(950_000, 300_000)]
+    const f = byId(mixed, openAiLines).get('cache-hit-starvation')!
+    const gap = (1_250_000 * 2.7 + 1_250_000 * 1.125) / 1e6
+    const expected = (0.5 - 0.24) * gap * 0.5 * (30 / 28)
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(expected, 1)
+  })
+
+  it("prices Codex usage at the Codex card's model-less line, and never Claude usage at it", () => {
+    const codexCard: RateLineLite[] = [
+      { unit: 'input', model: null, unit_qty: 1_000_000, unit_cost_usd: 2, scope: 'openai:codex' },
+      { unit: 'cache-read', model: null, unit_qty: 1_000_000, unit_cost_usd: 0.2, scope: 'openai:codex' },
+      { unit: 'output', model: null, unit_qty: 1_000_000, unit_cost_usd: 8, scope: 'openai:codex' },
+    ]
+    const codexOnly = [
+      cell({ tool: 'codex', model: 'gpt-5-codex', token_type: 'input', tokens: 1_900_000, cost_usd: 0 }),
+      cell({ tool: 'codex', model: 'gpt-5-codex', token_type: 'cache-read', tokens: 600_000, cost_usd: 0 }),
+    ]
+    const f = byId(codexOnly, codexCard).get('cache-hit-starvation')!
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(((0.65e6 * 1.8) / 1e6) * 0.5 * (30 / 28), 1)
+    expect(byId(mk(1_900_000, 600_000), codexCard).get('cache-hit-starvation')!.estimated_monthly_savings_usd).toBeNull()
+    expect(blendedCostPerTurn(codexCard, 'gpt-5')).not.toBeNull()
+    expect(blendedCostPerTurn(codexCard, 'claude-opus-4')).toBeNull()
+  })
+
+  it('a model already at the target saves nothing, even when the blend is under it', () => {
+    const atTarget = [
+      cell({ model: 'claude-opus-4', token_type: 'input', tokens: 500_000, cost_usd: 1.5 }),
+      cell({ model: 'claude-opus-4', token_type: 'cache-read', tokens: 500_000, cost_usd: 0.15 }),
+      cell({ tool: 'codex', model: 'gpt-5-codex', token_type: 'input', tokens: 2_000_000, cost_usd: 0 }),
+    ]
+    const f = byId(atTarget).get('cache-hit-starvation')!
+    expect(f).toBeDefined()
+    expect(Number(f.estimated_monthly_savings_usd)).toBe(0)
+  })
 })
 
 describe('cache-write-churn', () => {
@@ -115,24 +181,113 @@ describe('frontier-overreliance', () => {
     ...(unknownUsd > 0 ? [cell({ model: 'mystery-x', cost_usd: unknownUsd, tokens: 1 })] : []),
   ]
 
-  it('fires above 80% frontier share at ≥$50 with wildcard fallback ratio', () => {
+  it('fires above 80% frontier share at ≥$50, unpriced when the frontier model has no rate line of its own', () => {
     const f = byId(mk(81, 19)).get('frontier-overreliance')!
     expect(f).toBeDefined()
     expect(f.evidence.frontier_share).toBeCloseTo(0.81, 4)
-    expect(f.evidence.rate_ratio).toBeCloseTo(THRESHOLDS.LIST_RATIO_FALLBACK, 4)
-    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(81 * 0.8 * 0.5 * (30 / 28), 1)
+    expect(f.estimated_monthly_savings_usd).toBeNull()
+    expect(f.severity).toBe('low')
+    expect(f.evidence.rate_ratio).toBeNull()
+    expect(f.evidence.unpriced_frontier_spend_usd).toBe('81.00')
+    expect(f.evidence.unpriced_models).toBe('claude-fable-5')
+    expect(f.evidence.estimate_method).toContain('no frontier model has a rate line of its own')
   })
 
-  it('uses the real rate ratio when the card has model-specific lines', () => {
-    const lines: RateLineLite[] = [
-      ...WILDCARD_LINES,
-      { unit: 'input', model: 'claude-fable-5', unit_qty: 1_000_000, unit_cost_usd: 15 },
-      { unit: 'output', model: 'claude-fable-5', unit_qty: 1_000_000, unit_cost_usd: 75 },
-      { unit: 'cache-read', model: 'claude-fable-5', unit_qty: 1_000_000, unit_cost_usd: 1.5 },
-    ]
+  it("prices the frontier model's own line against the card's real Sonnet line", () => {
+    const f = byId(mk(81, 19), MODEL_LINES).get('frontier-overreliance')!
+    expect(f.evidence.rate_ratio).toBeCloseTo(FABLE_RATIO, 4)
+    expect(f.evidence.workhorse_reference).toBe('claude-sonnet-4-6')
+    expect(f.evidence.unpriced_models).toBeNull()
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(81 * (1 - FABLE_RATIO) * 0.5 * (30 / 28), 2)
+  })
+
+  it('leaves a frontier model unpriced when the card has no workhorse line, never using the model-less line', () => {
+    const noSonnet = [...WILDCARD_LINES, ...ownLines('claude-fable-5', 15, 75, 1.5)]
+    const f = byId(mk(81, 19), noSonnet).get('frontier-overreliance')!
+    expect(f.estimated_monthly_savings_usd).toBeNull()
+    expect(f.evidence.workhorse_reference).toBeNull()
+  })
+
+  it('moves to the newest workhorse line when the card has several (Sonnet 4.6 over 4.5)', () => {
+    const lines = [...MODEL_LINES, ...ownLines('claude-sonnet-4-5', 1, 5, 0.1)]
     const f = byId(mk(81, 19), lines).get('frontier-overreliance')!
-    expect(f.evidence.estimate_method).toContain('blended $/turn')
-    expect(Number(f.evidence.rate_ratio)).toBeLessThan(0.25)
+    expect(f.evidence.workhorse_reference).toBe('claude-sonnet-4-6')
+    expect(f.evidence.rate_ratio).toBeCloseTo(FABLE_RATIO, 4)
+  })
+
+  it('leaves a frontier model unpriced when its card prices the workhorse turn at zero or less, never a 100% saving', () => {
+    const fable = [...WILDCARD_LINES, ...ownLines('claude-fable-5', 15, 75, 1.5)]
+    for (const rate of [0, -1]) {
+      const f = byId(mk(81, 19), [...fable, ...ownLines('claude-sonnet-4-6', rate, rate, rate)]).get('frontier-overreliance')!
+      expect(f.estimated_monthly_savings_usd).toBeNull()
+      expect(f.evidence.unpriced_models).toBe('claude-fable-5')
+      expect(f.evidence.no_workhorse_models).toBe('claude-fable-5')
+      expect(f.evidence.priced_models).toBeNull()
+    }
+  })
+
+  it('leaves a model unpriced when any one rate its turn reads is zero, missing or negative, frontier or workhorse, even if the blended turn is positive', () => {
+    const sonnet = ownLines('claude-sonnet-4-6', 3, 15, 0.3)
+    const zeroOutput = byId(mk(81, 19), [...ownLines('claude-fable-5', 15, 0, 1.5), ...sonnet]).get('frontier-overreliance')!
+    expect(zeroOutput.estimated_monthly_savings_usd).toBeNull()
+    expect(zeroOutput.evidence.unpriced_models).toBe('claude-fable-5')
+    expect(zeroOutput.evidence.no_workhorse_models).toBeNull()
+    expect(zeroOutput.evidence.priced_models).toBeNull()
+    const fable = ownLines('claude-fable-5', 15, 75, 1.5)
+    for (const [input, output, cacheRead] of [[3, 0, 0.3], [0, 15, 0.3], [3, 15, -0.3]] as const) {
+      const f = byId(mk(81, 19), [...fable, ...ownLines('claude-sonnet-4-6', input, output, cacheRead)]).get('frontier-overreliance')!
+      expect(f.estimated_monthly_savings_usd, `${input}/${output}/${cacheRead}`).toBeNull()
+      expect(f.evidence.no_workhorse_models).toBe('claude-fable-5')
+    }
+    expect(blendedCostPerTurn(ownLines('claude-fable-5', 15, 0, 1.5), 'claude-fable-5')).toBeNull()
+  })
+
+  it('saves nothing, and claims no negative saving, when the workhorse line is dearer than the frontier line', () => {
+    const lines = [...WILDCARD_LINES, ...ownLines('claude-fable-5', 1, 5, 0.1), ...ownLines('claude-sonnet-4-6', 3, 15, 0.3)]
+    const f = byId(mk(81, 19), lines).get('frontier-overreliance')!
+    expect(f.estimated_monthly_savings_usd).toBe('0.00')
+    expect(f.evidence.rate_ratio).toBe(1)
+    expect(f.evidence.priced_models).toBe('anthropic:claude-code/claude-fable-5')
+  })
+
+  it('prices only the frontier models with a line of their own, and records the rest', () => {
+    const cells = [
+      cell({ model: 'claude-opus-4-8', cost_usd: 60, tokens: 1 }),
+      cell({ model: 'claude-opus-5-5', cost_usd: 30, tokens: 1 }),
+      cell({ tool: 'github-copilot', model: 'claude-opus-4-8', cost_usd: 20, tokens: 1 }),
+      cell({ model: 'claude-sonnet-4-6', cost_usd: 10, tokens: 1 }),
+    ]
+    const f = byId(cells, MODEL_LINES).get('frontier-overreliance')!
+    expect(f.evidence.frontier_spend_usd).toBe('110.00')
+    expect(f.evidence.priced_frontier_spend_usd).toBe('60.00')
+    expect(f.evidence.unpriced_frontier_spend_usd).toBe('50.00')
+    expect(f.evidence.unpriced_models).toBe('claude-opus-5-5, claude-opus-4-8')
+    expect(f.evidence.priced_models).toBe('anthropic:claude-code/claude-opus-4-8')
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(60 * (1 - OPUS_RATIO) * 0.5 * (30 / 28), 2)
+  })
+
+  it('sums each priced frontier model at its own gap', () => {
+    const cells = [
+      cell({ model: 'claude-fable-5', cost_usd: 50, tokens: 1 }),
+      cell({ model: 'claude-opus-4-8', cost_usd: 40, tokens: 1 }),
+      cell({ model: 'claude-sonnet-4-6', cost_usd: 10, tokens: 1 }),
+    ]
+    const f = byId(cells, MODEL_LINES).get('frontier-overreliance')!
+    const saving = 50 * (1 - FABLE_RATIO) + 40 * (1 - OPUS_RATIO)
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(saving * 0.5 * (30 / 28), 2)
+    expect(f.evidence.rate_ratio).toBeCloseTo(1 - saving / 90, 4)
+    const gaps = frontierGapsOf(f)
+    expect(gaps['anthropic:claude-code/claude-fable-5']).toBeCloseTo(1 - FABLE_RATIO, 12)
+    expect(gaps['anthropic:claude-code/claude-opus-4-8']).toBeCloseTo(1 - OPUS_RATIO, 12)
+    expect(Number(f.estimated_monthly_savings_usd)).toBeLessThanOrEqual(90 * 0.5 * (30 / 28))
+  })
+
+  it('stores each gap at full precision, so a tiny real gap is never rounded to nothing', () => {
+    const lines = [...ownLines('claude-fable-5', 1, 1, 1), ...ownLines('claude-sonnet-4-6', 0.99996, 0.99996, 0.99996)]
+    const f = byId(mk(81, 19), lines).get('frontier-overreliance')!
+    const gap = frontierGapsOf(f)['anthropic:claude-code/claude-fable-5']!
+    expect(gap).toBeGreaterThan(0)
+    expect(gap).toBeCloseTo(0.00004, 10)
   })
 
   it('guards: silent at the share boundary, under the spend floor, and under 50% classified', () => {
@@ -322,13 +477,14 @@ describe('signal detectors integrate with the token findings', () => {
         cell({ model: 'claude-sonnet-4-6', cost_usd: 50, tokens: 1 }),
       ],
       CATALOG,
-      WILDCARD_LINES,
+      MODEL_LINES,
       [withAvg({ signal_name: 'tool_count', avg: 40, max_value: 50 })],
     )
     const ids = findings.map((f) => f.id)
     expect(ids).toContain('tool-surface-bloat')
     const firstMediumIdx = findings.findIndex((f) => f.severity === 'medium')
     const sigIdx = ids.indexOf('tool-surface-bloat')
+    expect(firstMediumIdx).toBeGreaterThanOrEqual(0)
     expect(firstMediumIdx).toBeLessThan(sigIdx)
   })
 })
@@ -403,22 +559,148 @@ describe('thinking-on-routine-work (lever R5)', () => {
 })
 
 describe('subagents-on-frontier (lever R9)', () => {
-  const find = (cells: InsightCell[]) => byId(cells).get('subagents-on-frontier')
+  const find = (cells: InsightCell[], lines = MODEL_LINES) => byId(cells, lines).get('subagents-on-frontier')
+  const subagents = [
+    cell({ query_source: 'agent:custom', model: 'claude-fable-5', cost_usd: 40 }),
+    cell({ query_source: 'agent:Explore', model: 'claude-sonnet-4', cost_usd: 10 }),
+    cell({ query_source: 'repl_main_thread', model: 'claude-sonnet-4', cost_usd: 500 }),
+  ]
 
   it('fires when most subagent spend runs on frontier models, priced like model routing', () => {
-    const f = find([
-      cell({ query_source: 'agent:custom', model: 'claude-fable-5', cost_usd: 40 }),
-      cell({ query_source: 'agent:Explore', model: 'claude-sonnet-4', cost_usd: 10 }),
-      cell({ query_source: 'repl_main_thread', model: 'claude-sonnet-4', cost_usd: 500 }),
-    ])!
+    const f = find(subagents)!
     expect(f.related_levers).toEqual(['R9'])
     expect(f.evidence.frontier_share).toBe(0.8)
     expect(f.evidence.subagent_spend_usd).toBe('50.00')
-    expect(Number(f.estimated_monthly_savings_usd)).toBeGreaterThan(0)
+    expect(Number(f.estimated_monthly_savings_usd)).toBeCloseTo(40 * (1 - FABLE_RATIO) * 0.5 * (30 / 28), 2)
+  })
+
+  it('fires unpriced when the subagent model has no rate line of its own', () => {
+    const f = find(subagents, WILDCARD_LINES)!
+    expect(f.estimated_monthly_savings_usd).toBeNull()
+    expect(f.evidence.unpriced_models).toBe('claude-fable-5')
   })
 
   it('stays silent when subagents already run lighter, or spend too little', () => {
     expect(find([cell({ query_source: 'agent:x', model: 'claude-fable-5', cost_usd: 10 }), cell({ query_source: 'agent:x', model: 'claude-haiku-4', cost_usd: 30 })])).toBeUndefined()
     expect(find([cell({ query_source: 'agent:x', model: 'claude-fable-5', cost_usd: 15 })])).toBeUndefined()
+  })
+})
+
+describe('the catalogue rows for Copilot and Codex models, near misses included', () => {
+  // why(invariant): the rows are read from the migration itself, so the test checks the catalogue that ships, not a copy of it.
+  const sqlText = readFileSync(new URL('../../../drizzle/migrations/0256_finops_levers.sql', import.meta.url), 'utf8')
+  const shipped: CatalogEntry[] = [
+    ...sqlText.matchAll(/\('([^']+)',\s*'[^']*',\s*'[^']*',\s*'(frontier|workhorse|lightweight)',\s*(\d+)\)/g),
+  ].map((m) => ({ model_pattern: m[1]!, tier: m[2] as CatalogEntry['tier'], sort_order: Number(m[3]) }))
+  const catalog = [...CATALOG, ...shipped]
+
+  it('reads all seven rows', () => {
+    expect(shipped.map((r) => r.model_pattern)).toEqual(['-mini', '-nano', 'flash', 'gpt-4.1', 'gpt-6', 'o3', 'gemini'])
+  })
+
+  it.each([
+    ['o3', 'frontier'],
+    ['o3-mini', 'lightweight'],
+    ['gpt-5-mini', 'lightweight'],
+    ['gpt-4.1-nano', 'lightweight'],
+    ['gpt-4.1', 'workhorse'],
+    ['gpt-6', 'frontier'],
+    ['gemini-2.5-flash', 'workhorse'],
+    ['gemini-2.5-pro', 'frontier'],
+    ['claude-opus-4', 'frontier'],
+  ] as const)('%s is %s', (model, tier) => {
+    expect(resolveTier(model, catalog)).toBe(tier)
+  })
+
+  it.each(['minimax-m1', 'gpt-4o', 'gpt-5', 'nanogpt-1', 'acme-coder-xl', 'o1', 'o-3'])('%s matches no row', (model) => {
+    expect(resolveTier(model, catalog)).toBeNull()
+  })
+})
+
+describe('OpenAI models are never priced at the model-less (Claude) rate line', () => {
+  it.each(['gpt-5', 'GPT-4.1', 'o3', 'o4-mini', 'codex-mini-latest'])('%s has no wildcard price', (model) => {
+    expect(blendedCostPerTurn(WILDCARD_LINES, model)).toBeNull()
+  })
+
+  it.each(['claude-opus-4', 'opus', 'omni-2', 'xgpt-5', 'my-codex', ' o'])('%s keeps the wildcard price (near miss)', (model) => {
+    expect(blendedCostPerTurn(WILDCARD_LINES, model)).not.toBeNull()
+  })
+})
+
+describe('the Claude models in use today have lines of their own on the default card (0260)', () => {
+  // why(invariant): the lines and the tiers are read from the migrations themselves, so the test checks what ships, not a copy of it.
+  const migration = (file: string) => readFileSync(new URL(`../../../drizzle/migrations/${file}`, import.meta.url), 'utf8')
+  const shipped: RateLineLite[] = [
+    ...migration('0260_current_claude_rate_lines.sql').matchAll(/\('(input|output|cache-read|cache-write)',\s*([\d.]+),\s*'([^']+)',\s*'[^']*'\)/g),
+  ].map((m) => ({ unit: m[1]!, model: m[3]!, unit_qty: 1_000_000, unit_cost_usd: Number(m[2]) }))
+  const catalog: CatalogEntry[] = [
+    ...migration('0046_consumption_foundations.sql').matchAll(/\('([^']+)',\s*'[^']*',\s*'[^']*',\s*'(frontier|workhorse|lightweight)',\s*(\d+)\)/g),
+  ].map((m) => ({ model_pattern: m[1]!, tier: m[2] as CatalogEntry['tier'], sort_order: Number(m[3]) }))
+  const price = (model: string) => Object.fromEntries(shipped.filter((l) => l.model === model).map((l) => [l.unit, l.unit_cost_usd]))
+
+  it('carries the list prices per 1M tokens, cache-write at the 5-minute price', () => {
+    expect(shipped).toHaveLength(16)
+    expect(price('claude-opus-5-5')).toEqual({ input: 4, output: 20, 'cache-read': 0.2, 'cache-write': 5 })
+    expect(price('claude-sonnet-5-5')).toEqual({ input: 2, output: 10, 'cache-read': 0.1, 'cache-write': 2.5 })
+    expect(price('claude-haiku-5-5')).toEqual({ input: 0.1, output: 0.5, 'cache-read': 0.01, 'cache-write': 0.125 })
+    expect(price('claude-fable-5-2')).toEqual({ input: 8, output: 40, 'cache-read': 0.2, 'cache-write': 10 })
+  })
+
+  it.each([
+    ['claude-fable-5-2', 'frontier'],
+    ['claude-opus-5-5', 'frontier'],
+    ['claude-sonnet-5-5', 'workhorse'],
+    ['claude-haiku-5-5', 'lightweight'],
+  ] as const)('%s is %s in the shipped catalogue', (model, tier) => {
+    expect(resolveTier(model, catalog)).toBe(tier)
+  })
+
+  it('prices a move off Opus 5.5 and Fable 5.2, which the model-less lines alone leave unpriced', () => {
+    const cells = [cell({ model: 'claude-opus-5-5', cost_usd: 100 }), cell({ model: 'claude-fable-5-2', cost_usd: 50 })]
+    expect(priceFrontierMove(cells, WILDCARD_LINES).unpricedModels).toEqual(['claude-opus-5-5', 'claude-fable-5-2'])
+    const move = priceFrontierMove(cells, [...WILDCARD_LINES, ...shipped])
+    expect(move.unpricedModels).toEqual([])
+    expect(move.pricedUsd).toBe(150)
+    expect(move.workhorseModels).toEqual(['claude-sonnet-5-5'])
+  })
+
+  describe('the cheaper model a frontier move is priced against', () => {
+    const OPUS_55 = 'anthropic:claude-code/claude-opus-5-5'
+    const opus = [cell({ model: 'claude-opus-5-5', cost_usd: 100 })]
+    const sonnet46 = ownLines('claude-sonnet-4-6', 3, 15, 0.3)
+
+    it('is the newest Sonnet on the card, so Opus 5.5 to Sonnet 5.5 saves half, with Sonnet 4.6 still on the card', () => {
+      const move = priceFrontierMove(opus, [...WILDCARD_LINES, ...sonnet46, ...shipped])
+      expect(move.workhorseModels).toEqual(['claude-sonnet-5-5'])
+      expect(move.gaps[OPUS_55]).toBeCloseTo(0.5, 9)
+    })
+
+    it('is the Sonnet 4.6 line on a card that has no newer Sonnet', () => {
+      const move = priceFrontierMove(opus, [...WILDCARD_LINES, ...sonnet46, ...shipped.filter((l) => l.model !== 'claude-sonnet-5-5')])
+      expect(move.workhorseModels).toEqual(['claude-sonnet-4-6'])
+      expect(move.gaps[OPUS_55]).toBeCloseTo(1 - 0.0246 / 0.0324, 9)
+    })
+
+    it('falls back to the dearest Sonnet when no id carries a version', () => {
+      const lines = [...WILDCARD_LINES, ...ownLines('claude-opus-5-5', 4, 20, 0.2), ...ownLines('claude-sonnet-lite', 2, 10, 0.1), ...ownLines('claude-sonnet-fast', 3, 15, 0.3)]
+      const move = priceFrontierMove(opus, lines)
+      expect(move.workhorseModels).toEqual(['claude-sonnet-fast'])
+      expect(move.gaps[OPUS_55]).toBeCloseTo(1 - 0.0246 / 0.0324, 9)
+    })
+
+    it('takes a versioned Sonnet over a dearer one whose id carries no version', () => {
+      const lines = [...WILDCARD_LINES, ...ownLines('claude-opus-5-5', 4, 20, 0.2), ...ownLines('claude-sonnet-fast', 3, 15, 0.3), ...ownLines('claude-sonnet-5-5', 2, 10, 0.1)]
+      expect(priceFrontierMove(opus, lines).workhorseModels).toEqual(['claude-sonnet-5-5'])
+    })
+
+    it('finds a Sonnet by its family, so the older claude-3-7-sonnet-20250219 id competes by version and wins over Sonnet 3.5', () => {
+      const lines = [...WILDCARD_LINES, ...ownLines('claude-opus-5-5', 4, 20, 0.2), ...ownLines('claude-sonnet-3-5', 3, 15, 0.3), ...ownLines('claude-3-7-sonnet-20250219', 2, 10, 0.1)]
+      expect(priceFrontierMove(opus, lines).workhorseModels).toEqual(['claude-3-7-sonnet-20250219'])
+    })
+
+    it('never takes a non-Sonnet line that only sits beside a Sonnet on the card', () => {
+      const lines = [...WILDCARD_LINES, ...ownLines('claude-opus-5-5', 4, 20, 0.2), ...ownLines('claude-haiku-5-5', 0.1, 0.5, 0.01)]
+      expect(priceFrontierMove(opus, lines).workhorseModels).toEqual([])
+    })
   })
 })

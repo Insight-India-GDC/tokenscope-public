@@ -103,6 +103,18 @@ describe('tagSessionTx — activity-only tag preserves the successor project (CO
     )
     expect(result.project_id).toBe(PROJ_Y_SUCCESSOR)
     expect(result.activity).toBe('research')
+    const [stored] = await t.client<{ project_id: string | null }[]>`
+      SELECT project_id::text AS project_id FROM session_assignment WHERE claude_session_id = ${CONV}`
+    expect(stored!.project_id).toBeNull()
+
+    const second = await t.db.transaction((tx) =>
+      tagSessionTx(tx as unknown as TagTx, TEAM, CONV, { setProject: false, projectVal: null, setActivity: true, activityVal: 'testing' }, { actorSystem: 'test' }),
+    )
+    expect(second.project_id).toBe(PROJ_Y_SUCCESSOR)
+    expect(second.project_code).toBe('NEW-Y')
+    const [after] = await t.client<{ project_id: string | null }[]>`
+      SELECT project_id::text AS project_id FROM session_assignment WHERE claude_session_id = ${CONV}`
+    expect(after!.project_id).toBeNull()
   })
 })
 

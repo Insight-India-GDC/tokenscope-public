@@ -148,7 +148,7 @@ export async function runTagFlow(d: FlowDeps, args: TagArgs, perform: PerformTag
     const axes: TagAxes = { setProject: true, projectVal: confirm.to, setActivity: confirm.setAct, activityVal: confirm.act }
     let confirmed: ConfirmedSource[] | undefined
     if (inputResponse(responses, 'confirm_move').kind !== 'missing') {
-      if (acceptedContent(responses, 'confirm_move', ConfirmMoveAnswer)?.confirm !== true) {
+      if (acceptedContent(responses, 'confirm_move', ConfirmMoveAnswer)?.confirm !== 'move') {
         return textOut('Nothing moved: the move was not confirmed.')
       }
       confirmed = confirm.src

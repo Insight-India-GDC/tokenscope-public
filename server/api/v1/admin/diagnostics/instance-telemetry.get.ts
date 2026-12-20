@@ -7,6 +7,7 @@ import { withRequestRls } from '../../../../db/request-rls'
 import { getTelemetryReader, type InstancePresence } from '../../../../azure/reader'
 import { classifyTelemetry } from '../../../../utils/telemetry-verdict'
 import { classifyProbeError } from '../../../../utils/redact-probe-error'
+import { CODEX_THREAD_QUERY_SOURCE, CODEX_TOOL } from '../../../../../shared/usage/openai-surface'
 
 const Query = z.object({
   instanceId: z.string().uuid(),
@@ -19,6 +20,7 @@ export default defineEventHandler(async (event) => {
 
   return withRequestRls(event, async (db) => {
     const instRows = await db.execute<{
+      tool: string | null
       instance_id: string
       region_id: string
       teammate_email: string | null
@@ -31,7 +33,8 @@ export default defineEventHandler(async (event) => {
       client_surface: string | null
       setup_mode: string | null
     }>(sql`
-      SELECT ia.instance_id::text        AS instance_id,
+      SELECT ia.tool                     AS tool,
+             ia.instance_id::text        AS instance_id,
              t.region_id::text           AS region_id,
              t.email                     AS teammate_email,
              ia.last_bearer_at::text     AS last_bearer_at,
@@ -57,10 +60,18 @@ export default defineEventHandler(async (event) => {
       records: string
       first_ts: string | null
       last_ts: string | null
+      codex_same_day: string
+      codex_uncertain: string
     }>(sql`
       SELECT COUNT(*)::text        AS records,
              MIN(ts_event)::text   AS first_ts,
-             MAX(ts_event)::text   AS last_ts
+             MAX(ts_event)::text   AS last_ts,
+             COUNT(DISTINCT (claude_session_id, ts_event, metadata->>'codex_previous_observed_at'))
+               FILTER (WHERE query_source = ${CODEX_THREAD_QUERY_SOURCE} AND metadata->>'codex_coverage' = 'same-day')::text
+                 AS codex_same_day,
+             COUNT(DISTINCT (claude_session_id, ts_event, metadata->>'codex_previous_observed_at'))
+               FILTER (WHERE query_source = ${CODEX_THREAD_QUERY_SOURCE} AND metadata->>'codex_coverage' = 'uncertain')::text
+                 AS codex_uncertain
         FROM attribution_record
        WHERE instance_id = ${instanceId}::uuid
          AND ts_event >= NOW() - (${hours} * INTERVAL '1 hour')
@@ -97,6 +108,7 @@ export default defineEventHandler(async (event) => {
       known: inst !== null,
       instance: inst
         ? {
+            tool: inst.tool,
             teammateEmail: inst.teammate_email,
             lastBearerAt: inst.last_bearer_at,
             endedAt: inst.ts_actual_end,
@@ -121,6 +133,9 @@ export default defineEventHandler(async (event) => {
         records: attributedRecords,
         firstTsEvent: ledger?.first_ts ?? null,
         lastTsEvent: ledger?.last_ts ?? null,
+        ...(inst?.tool === CODEX_TOOL ? {
+          codexCoverage: { sameDay: Number(ledger?.codex_same_day ?? 0), uncertain: Number(ledger?.codex_uncertain ?? 0) },
+        } : {}),
       },
       verdict: outcome.verdict,
       side: outcome.side,

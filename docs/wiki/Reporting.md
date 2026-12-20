@@ -140,7 +140,7 @@ key, carrying `model_gap_reason` —
 
 | reason | meaning |
 |---|---|
-| `provider-day-grain` | the key's money is Copilot's: the provider sends no per-model dollars (day-grain by mig 0120's CHECK) |
+| `provider-day-grain` | the key's money is a provider's and TokenScope holds only the day's total for it (for Copilot, read from the metrics report; GitHub billing, which prices each model, was not read for the day) |
 | `awaiting-provider-detail` | no cost-bearing provider facts have landed for the key yet — transient, heals on the next hourly fact refresh |
 | `unmodelled-provider-cost` | provider cost the source reported without a model left `Σ children < parent` |
 | `surface-remainder` | an ingest-only day's unfanned remainder after its models are named |
@@ -150,13 +150,20 @@ Remainders keep the sum-back invariant (Σ rows = the headline for every axis)
 but are **never a category row**: the Top models card (`ModelSplitPanel`) ranks
 real models only and renders remainder money as a one-line **coverage footer**
 ("Models named for $X · N% of attributed usage", plus the day-grain /
-awaiting-detail figures when present), with the per-reason sentences from
-`shared/reports/model-attribution.ts`. A reader must treat any unrecognised
+awaiting-detail figures when present). The footer's tooltip is the row's `note`,
+the capability copy for its gap, and the day-grain segment shows only for rows whose
+gap is `provider-day-grain`; a row with no note falls back to the per-reason sentences
+from `shared/reports/model-attribution.ts`. A model has one row whatever name the
+provider used (Copilot's display names and ids merge), and a surface with no model
+family keeps the server's label ("Copilot code review"). A reader must treat any unrecognised
 reason as a plain remainder, never a category. Top drivers does not offer a
 `model` axis — the dedicated Top models card beside it is the single model
 surface (the endpoint keeps accepting `axis=model`; that is the card's own
 fetch, and a saved `?axis=model` drivers URL is normalised to the default
-client-side).
+client-side). The Region model axis reads through the spend read layer, so
+rows are canonical model ids (display names fold into them) and a billed
+Copilot day is named by model; only a day-total day stays a `provider-day-grain`
+remainder.
 
 The provenance axis is exposed on driver rows, not only used internally to
 pick a model label: `DriverRow`
@@ -260,6 +267,38 @@ open. The card surfaces outside the table (Business Unit over-cap rows, regional
 signals rows, Business Unit project rows) reach the same decision through the same
 module. Whether a name renders as a link or as plain text is decided by grant,
 never by axis alone: see rule 8.
+
+### OpenAI Codex usage
+
+OpenAI Codex conversations from enrolled clients appear in the attributed Usage lens and keep
+their project, model and token counts. The amount can be Codex-reported USD, a Codex estimate,
+or a dated rate-card estimate. Where no amount is available, measured tokens still count and
+the usage view reflects missing prices or partial coverage. Each thread-use increase belongs
+to its UTC observation day. For a single-model interval, the cost belongs to that model.
+When several models contributed and Codex gave one amount, Reporting shows the money in
+**Codex · mixed models** and preserves the original model token counts. Activity filters and
+exports use the tool key `codex`.
+
+The attributed provider and tool splits, regional reports and CSV trend, Business Unit spend
+breakdown and Business Unit usage forecast use a dedicated OpenAI Codex bucket. Its priced
+amounts are part of the corresponding usage headline. The Business Unit opening labels
+the combined amount **attributed usage**. My usage and Session Detail show pricing provenance.
+The project outlook shows one Codex
+total across attributed sources. Observed native dollars are project attribution under §A.
+Provider chargeability under §B comes from the provider API lane.
+
+An Enterprise connection can add a provider-recorded day to §A for a mapped teammate,
+including someone with no enrolled device. It appears in Needs tagging and can be assigned to a
+project through the usual membership checks. Native USD contributes to dollar totals. Native
+OpenAI credits stay in their own unit on the recorded day and do not increase USD budgets. A
+later provider refresh preserves project and activity assignments.
+
+Matched workspace usage is the local operand of the provider comparison. A known different
+workspace stays separate. Local usage with insufficient evidence holds the overlapping provider
+amount, so the same work cannot appear twice. When local telemetry arrives after a day has
+already been pulled, TokenScope recalculates its remainder from the retained provider slice.
+Pausing a workspace removes its remainder from active attribution and preserves the raw days
+and assignments for re-enablement. OpenAI chargeback remains outside §B.
 
 ## 3. Rules for any new report
 
@@ -944,6 +983,17 @@ hold it honest:
 Finance's project overlay is unchanged: it weights the bill by people's own
 tags only. Assigned usage is not chargeback.
 
+## What makes up a budget's spend
+
+The project page's "What makes up this spend" section lists the lines that add up to the budget's people spend for the page's window, so a person (their own lines), the budget's project manager (everyone on it) or a reports manager (everyone the page may name) can see whether spend is on the right budget.
+
+- **Two kinds of line.** A *session* line is one session's spend on this budget (rows with no session id are grouped per device instead). A *source-day* line is spend with no session: a provider-reported or reconciled day, for example GitHub Copilot billing, one line per person, tool, source, basis and UTC day, with the Copilot surface (CLI / IDE, Code review, Coding agent) named; a Copilot day split by surface is one line per surface, each with its own amount, and the lines add to the day exactly. Session lines read the telemetry ledger; source-day lines read the same lane the project page reads, so the lines and the page agree to the cent.
+- **How it got here.** Each line says in plain words how it landed on the budget, from the row's recorded project basis: tagged by the person, the repository's `.tokenscope` file, a repository bound to the budget, the project code the session started with, the person's default budget, the person's default for Copilot days with no repository, or placed before TokenScope kept the reason. A Copilot day with no session reads "GitHub's usage report for <person>'s seat (gross), <surface>": gross usage at list price, not what was billed. A line with more than one basis is labelled by its largest part, prefixed "Mostly:". A session's lifetime cost reaches back at most 13 months (retention). The budget's project manager sees everyone's lines on it on either route.
+- **This window and all time.** Cost and tokens are in the window. A session that also ran in another month shows what it has cost this budget in all.
+- **Activity.** Each line carries its activity split; the Activity filter, and a click on an activity in the Activity mix, narrow the list to it.
+- **Who sees what.** A member sees only their own lines. A viewer with a report grant that admits the project sees the people the project page names, under the same admission and people scope; the rest of the spend is in the total but not listed. The list is cut at 500 lines (largest first) and says so; the total covers every line.
+- **Not here.** Spend placed by an assignment is not a person's own and has its own lines on the page; agent run cost is its own section.
+
 ## Splits by project type and by kind of work
 
 The region report, the across-regions report and each Business Unit page can
@@ -956,6 +1006,7 @@ keeps it. A link naming an axis the report does not offer opens on projects.
   and a **Projects** count on every other row (distinct projects with usage in the
   window). A project whose type is not known shows as **Project type not known**,
   never inside On no project.
+- **Kind of work** counts a tag from a budget's activity preset as the standard tag it rolls up to (Bug Fix as Development), so budgets on different presets add up; see Data-Model, activity_preset.
 - **Kind of work** has a **Not set** row for usage with no activity. When no usage
   in the window carries one, the table says where an admin defines the list
   (Admin, Activity tags). Spelling and case differences fold into one row.
@@ -995,8 +1046,8 @@ the groups read the same chargeable bill as the report's headline.
   person's whole chain: their own usage plus everyone below them. A name that
   has people under it can be opened, one level at a time, with a trail back up.
   Inside a level the manager's own usage is its own row ("Name (own spend)").
-- **Job function.** One row per value of one directory field (job title unless a
-  platform admin picks another: job title, department, division, company name,
+- **Job function.** One row per value of one directory field (job title unless an
+  Admin picks another: job title, department, division, company name,
   office location or the directory code (costCenter), set in Admin, Policies, Directory).
 - **By today's reporting lines.** All spend, past included, is grouped by the
   manager chain and job function each person has in the directory now. The
@@ -1051,8 +1102,8 @@ reads the billed figures only (`server/ai-budget/**`, `server/billed/**`).
 ### Setting budgets
 
 Budgets are set for a calendar year at three levels: the **company** (all
-tools), a **tool** (Claude, GitHub Copilot, Microsoft 365 Copilot) and a
-**Business Unit**. A year amount is split evenly over the twelve months, with
+tools), a **tool** (Claude, GitHub Copilot, Microsoft 365 Copilot, OpenAI Codex)
+and a **Business Unit**. A year amount is split evenly over the twelve months, with
 the remainder on December, or you can give each month. The levels need not add
 up: a company budget below its tools' budgets is allowed, and the tab says by
 how much they differ. A unit budget has no tool. Microsoft 365 Copilot can be
@@ -1095,6 +1146,27 @@ The rules are fixed, not settings, and are stated under the chart.
   indicative per Business Unit, and never part of a billed or chargeable total.
   They appear only while the `m365-copilot` preview is on. Buying a prepaid
   pool is not spend.
+- **OpenAI Codex** has no bill: its figure is the Codex usage TokenScope
+  attributed to people, at its own rates, labelled indicative. It is left out
+  of the billed total, the forecast and the spend chart. A month with only
+  unpriced Codex usage reads Unknown, not $0, and usage with no price is never
+  in the figure; a month holding any is flagged, even when the rest of that
+  day's usage of the same model was priced. Codex figures always read in
+  cents; a flagged figure reads "at least $N", rounded down to the cent
+  (Unknown under a cent), on the card, the month line and the month tables.
+  A Codex tool budget reads over once that usage passes it.
+  The CSV carries it as `openai_codex_indicative_usd`. Model-tier exposure has
+  a Codex block from the same usage; mixed-model and unpriced usage is shown
+  outside every tier.
+- **Model-tier exposure for GitHub Copilot** bands billed per-model money by
+  tier and counts use in interactions. The sentence that a day's money is
+  reported whole shows only when the window holds day-total rows; a window of
+  per-model rows has no note. Anthropic's context-window bands are unchanged.
+- When every connected GitHub Copilot organisation is NFR, the billed screens
+  (AI budget, the Region and Business Unit heroes) say that no chargeable
+  Copilot organisation is connected and that chargeable is Anthropic only,
+  in place of "no bill received yet". With a chargeable organisation, or none
+  connected, the copy is the no-bill copy.
 - Per tool, the units plus one unallocated line (what the bill does not home
   to a unit) equal the tool's total. A unit without its own budget shows no
   status and gets no alert.
@@ -1105,7 +1177,7 @@ A paid seat is unused when it shows no activity for 30 days (GitHub Copilot)
 or 28 days (Microsoft 365 Copilot). A GitHub seat with no activity date counts
 only if it was created more than 30 days ago. The list shows the person, the
 last activity and the monthly cost, and removes nothing. The named list is for
-platform admins; a finance report reader sees the counts and the monthly cost
+Admins; a finance report reader sees the counts and the monthly cost
 without names.
 
 ### Budget alerts
@@ -1123,11 +1195,30 @@ An alert already open for such a subject closes until its inputs are complete.
 
 ### My usage
 
+My usage reads its money through the spend read layer (`server/usage/spend`; see
+Spend-Read-Layer). **Top models** is `spendModelMix`: Copilot money is named by
+canonical model, a display name and an id one row. **Daily spend** and the totals
+beside it (`by model` legend, window total) are `spendDaily` and `spendModelSeries`
+over the last 30 or 90 UTC days to the request's own now, so the chart holds
+telemetry and the provider's days, and its window total equals the attributed
+headline for the same window; a day after the settled day is drawn partial. **Copilot:
+where it was spent** is `spendBySurface`: the amount per surface, and a person-day
+GitHub prices only as a whole is its own "Not split by surface" amount. The session
+drawer's cost note for a credit-billed session with no credits reads the source's
+`sessionCost` capability: "priced at the day", never `$0.00`. The session's cost itself
+stays the telemetry ledger's, since a session is a telemetry grain.
+
 With the switch on, My usage opens with one card per tool the person used this
 month: spend, and what is left only where a source states a limit (Claude's
 own allowance; GitHub Copilot's included allowance when the rate plan states
 one; Microsoft's limit when `m365-copilot` is on). A tool with no limit shows
-spend only. "Where it went" follows the person's chosen range across tools.
+spend only. A Codex card with usage that has no price reads "at least $N"
+(rounded down to the cent), or Unknown when under a cent is priced, and says
+so on the card; a month total of $0 with unpriced Codex usage reads Unknown.
+The route flags it with `unpriced: true` on the `codex` tool, which it keeps
+even when nothing is priced, and sends the flagged amount already rounded
+down. "Where it went" follows the person's chosen range across tools; its
+`by_tool` Codex entry carries the same `unpriced` flag and rounded-down amount.
 The route is `GET /api/v1/me/ai-budget`.
 
 ### "day N of M"

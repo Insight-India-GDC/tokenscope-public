@@ -18,7 +18,7 @@ case "$cmd" in
     echo "Stack:"
     "${compose[@]}" ps
     echo ""
-    echo "Next: npm run dev (binds 0.0.0.0:3450)"
+    echo "Next: npm run dev (binds 127.0.0.1:3450; TOKENSCOPE_DEV_HOST to change)"
     ;;
   down)
     echo "Stopping TokenScope dev stack..."

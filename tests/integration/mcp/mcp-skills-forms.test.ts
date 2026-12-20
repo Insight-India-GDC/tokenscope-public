@@ -132,7 +132,7 @@ describe('skills (AC2, AC3)', () => {
     const c = await connect(me(), NO_FORMS)
     const listed = (await c.listSkills()).skills
     const names = listed.map((s) => s.uri.split('/')[3]).sort()
-    expect(names).toEqual(['how-we-attribute', 'project', 'setup', 'tag', 'usage'])
+    expect(names).toEqual(['how-we-attribute', 'project', 'reclassify', 'setup', 'tag', 'usage'])
     for (const s of listed) {
       const body = (await c.readResource(s.uri)).contents[0]!.text!
       expect(body.startsWith('---\nname: ')).toBe(true)
@@ -243,7 +243,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_FLOW, project_id: P_B },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: false } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'leave' } } },
     })
     expect(text(declined)).toContain('Nothing moved')
     const cancelled = await c.callTool({
@@ -259,7 +259,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_FLOW, project_id: P_B },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: true } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'move' } } },
     })
     expect(done.isError).not.toBe(true)
     expect(await projectsOf(CONV_FLOW)).toEqual([P_B])
@@ -274,7 +274,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_X2, project_id: P_B },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: true } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'move' } } },
     })
     expect(replay.resultType).toBe('input_required')
     expect(await projectsOf(CONV_X2)).toEqual([P_A])
@@ -297,7 +297,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_MULTI, project_id: P_B },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: true } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'move' } } },
     })
     expect(again.resultType).toBe('input_required')
     expect(again.inputRequests!['confirm_move']!.params!.message).toContain('$31.00 unallocated')
@@ -306,7 +306,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_MULTI, project_id: P_B },
       requestState: again.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: true } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'move' } } },
     })
     expect(done.isError).not.toBe(true)
     expect(await projectsOf(CONV_MULTI)).toEqual([P_B])
@@ -329,7 +329,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_NONE_FORM },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: false } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'leave' } } },
     })
     expect(text(declined)).toContain('Nothing moved')
     expect(await projectsOf(CONV_NONE_FORM)).toEqual(expect.arrayContaining([P_A, null]))
@@ -337,7 +337,7 @@ describe('moving money asks first (AC5)', () => {
       name: 'tag_session',
       arguments: { session_id: CONV_NONE_FORM },
       requestState: ask.requestState,
-      inputResponses: { confirm_move: { action: 'accept', content: { confirm: true } } },
+      inputResponses: { confirm_move: { action: 'accept', content: { confirm: 'move' } } },
     })
     expect(done.isError).not.toBe(true)
     expect(await projectsOf(CONV_NONE_FORM)).toEqual([null])
@@ -346,7 +346,7 @@ describe('moving money asks first (AC5)', () => {
   describe('resuming a confirmation restores an omitted axis and refuses a changed one', () => {
     const activityOf = async (conv: string) =>
       (await t.client<{ activity: string | null }[]>`SELECT DISTINCT activity FROM attribution_record WHERE claude_session_id = ${conv}`).map((r) => r.activity)
-    const accept = { confirm_move: { action: 'accept', content: { confirm: true } } }
+    const accept = { confirm_move: { action: 'accept', content: { confirm: 'move' } } }
     const askWithActivity = async (c: Awaited<ReturnType<typeof connect>>, conv: string) =>
       c.callTool({
         name: 'tag_session',

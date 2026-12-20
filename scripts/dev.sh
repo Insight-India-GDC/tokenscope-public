@@ -2,6 +2,8 @@
 set -euo pipefail
 
 PORT="${PORT:-3450}"
+# why(security): an exposed dev server is the attack path of Vite advisory GHSA-p4f5-76q4-ffq7 (CVE-2026-140097); set TOKENSCOPE_DEV_HOST=0.0.0.0 only inside a container or VM
+HOST="${TOKENSCOPE_DEV_HOST:-127.0.0.1}"
 
 # why(invariant): scan /proc, never pkill -f; a pattern broad enough to match the server also matches the calling shell
 reap_port() {
@@ -42,7 +44,7 @@ reap_port() {
 reap_port "$PORT"
 
 if [ -x ./node_modules/.bin/nuxt ]; then
-    exec ./node_modules/.bin/nuxt dev --host 0.0.0.0 --port "$PORT" "$@"
+    exec ./node_modules/.bin/nuxt dev --host "$HOST" --port "$PORT" "$@"
 else
-    exec npx nuxt dev --host 0.0.0.0 --port "$PORT" "$@"
+    exec npx nuxt dev --host "$HOST" --port "$PORT" "$@"
 fi

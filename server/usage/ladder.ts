@@ -47,6 +47,7 @@ export function ladderSharesSql(teammate: SQL, tool: SQL, day: SQL): SQL {
     SELECT (sh->>'p')::uuid AS project_id, pr.code, pr.display_name,
            (sh->>'pct')::numeric AS pct,
            sh->>'b' AS basis,
+           sh->>'act' AS activity,
            NOT COALESCE(${day} > (pr.end_date AT TIME ZONE 'UTC')::date, FALSE) AS live,
            COALESCE(pr.end_date <= now(), FALSE) AS ended
       FROM usage_effective ef

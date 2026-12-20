@@ -32,11 +32,18 @@ export function extensionsEnabled(env = process.env, home = homedir()) {
   return extensionsOn(effectiveCopilotSettings(copilotSettingsPath(env, home)))
 }
 
+// why(invariant): mirrors how Copilot CLI 1.0.129 itself reads these keys: a boolean `extensions.enabled` wins; without one, the old modes `disabled` and `load_only` both mean off. `load_only` loaded extensions on 1.0.88 and is off now, so reading it as on made the forwarder stand down for a session whose extension never loaded.
+export function extensionsMode(settings) {
+  const ext = settings?.extensions
+  if (typeof ext?.enabled === 'boolean') return ext.enabled ? 'on' : 'off'
+  return ext?.mode === 'disabled' || ext?.mode === 'load_only' ? 'off' : 'on'
+}
+
 export function extensionsOn(settings) {
   const off = Array.isArray(settings?.extensions?.disabledExtensions) ? settings.extensions.disabledExtensions : []
   return (
     settings?.enabledFeatureFlags?.EXTENSIONS === true &&
-    settings?.extensions?.mode !== 'disabled' &&
+    extensionsMode(settings) === 'on' &&
     !off.some((id) => typeof id === 'string' && (id === 'tokenscope-usage' || id.endsWith(':tokenscope-usage')))
   )
 }

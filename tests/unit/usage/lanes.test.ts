@@ -159,6 +159,7 @@ describe('lane-surface guard — #142 values + the three §B chargeback lanes + 
       'copilot-usage',
       'copilot-unclassified',
       'microsoft',
+      'openai',
       'other',
     ])
   })
@@ -179,6 +180,7 @@ describe('lane-surface guard — #142 values + the three §B chargeback lanes + 
       'copilot-usage': 'Copilot Usage',
       'copilot-unclassified': 'Copilot (unclassified)',
       microsoft: 'Microsoft 365 Copilot',
+      openai: 'OpenAI Codex',
       other: 'Other',
     })
   })

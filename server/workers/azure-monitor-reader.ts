@@ -18,8 +18,22 @@ import { canonicaliseEmail } from '../../shared/identity/email'
 import { sweepStaleDismissals } from '../utils/stale-dismissals'
 import { loadLifecyclePolicyResolver } from '../db/project-lifecycle-policy'
 import { notifyProjectEndedRetag } from '../notifications/project-lifecycle'
+import { coveredDaysFor } from '../usage/own-choice'
+import { refreshOpenAiRemainders, lockOpenAiUsageDays } from '../usage/openai-reconciliation'
+import { CODEX_THREAD_QUERY_SOURCE, type CodexCostSource } from '../../shared/usage/openai-surface'
+import { codexPreviousObservation } from '../usage/codex-thread-interval'
 import { sessionTagXactLock } from '../db/advisory-lock'
+import { applySessionWork, loadSessionWork } from '../work/join'
+import { fillSessionRepo } from '../work/session-repo'
 import { pgErrorCode } from '../db/pg-error'
+import {
+  autoClassificationOn,
+  bindingAt,
+  isFingerprint,
+  loadBindingHistory,
+  projectIdByCodeHash,
+  type BindingInterval,
+} from '../usage/auto-placement'
 import { loadActivityVocabulary, matchActivityVocabulary, type ActivityVocabulary } from '../utils/activity-vocabulary'
 import {
   tokenTypePriority,
@@ -104,6 +118,7 @@ export interface JoinOptions {
   stampReadAt?: boolean
   clock?: () => number
   startedAtMs?: number
+  noRereadMark?: boolean
 }
 
 const DEFAULT_WINDOW_MS = 24 * 60 * 60 * 1000
@@ -195,6 +210,7 @@ interface SessionRow extends Record<string, unknown> {
   tool: string
   identity_state: string
   read_age_s: string | null
+  reread_from_ms: string | null
 }
 
 interface RateLine extends Record<string, unknown> {
@@ -217,17 +233,50 @@ function claudeRowKey(rec: UsageRecord): string {
   return `${rec.tokenType}\0${rec.model}`
 }
 
+interface CodexThreadMoney {
+  carrier: string
+  source?: CodexCostSource
+  usdMicros?: number
+  creditMicros?: number
+}
+
+function codexThreadMoney(rows: UsageRecord[]): CodexThreadMoney | undefined {
+  const first = rows[0]
+  if (!first || first.querySource !== CODEX_THREAD_QUERY_SOURCE) return
+  const { codexCostSource: source, codexUsdMicros: usdMicros, codexCreditMicros: creditMicros } = first
+  if (rows.some((r) => r.querySource !== CODEX_THREAD_QUERY_SOURCE ||
+      r.codexCostSource !== source || r.codexUsdMicros !== usdMicros ||
+      r.codexCreditMicros !== creditMicros)) return
+  return {
+    carrier: rows.map(claudeRowKey).sort()[0]!,
+    source: usdMicros !== undefined ? source : undefined,
+    usdMicros: source !== undefined ? usdMicros : undefined,
+    creditMicros,
+  }
+}
+
+function codexPriorObservation(rec: UsageRecord): string | undefined {
+  if (rec.querySource === CODEX_THREAD_QUERY_SOURCE) {
+    return codexPreviousObservation(rec.codexPreviousObservedAt, rec.tsEvent)
+  }
+}
+
+function codexComparableDay(rec: UsageRecord, previous = codexPriorObservation(rec)) {
+  return rec.querySource !== CODEX_THREAD_QUERY_SOURCE ||
+    (previous !== undefined && previous.slice(0, 10) === utcDayOf(rec.tsEvent))
+}
+
 type JoinerExec = Pick<PostgresJsDatabase<typeof schema>, 'execute' | 'insert'>
 
 async function fillEmittingIdentity(
   exec: JoinerExec,
   values: typeof schemaImport.attributionRecord.$inferInsert,
-): Promise<void> {
+): Promise<boolean> {
   const email = values.emittingEmail ?? null
   const orgId = values.emittingOrgId ?? null
   const lane = values.billingLane ?? 'unknown'
-  if (email === null && orgId === null && lane === 'unknown') return
-  await exec.execute(sql`
+  if (email === null && orgId === null && lane === 'unknown') return false
+  const updated = await exec.execute(sql`
     UPDATE attribution_record SET
       emitting_email  = COALESCE(attribution_record.emitting_email, ${email}),
       emitting_org_id = COALESCE(attribution_record.emitting_org_id, ${orgId}),
@@ -245,7 +294,9 @@ async function fillEmittingIdentity(
         OR (emitting_org_id IS NULL AND ${orgId}::text IS NOT NULL)
         OR (billing_lane = 'unknown' AND ${lane}::text <> 'unknown')
       )
+    RETURNING id
   `)
+  return updated.length > 0
 }
 
 const SPAN_LOCK_CLASS = 0x7370616e
@@ -281,40 +332,59 @@ async function readBookedSpan(
 }
 
 const TAG_LOCK_TIMEOUT = '15s'
+const TAG_LOCK_RETRY_TIMEOUT = '60s'
 
 async function applyManualActivity(
   exec: JoinerExec,
   teammateId: string,
   pending: readonly { values: typeof schemaImport.attributionRecord.$inferInsert }[],
-  lock: boolean,
+  lockTimeout: string,
+  includeInstanceFallback: boolean,
 ): Promise<void> {
-  const convs = [...new Set(pending.map((p) => p.values.claudeSessionId).filter((c): c is string => !!c))].sort()
-  if (convs.length === 0) return
-  if (lock) {
-    await exec.execute(sql`SELECT set_config('lock_timeout', ${TAG_LOCK_TIMEOUT}, true)`)
-    for (const c of convs) await exec.execute(sessionTagXactLock(c, teammateId))
-    await exec.execute(sql`SET LOCAL lock_timeout TO DEFAULT`)
-  }
-  const rows = await exec.execute<{ csid: string; activity: string }>(sql`
-    SELECT claude_session_id AS csid, activity FROM session_assignment
-     WHERE teammate_id = ${teammateId}::uuid
-       AND claude_session_id IN (${sql.join(convs.map((c) => sql`${c}`), sql`, `)})
-       AND activity IS NOT NULL
-  `)
-  const manual = new Map<string, string>()
-  for (const r of rows) manual.set(r.csid, r.activity)
-  for (const p of pending) {
-    const m = p.values.claudeSessionId ? manual.get(p.values.claudeSessionId) : undefined
-    if (m !== undefined) p.values.activity = m
-  }
+  const convs = [...new Set(pending.map((p) => p.values.claudeSessionId).filter((c): c is string => !!c))]
+  const lockIds = includeInstanceFallback
+    ? [...new Set(pending.map(({ values }) => values.claudeSessionId ?? values.instanceId))]
+    : convs
+  if (lockIds.length === 0) return
+  await exec.execute(sql`SELECT set_config('lock_timeout', ${lockTimeout}, true)`)
+  for (const id of lockIds.sort()) await exec.execute(sessionTagXactLock(id, teammateId))
+  await exec.execute(sql`SET LOCAL lock_timeout TO DEFAULT`)
+  if (convs.length) applySessionWork(pending, await loadSessionWork(exec, teammateId, convs))
 }
 
+const utcDayOf = (ts: string): string => new Date(ts).toISOString().slice(0, 10)
+
 const PERSON_NONE_KEY = '__person_none__'
-const SESSION_SAYS_NO_PROJECT = sql`(ca.no_project OR ca.dismissed_at IS NOT NULL)`
-function fallbackOf(row: { code_hash: string | null; none: boolean } | undefined): string | null {
-  if (!row) return null
-  return row.code_hash ?? (row.none ? PERSON_NONE_KEY : null)
+// why(invariant): work placed by the organisation's binding or the launch claim travels through the same per-project group as a tag, under a key that carries its basis, so membership, end-date spill and the write path are one code path.
+const AUTO_KEY_PREFIX = '__auto__'
+type AutoBasis = 'repo-binding' | 'launch'
+const autoKey = (basis: AutoBasis, codeHash: string): string => `${AUTO_KEY_PREFIX}${basis}:${codeHash}`
+function parseAutoKey(key: string): { basis: AutoBasis; codeHash: string } | null {
+  if (!key.startsWith(AUTO_KEY_PREFIX)) return null
+  const rest = key.slice(AUTO_KEY_PREFIX.length)
+  const i = rest.indexOf(':')
+  const basis = rest.slice(0, i)
+  if (basis !== 'repo-binding' && basis !== 'launch') return null
+  return { basis, codeHash: rest.slice(i + 1) }
 }
+
+interface SessionAnswer {
+  tag: string | null
+  dismissed: boolean
+}
+const NO_ANSWER: SessionAnswer = { tag: null, dismissed: false }
+type AnswerRow = { code_hash: string | null; no_project: boolean; dismissed: boolean }
+function answerOf(row: AnswerRow | undefined): SessionAnswer {
+  if (!row) return NO_ANSWER
+  return { tag: row.code_hash ?? (row.no_project ? PERSON_NONE_KEY : null), dismissed: row.dismissed }
+}
+// why(invariant): the person's tag, "not a project" included, comes before the repository's .tokenscope; a dismissal only answers for work nothing else names.
+function placementKey(answer: SessionAnswer, claimed: string | null): string | null {
+  return answer.tag ?? claimed ?? (answer.dismissed ? PERSON_NONE_KEY : null)
+}
+const personOverrode = (answer: SessionAnswer | undefined, claimed: string | undefined): boolean =>
+  !!answer?.tag && answer.tag !== claimed
+const SESSION_ANSWER_COLUMNS = sql`p.code_hash AS code_hash, ca.no_project AS no_project, ca.dismissed_at IS NOT NULL AS dismissed`
 
 const PROJECT_FALLBACK_ATTEMPTS = 3
 
@@ -328,27 +398,29 @@ async function assertProjectFallbackCurrent(
   exec: JoinerExec,
   teammateId: string,
   pending: readonly { rec: UsageRecord; values: typeof schemaImport.attributionRecord.$inferInsert }[],
-  grouped: ReadonlyMap<string, string | null>,
+  grouped: ReadonlyMap<string, SessionAnswer>,
 ): Promise<void> {
   const convs = [
     ...new Set(
       pending
-        .filter((p) => !p.rec.projectCodeHash && p.values.claudeSessionId && grouped.has(p.values.claudeSessionId))
+        .filter((p) => p.values.claudeSessionId && grouped.has(p.values.claudeSessionId))
         .map((p) => p.values.claudeSessionId as string),
     ),
   ]
   if (convs.length === 0) return
-  const rows = await exec.execute<{ csid: string; code_hash: string | null; none: boolean }>(sql`
-    SELECT ca.claude_session_id AS csid, p.code_hash AS code_hash, ${SESSION_SAYS_NO_PROJECT} AS none
+  const rows = await exec.execute<AnswerRow & { csid: string }>(sql`
+    SELECT ca.claude_session_id AS csid, ${SESSION_ANSWER_COLUMNS}
       FROM session_assignment ca
       LEFT JOIN project p ON p.id = ca.project_id
      WHERE ca.teammate_id = ${teammateId}::uuid
        AND ca.claude_session_id IN (${sql.join(convs.map((c) => sql`${c}`), sql`, `)})
   `)
-  const now = new Map<string, string | null>()
-  for (const r of rows) now.set(r.csid, fallbackOf(r))
+  const now = new Map<string, SessionAnswer>()
+  for (const r of rows) now.set(r.csid, answerOf(r))
   for (const c of convs) {
-    if ((now.get(c) ?? null) !== (grouped.get(c) ?? null)) throw new ProjectFallbackMoved(c)
+    const current = now.get(c) ?? NO_ANSWER
+    const used = grouped.get(c) ?? NO_ANSWER
+    if (current.tag !== used.tag || current.dismissed !== used.dismissed) throw new ProjectFallbackMoved(c)
   }
 }
 
@@ -511,6 +583,7 @@ export async function runReadJoiner(
   const clock = opts.clock ?? Date.now
   const startedAtMs = opts.startedAtMs ?? clock()
   const now = opts.now ?? new Date()
+  const todayUtc = now.toISOString().slice(0, 10)
   const sinceMs = opts.sinceMs ?? DEFAULT_WINDOW_MS
   const since = new Date(now.getTime() - sinceMs).toISOString()
   const explicitSessions = opts.sessionIds
@@ -524,7 +597,8 @@ export async function runReadJoiner(
                  org_unit_id::text AS org_unit_id,
                  cost_owning_unit_id::text AS cost_owning_unit_id,
                  project_code_hash, tool, identity_state,
-                 EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s
+                 EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s,
+                 (EXTRACT(EPOCH FROM joiner_reread_from) * 1000)::bigint::text AS reread_from_ms
           FROM instance_attestation
           -- why(security): ids come from the caller, so every selection gate is re-applied here.
           WHERE ts_purged IS NULL
@@ -546,7 +620,8 @@ export async function runReadJoiner(
                  org_unit_id::text AS org_unit_id,
                  cost_owning_unit_id::text AS cost_owning_unit_id,
                  project_code_hash, tool, identity_state,
-                 EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s
+                 EXTRACT(EPOCH FROM (now() - joiner_read_at))::text AS read_age_s,
+                 (EXTRACT(EPOCH FROM joiner_reread_from) * 1000)::bigint::text AS reread_from_ms
           FROM instance_attestation
           WHERE ts_purged IS NULL
             AND attestation_state IN ('attested', 'unassigned')
@@ -567,6 +642,8 @@ export async function runReadJoiner(
       (a, b) => (position.get(a.instance_id) ?? Infinity) - (position.get(b.instance_id) ?? Infinity),
     )
   }
+
+  const codexWorkspaces = new Map<string, string>()
 
   const lookbackDays = reader.appliedLookbackDays
   const watermarkBound =
@@ -607,7 +684,7 @@ export async function runReadJoiner(
   let signalRowsWritten = 0
   let signalErrors = 0
 
-  const rateCardCache = new Map<string, RateCardWithLines | null>()
+  const rateCardCache = new Map<string, RateCardWithLines[]>()
   const lifecyclePolicyFor = await loadLifecyclePolicyResolver(db)
   let written = 0
   let usageRowsFetched = 0
@@ -623,24 +700,71 @@ export async function runReadJoiner(
   const parseCounters: ParseCounters = emptyParseCounters()
   const telemetryOnlyMicros = new Map<string, bigint>()
   const enterpriseAddressSets = new Map<string, Set<string>>()
+  const autoOnByRegion = new Map<string, boolean>()
+  const bindingHistories = new Map<string, BindingInterval[] | undefined>()
+  const launchProjects = new Map<string, string | null>()
+  const reportWhere = new Map<string, { fingerprint: string | null; launch: string | null }>()
+  const reportFilled = new Set<string>()
   const activityVocabularies = new Map<string, ActivityVocabulary>()
 
   const processSession = async (session: SessionRow): Promise<void> => {
     const watermark = watermarks.get(session.instance_id)
-    const usage = await reader.getSessionUsage(
-      session.instance_id,
-      opts.deepRescan ? undefined : watermark,
-      parseCounters,
-      opts.window,
-    )
+    const rereadFrom = session.reread_from_ms ? new Date(Number(session.reread_from_ms)) : undefined
+    const readFrom = watermark && rereadFrom && rereadFrom < watermark ? rereadFrom : watermark
+    const usage = session.tool === 'codex' && !opts.deepRescan && !opts.window
+      ? await reader.getSessionUsage(session.instance_id, readFrom, parseCounters, undefined, true)
+      : await reader.getSessionUsage(session.instance_id, opts.deepRescan ? undefined : readFrom, parseCounters, opts.window)
     usageRowsFetched += usage.length
     newEventsSeen += countNewerThanWatermark(usage, watermark)
     if (usage.length === 0) return
 
+    // why(invariant): an import carries days the live reader has already passed, so it must not move the device's re-read mark back; a failed import is retried by the person, and the unique key makes that safe.
+    const marked = !opts.noRereadMark && countNewerThanWatermark(usage, watermark) > 0 ? await markForReread(session.instance_id, usage) : null
+    const due = marked?.ms ?? session.reread_from_ms
+    // why(invariant): a mark set by another read since this one started may cover records this one never fetched, so only an unchanged mark is cleared.
+    const untouched = marked === null || marked.previousMs === session.reread_from_ms
+    try {
+      await writeSession(session, usage, due !== null && !opts.window)
+    } catch (err) {
+      // why(invariant): another read of this device may clear the mark it holds, before or after this failure, so a failed write sets it a millisecond further back, a value no read already running holds.
+      if (!opts.noRereadMark && (due !== null || !opts.window)) await markForReread(session.instance_id, usage, 1)
+      throw err
+    }
+    const reachedMs = lookbackDays === undefined ? 0 : now.getTime() - lookbackDays * 86_400_000
+    if (due && untouched && !opts.window && Number(due) >= reachedMs) {
+      await db.execute(sql`
+        UPDATE instance_attestation SET joiner_reread_from = NULL
+         WHERE instance_id = ${session.instance_id}::uuid
+           AND (EXTRACT(EPOCH FROM joiner_reread_from) * 1000)::bigint = ${due}::bigint
+      `)
+    }
+  }
+
+  // why(invariant): records are written by project, not by time, so a write that stops part-way can leave the newest stored row past records never stored; the mark goes in first and stays unless every record was written.
+  const markForReread = async (
+    instanceId: string,
+    usage: readonly UsageRecord[],
+    backMs = 0,
+  ): Promise<{ ms: string; previousMs: string | null } | null> => {
+    const earliest = new Date(usage.reduce((min, u) => Math.min(min, new Date(u.tsEvent).getTime()), Infinity) - backMs).toISOString()
+    const [row] = await db.execute<{ ms: string; previous_ms: string | null }>(sql`
+      UPDATE instance_attestation AS a
+         SET joiner_reread_from = LEAST(a.joiner_reread_from - ${backMs}::int * interval '1 millisecond', ${earliest}::timestamptz)
+        FROM (SELECT instance_id, joiner_reread_from AS previous FROM instance_attestation
+               WHERE instance_id = ${instanceId}::uuid FOR UPDATE) AS was
+       WHERE a.instance_id = was.instance_id
+      RETURNING (EXTRACT(EPOCH FROM a.joiner_reread_from) * 1000)::bigint::text AS ms,
+                (EXTRACT(EPOCH FROM was.previous) * 1000)::bigint::text AS previous_ms
+    `)
+    return row ? { ms: row.ms, previousMs: row.previous_ms } : null
+  }
+
+  // why(invariant): a marked device is read again, so a tag still changing on the last attempt stops the write; with no mark (a recovery of older days) that attempt writes, or the rows would be left behind for good.
+  const writeSession = async (session: SessionRow, usage: UsageRecord[], willReread: boolean): Promise<void> => {
     for (const part of await splitBySessionReport(session, usage)) {
       for (let attempt = 1; ; attempt++) {
         try {
-          await attributeUsage(part.session, part.usage, part.emittedInstanceId, attempt < PROJECT_FALLBACK_ATTEMPTS)
+          await attributeUsage(part.session, part.usage, part.emittedInstanceId, willReread || attempt < PROJECT_FALLBACK_ATTEMPTS)
           break
         } catch (err) {
           if (!(err instanceof ProjectFallbackMoved) || attempt >= PROJECT_FALLBACK_ATTEMPTS) throw err
@@ -666,7 +790,8 @@ export async function runReadJoiner(
              ia.org_unit_id::text AS org_unit_id,
              ia.cost_owning_unit_id::text AS cost_owning_unit_id,
              ia.project_code_hash, ia.tool, ia.identity_state,
-             NULL::text AS read_age_s
+             NULL::text AS read_age_s,
+             NULL::text AS reread_from_ms
       FROM session_instance_report r
       JOIN instance_attestation ia ON ia.instance_id = r.instance_id
       WHERE r.claude_session_id IN (${sql.join(convs.map((c) => sql`${c}`), sql`, `)})
@@ -710,6 +835,43 @@ export async function runReadJoiner(
     return [...(stay.length > 0 ? [{ session: named, usage: stay, emittedInstanceId: null }] : []), ...moved.values()]
   }
 
+  // why(invariant): placement steps 3 and 4 (spec order): the organisation's binding for the session's repository at the record's own time, then the launch claim; each only for work no tag and no .tokenscope answered, and only while the organisation switch is effective.
+  const autoPlace = async (
+    session: SessionRow,
+    rec: UsageRecord,
+  ): Promise<{ basis: AutoBasis; codeHash: string } | null> => {
+    let fingerprint = isFingerprint(rec.repoFingerprint) ? rec.repoFingerprint : null
+    let launch = rec.launchCodeHash ?? null
+    if ((!fingerprint || !launch) && rec.claudeSessionId) {
+      const k = `${session.instance_id}:${rec.claudeSessionId}`
+      let where = reportWhere.get(k)
+      if (!where) {
+        const [r] = await db.execute<{ repo_fingerprint: string | null; launch_code_hash: string | null }>(sql`
+          SELECT repo_fingerprint, launch_code_hash FROM session_instance_report
+           WHERE claude_session_id = ${rec.claudeSessionId} AND instance_id = ${session.instance_id}::uuid`)
+        where = {
+          fingerprint: isFingerprint(r?.repo_fingerprint) ? r!.repo_fingerprint : null,
+          launch: r?.launch_code_hash ?? null,
+        }
+        reportWhere.set(k, where)
+      }
+      fingerprint = fingerprint ?? where.fingerprint
+      launch = launch ?? where.launch
+    }
+    if (fingerprint) {
+      if (!bindingHistories.has(fingerprint)) {
+        bindingHistories.set(fingerprint, (await loadBindingHistory(db, [fingerprint])).get(fingerprint))
+      }
+      const hit = bindingAt(bindingHistories.get(fingerprint), new Date(rec.tsEvent).getTime())
+      if (hit) return { basis: 'repo-binding', codeHash: hit.codeHash }
+    }
+    if (launch) {
+      if (!launchProjects.has(launch)) launchProjects.set(launch, await projectIdByCodeHash(db, launch))
+      if (launchProjects.get(launch)) return { basis: 'launch', codeHash: launch }
+    }
+    return null
+  }
+
   const attributeUsage = async (
     session: SessionRow,
     usage: UsageRecord[],
@@ -729,28 +891,60 @@ export async function runReadJoiner(
       activityVocabularies.set(session.region_id, vocabulary)
     }
 
-    const convProjectHashCache = new Map<string, string | null>()
+    const autoOnHere = async (): Promise<boolean> => {
+      let on = autoOnByRegion.get(session.region_id)
+      if (on === undefined) {
+        on = await autoClassificationOn(db, session.region_id, Math.floor(now.getTime() / 1000))
+        autoOnByRegion.set(session.region_id, on)
+      }
+      return on
+    }
+
+    const answers = new Map<string, SessionAnswer>()
     const UNTAGGED_KEY = '__untagged__'
     const groups = new Map<string, UsageRecord[]>()
+    const firstFingerprint = new Map<string, string>()
+    const firstAt = new Map<string, number>()
     for (const rec of usage) {
-      let codeHash = rec.projectCodeHash ?? null
-      if (!codeHash && rec.claudeSessionId) {
-        let resolved = convProjectHashCache.get(rec.claudeSessionId)
-        if (resolved === undefined) {
-          const [ca] = await db.execute<{ code_hash: string | null; none: boolean }>(sql`
-            SELECT p.code_hash AS code_hash, ${SESSION_SAYS_NO_PROJECT} AS none
+      if (!rec.claudeSessionId || !isFingerprint(rec.repoFingerprint)) continue
+      const at = new Date(rec.tsEvent).getTime()
+      const seen = firstAt.get(rec.claudeSessionId)
+      if (seen === undefined || at < seen) {
+        firstAt.set(rec.claudeSessionId, at)
+        firstFingerprint.set(rec.claudeSessionId, rec.repoFingerprint)
+      }
+    }
+    for (const rec of usage) {
+      let answer = NO_ANSWER
+      if (rec.claudeSessionId) {
+        let known = answers.get(rec.claudeSessionId)
+        if (!known) {
+          const [ca] = await db.execute<AnswerRow>(sql`
+            SELECT ${SESSION_ANSWER_COLUMNS}
             FROM session_assignment ca
             LEFT JOIN project p ON p.id = ca.project_id
             WHERE ca.claude_session_id = ${rec.claudeSessionId}
               AND ca.teammate_id = ${session.teammate_id}::uuid
             LIMIT 1
           `)
-          resolved = fallbackOf(ca)
-          convProjectHashCache.set(rec.claudeSessionId, resolved)
+          known = answerOf(ca)
+          answers.set(rec.claudeSessionId, known)
         }
-        codeHash = resolved
+        answer = known
       }
-      const key = codeHash ?? UNTAGGED_KEY
+      const codeHash = placementKey(answer, rec.projectCodeHash ?? null)
+      // why(invariant): a Copilot session sends no session report, so the repository fingerprint on its usage is what lets Home group it by repository and offer to bind it; it fills the report under the same rules as a detection stretch (only while empty, never a second report for the session), only while placement is on, with the session's earliest fingerprint in this batch, and never for Claude Code, whose own report names the instance the joiner re-points to.
+      const firstFp = rec.claudeSessionId ? firstFingerprint.get(rec.claudeSessionId) : undefined
+      if (session.tool !== 'claude-code' && rec.claudeSessionId && firstFp && !reportFilled.has(`${session.instance_id}:${rec.claudeSessionId}`) && (await autoOnHere())) {
+        reportFilled.add(`${session.instance_id}:${rec.claudeSessionId}`)
+        await fillSessionRepo(db as never, session.teammate_id, session.instance_id, rec.claudeSessionId, firstFp)
+        reportWhere.delete(`${session.instance_id}:${rec.claudeSessionId}`)
+      }
+      let key = codeHash ?? UNTAGGED_KEY
+      if (key === UNTAGGED_KEY && (await autoOnHere())) {
+        const placed = await autoPlace(session, rec)
+        if (placed) key = autoKey(placed.basis, placed.codeHash)
+      }
       const list = groups.get(key) ?? []
       list.push(rec)
       groups.set(key, list)
@@ -763,9 +957,12 @@ export async function runReadJoiner(
       let unknownProject = false
       let unauthorizedProjectId: string | null = null
       let groupBasis: 'person-none' | 'dropped-by-gate' | 'accepted' | null = null
+      let covered: { projectId: string; cou: string; days: ReadonlySet<string> } | null = null
+      const auto = parseAutoKey(key)
       if (key === PERSON_NONE_KEY) {
         groupBasis = 'person-none'
       } else if (key !== UNTAGGED_KEY) {
+        const lookupHash = auto ? auto.codeHash : key
         const [proj] = await db.execute<{
           id: string
           cost_owning_unit_id: string
@@ -775,7 +972,7 @@ export async function runReadJoiner(
           sql`SELECT id::text AS id, cost_owning_unit_id::text AS cost_owning_unit_id,
                      region_id::text AS region_id,
                      (EXTRACT(EPOCH FROM end_date) * 1000)::bigint::text AS end_ms
-              FROM project WHERE code_hash = ${key} LIMIT 1`,
+              FROM project WHERE code_hash = ${lookupHash} LIMIT 1`,
         )
         if (!proj) {
           unknownProject = true
@@ -790,25 +987,34 @@ export async function runReadJoiner(
             `,
           )
           if (member.length === 0) {
-            unauthorizedProjectId = proj.id
-            groupBasis = 'dropped-by-gate'
+            // why(invariant): a non-member's work in a bound repo or a launch claim stays waiting with no basis written, so nothing is recorded as a dropped tag the person never made.
+            if (!auto) {
+              unauthorizedProjectId = proj.id
+              groupBasis = 'dropped-by-gate'
+              const taggedDays = groupUsage
+                .filter((r) => answers.get(r.claudeSessionId ?? '')?.tag === key)
+                .map((r) => utcDayOf(r.tsEvent))
+              const days = await coveredDaysFor(db, session.teammate_id, proj.id, session.tool, [...new Set(taggedDays)])
+              if (days.size > 0) covered = { projectId: proj.id, cou: proj.cost_owning_unit_id, days }
+            }
           } else {
             groupBasis = 'accepted'
             projectId = proj.id
             cou = proj.cost_owning_unit_id
-            if (proj.end_ms !== null) {
-              const grace = lifecyclePolicyFor(proj.region_id).graceHours
-              spillAfterMs = Number(proj.end_ms) + grace * 3_600_000
-            }
+          }
+          if (proj.end_ms !== null) {
+            const grace = lifecyclePolicyFor(proj.region_id).graceHours
+            spillAfterMs = Number(proj.end_ms) + grace * 3_600_000
           }
         }
       }
 
       const isCopilot = session.tool === 'copilot-cli'
+      const isCodex = session.tool === 'codex'
       const orgId = groupUsage.find((u) => u.organizationId)?.organizationId
-      let fidelityTier = isCopilot ? 'tier-2' : 'tier-1'
-      let costBasis = isCopilot ? 'telemetry-only' : 'estimated'
-      if (!isCopilot && orgId) {
+      let fidelityTier = isCopilot || isCodex ? 'tier-2' : 'tier-1'
+      let costBasis = isCopilot || isCodex ? 'telemetry-only' : 'estimated'
+      if (!isCopilot && !isCodex && orgId) {
         const [orgRow] = await db.execute<{ mode: string }>(
           sql`SELECT reconciliation_mode AS mode FROM provider_org
               WHERE provider = 'anthropic' AND lower(external_org_id) = lower(${orgId}) LIMIT 1`,
@@ -835,8 +1041,10 @@ export async function runReadJoiner(
         {
           plan: SpanCostPlan
           card: RateCardWithLines | null
+          rowCards: Map<string, RateCardWithLines>
           estimates: Map<string, bigint>
           rows: SpanRow[]
+          codexMoney?: CodexThreadMoney
         }
       >()
       if (!isCopilot) {
@@ -848,36 +1056,58 @@ export async function runReadJoiner(
           spanRecords.set(k, list)
         }
         for (const [spanKey, recs] of spanRecords) {
+          const invalidInterval = isCodex && recs.some((r) =>
+            r.querySource === CODEX_THREAD_QUERY_SOURCE && !codexPriorObservation(r),
+          )
+          const codexMoney = isCodex && !invalidInterval ? codexThreadMoney(recs) : undefined
+          const pricingHeld = isCodex && recs.some((r) =>
+            r.querySource === CODEX_THREAD_QUERY_SOURCE && r.codexPricingHeld,
+          )
+          if (invalidInterval || pricingHeld || codexMoney?.usdMicros !== undefined) {
+            claudeSpanPlans.set(spanKey, {
+              plan: planSpanCosting({ providerCostUsd: null, rows: [] }),
+              card: null, rowCards: new Map(), estimates: new Map(), rows: [], codexMoney,
+            })
+            continue
+          }
           let providerCostUsd: number | null = null
           for (const r of recs) {
-            if (r.lawCostUsd === undefined || !Number.isFinite(r.lawCostUsd)) continue
+            if (isCodex || r.lawCostUsd === undefined || !Number.isFinite(r.lawCostUsd)) continue
             providerCostUsd = providerCostUsd === null ? r.lawCostUsd : Math.max(providerCostUsd, r.lawCostUsd)
           }
 
           const eventDay = new Date(recs[0]!.tsEvent).toISOString().slice(0, 10)
-          const cardKey = `${session.tool}|${session.region_id ?? ''}|${eventDay}`
-          let card = rateCardCache.get(cardKey)
-          if (card === undefined) {
-            card = await resolveRateCard(db, session.tool, recs[0]!.tsEvent, session.region_id ?? null)
-            rateCardCache.set(cardKey, card)
+          const cardKey = `${session.tool}|${session.region_id ?? ''}|${session.org_unit_id ?? ''}|${eventDay}`
+          let chain = rateCardCache.get(cardKey)
+          if (chain === undefined) {
+            chain = await resolveRateCards(
+              db,
+              session.tool,
+              recs[0]!.tsEvent,
+              session.region_id ?? null,
+              session.org_unit_id ?? null,
+            )
+            rateCardCache.set(cardKey, chain)
           }
+          const card = chain[0] ?? null
+          const rowCards = new Map<string, RateCardWithLines>()
 
           const rows = dedupeSpanRows(
-            recs.map((r) => ({
-              key: claudeRowKey(r),
-              tokenType: r.tokenType,
-              rateCardMicros: card
-                ? usdToMicros(computeCost(card, r.tokenType, r.model, r.tokens))
-                : null,
-            })),
+            recs.map((r) => {
+              const priced = isCodex && r.tokens === 0 ? null : priceFromChain(chain, r.tokenType, r.model, r.tokens)
+              if (priced) rowCards.set(claudeRowKey(r), priced.card)
+              return { key: claudeRowKey(r), tokenType: r.tokenType, rateCardMicros: priced?.micros ?? null }
+            }),
           )
           const estimates = new Map<string, bigint>()
           for (const r of rows) {
             if (r.rateCardMicros !== null) estimates.set(r.key, r.rateCardMicros)
           }
-          const plan = planSpanCosting({ providerCostUsd, rows })
-          tallySpanPlan(attemptRungs, plan)
-          claudeSpanPlans.set(spanKey, { plan, card, estimates, rows })
+          // why(provider): an incomplete Codex model price is unavailable, while its token usage can still be attributed.
+          const completeCodexPrice = !isCodex || rows.every((row) => row.rateCardMicros !== null)
+          const plan = planSpanCosting({ providerCostUsd, rows: completeCodexPrice ? rows : [] })
+          if (!isCodex) tallySpanPlan(attemptRungs, plan)
+          claudeSpanPlans.set(spanKey, { plan, card, rowCards, estimates, rows, codexMoney })
         }
       }
 
@@ -896,6 +1126,7 @@ export async function runReadJoiner(
         }
       }
       let groupEndedSpillNew = 0
+      let groupDroppedRows = 0
       let groupNewRows = 0
       let auditsFlushed = false
 
@@ -932,11 +1163,14 @@ export async function runReadJoiner(
           spilled: boolean
         }[] = []
         for (const rec of unit) {
+          if (!isCodex && rec.querySource === CODEX_THREAD_QUERY_SOURCE) continue
           let costUsd: string | null
           let creditQty: string | null = null
           let card: RateCardWithLines | null = null
           let providerPriced = false
           let rateCardRowUsd: string | null = null
+          let reportedCodexSource: CodexCostSource | undefined
+          let codexCreditMicros: number | undefined
           if (isCopilot) {
             const spanKey = `${rec.tsEvent}:${rec.sourceRunId ?? ''}`
             if (spanCarrier.get(spanKey) === rec.tokenType && !copilotPricedSpans.has(spanKey)) {
@@ -966,22 +1200,34 @@ export async function runReadJoiner(
             }
           } else {
             const entry = claudeSpanPlans.get(claudeSpanKey(rec))!
-            const micros = entry.plan.costs.get(claudeRowKey(rec))
-            if (micros === undefined) {
+            const rowKey = claudeRowKey(rec)
+            const money = entry.codexMoney
+            let micros = entry.plan.costs.get(rowKey)
+            if (money?.usdMicros !== undefined) {
+              micros = money.carrier === rowKey ? BigInt(money.usdMicros) : 0n
+              reportedCodexSource = money.source
+            }
+            if (money?.carrier === rowKey) codexCreditMicros = money.creditMicros
+            if (isCodex && rec.tokens === 0 && micros === undefined && codexCreditMicros === undefined) continue
+            if (micros === undefined && !isCodex) {
               attemptSkipped += 1
               continue
             }
-            costUsd = microsToUsd(micros)
+            costUsd = micros === undefined ? '0.000000' : microsToUsd(micros)
             providerPriced = entry.plan.rung === 'provider'
-            card = providerPriced ? null : entry.card
+            card = providerPriced || micros === undefined ? null : (entry.rowCards.get(claudeRowKey(rec)) ?? entry.card)
             if (providerPriced) {
               const est = entry.estimates.get(claudeRowKey(rec))
               if (est !== undefined) rateCardRowUsd = microsToUsd(est)
             }
           }
 
-          let recProjectId = projectId
-          let recCou = cou
+          const byCoverage =
+            covered && answers.get(rec.claudeSessionId ?? '')?.tag === key && covered.days.has(utcDayOf(rec.tsEvent))
+              ? covered
+              : null
+          let recProjectId = byCoverage?.projectId ?? projectId
+          let recCou = byCoverage?.cou ?? cou
           const spilled = spillAfterMs !== null && new Date(rec.tsEvent).getTime() > spillAfterMs
           if (spilled) {
             recProjectId = null
@@ -997,8 +1243,19 @@ export async function runReadJoiner(
                 : costBasis
           const metaObj: Record<string, unknown> = {}
           if (rec.backfill) metaObj.backfill = true
-          if (rec.lawCostUsd !== undefined) metaObj.law_cost_usd = rec.lawCostUsd
+          if (rec.imported) metaObj.import = true
+          if (!isCodex && rec.lawCostUsd !== undefined) metaObj.law_cost_usd = rec.lawCostUsd
           if (rateCardRowUsd !== null) metaObj.rate_card_cost_usd = rateCardRowUsd
+          if (isCodex && card === null && reportedCodexSource === undefined) metaObj.cost_availability = 'rate-unavailable'
+          if (reportedCodexSource !== undefined) metaObj.codex_cost_source = reportedCodexSource
+          if (codexCreditMicros !== undefined) metaObj.openai_credit_micros = codexCreditMicros
+          if (isCodex && rec.querySource === CODEX_THREAD_QUERY_SOURCE) {
+            const previous = codexPriorObservation(rec)
+            if (previous) metaObj.codex_previous_observed_at = previous
+            metaObj.codex_coverage = codexComparableDay(rec, previous) ? 'same-day' : 'uncertain'
+          }
+          const codexWorkspaceHash = isCodex && !rec.backfill ? rec.openaiWorkspaceHash : undefined
+          if (codexWorkspaceHash) metaObj.openai_workspace_hash = codexWorkspaceHash
           const recMetadata = Object.keys(metaObj).length > 0 ? metaObj : null
 
           const activity = vocabulary ? matchActivityVocabulary(vocabulary, rec.activity) : null
@@ -1012,13 +1269,18 @@ export async function runReadJoiner(
               claudeSessionId: rec.claudeSessionId ?? null,
               teammateId: session.teammate_id,
               projectId: recProjectId,
-              projectBasis:
-                groupBasis === 'accepted'
+              projectBasis: byCoverage
+                ? spilled
+                  ? null
+                  : 'person-tag'
+                : groupBasis === 'accepted'
                   ? spilled
                     ? null
-                    : rec.projectCodeHash
-                      ? 'repo-claim'
-                      : 'session-fallback'
+                    : auto
+                      ? auto.basis
+                      : personOverrode(answers.get(rec.claudeSessionId ?? ''), rec.projectCodeHash)
+                        ? 'person-tag'
+                        : 'repo-claim'
                   : groupBasis,
               regionId: session.region_id,
               orgUnitId: session.org_unit_id,
@@ -1039,9 +1301,13 @@ export async function runReadJoiner(
               activity,
               querySource: rec.querySource ?? null,
               identityState: session.identity_state,
-              emittingEmail: canonicaliseEmail(rec.emittingEmail) || null,
-              emittingOrgId: rec.emittingOrgId ?? null,
-              billingLane: classifyBillingLane(rec.emittingEmail, enterpriseAddresses),
+              emittingEmail: isCodex ? null : canonicaliseEmail(rec.emittingEmail) || null,
+              emittingOrgId: isCodex ? null : rec.emittingOrgId ?? null,
+              billingLane: isCodex
+                ? rec.querySource === CODEX_THREAD_QUERY_SOURCE && !rec.backfill &&
+                  rec.codexAccountClass === 'personal' && !rec.openaiWorkspaceHash
+                  ? 'self-billed' : 'unknown'
+                : classifyBillingLane(rec.emittingEmail, enterpriseAddresses),
               metadata: recMetadata,
             },
           })
@@ -1053,7 +1319,7 @@ export async function runReadJoiner(
         const needsReconcile = unitEntry !== undefined && unitEntry.plan.rung === 'provider'
 
         const writePending = async (exec: JoinerExec) => {
-          const tally = { rows: 0, spills: 0 }
+          const tally = { rows: 0, spills: 0, dropped: 0, identityChanged: false }
           for (const p of pending) {
             const ins = await exec
               .insert(schemaImport.attributionRecord)
@@ -1063,25 +1329,59 @@ export async function runReadJoiner(
             if (ins.length > 0) {
               tally.rows += 1
               if (p.spilled) tally.spills += 1
+              if (p.values.projectBasis === 'dropped-by-gate') tally.dropped += 1
               if (p.values.costBasis === 'telemetry-only' && p.values.costUsd) {
                 const day = (p.values.tsEvent as Date).toISOString().slice(0, 10)
                 const key = `${p.values.regionId}\0${day}`
                 const rowMicros = usdToMicros(p.values.costUsd) ?? 0n
                 telemetryOnlyMicros.set(key, (telemetryOnlyMicros.get(key) ?? 0n) + rowMicros)
               }
-            } else {
-              await fillEmittingIdentity(exec, p.values)
+            } else if (await fillEmittingIdentity(exec, p.values)) {
+              tally.identityChanged = true
             }
           }
           return tally
         }
 
         const hasConversation = pending.some((p) => p.values.claudeSessionId)
-        const writeUnit = (lockTags: boolean) =>
+        const writeUnit = (lockTimeout: string) =>
           db.transaction(async (tx) => {
-            if (hasConversation) await applyManualActivity(tx, session.teammate_id, pending, lockTags)
-            if (hasConversation && lockTags && checkProjectFallback) {
-              await assertProjectFallbackCurrent(tx, session.teammate_id, pending, convProjectHashCache)
+            // why(invariant): quarantine reads coverage while holding the conversation lock, before either path takes OpenAI day locks.
+            if (hasConversation || isCodex) {
+              await applyManualActivity(tx, session.teammate_id, pending, lockTimeout, isCodex)
+            }
+            const codexDays = new Set<string>()
+            if (isCodex) {
+              for (const { rec, values } of pending) {
+                const observedDay = utcDayOf(rec.tsEvent)
+                if (observedDay < todayUtc) codexDays.add(observedDay)
+                const previous = codexPriorObservation(rec)?.slice(0, 10)
+                if (previous && previous < todayUtc && previous < observedDay && values.billingLane !== 'self-billed') {
+                  codexDays.add(previous)
+                }
+              }
+            }
+            if (codexDays.size) await lockOpenAiUsageDays(tx, [...codexDays])
+            if (isCodex) {
+              // why(invariant): resolve new evidence under the day lock so a provider pull that commits during the read is visible before inserting the ledger rows.
+              if (pending.some(({ rec }) => !rec.backfill && rec.openaiWorkspaceHash && !codexWorkspaces.has(rec.openaiWorkspaceHash))) {
+                const workspaces = await tx.execute<{ external_id: string; workspace_hash: string }>(sql`
+                  SELECT external_id,
+                    encode(digest('tokenscope:openai-workspace:' || lower(external_id), 'sha256'), 'hex') AS workspace_hash
+                  FROM provider_enterprise WHERE provider = 'openai'
+                `)
+                for (const workspace of workspaces) codexWorkspaces.set(workspace.workspace_hash, workspace.external_id)
+              }
+              for (const { rec, values } of pending) {
+                const workspace = !rec.backfill && codexComparableDay(rec) &&
+                  rec.openaiWorkspaceHash && codexWorkspaces.get(rec.openaiWorkspaceHash)
+                if (!workspace) continue
+                values.emittingOrgId = workspace
+                values.billingLane = 'provider-billed'
+              }
+            }
+            if (hasConversation && checkProjectFallback) {
+              await assertProjectFallbackCurrent(tx, session.teammate_id, pending, answers)
             }
             if (needsReconcile) {
               const booked = await readBookedSpan(tx, emittedInstanceId ?? session.instance_id, unit[0]!)
@@ -1091,23 +1391,33 @@ export async function runReadJoiner(
                 if (micros !== undefined) p.values.costUsd = microsToUsd(micros)
               }
             }
-            return writePending(tx)
+            const tally = await writePending(tx)
+            if (codexDays.size && (tally.rows > 0 || tally.identityChanged)) {
+              await refreshOpenAiRemainders(tx, [...codexDays], session.teammate_id)
+            }
+            return tally
           })
 
         const tally =
-          pending.length === 1 && !needsReconcile && !hasConversation
+          pending.length === 1 && !needsReconcile && !hasConversation && !isCodex
             ?
               await writePending(db)
-            : await writeUnit(true).catch(async (err: unknown) => {
-                if (err instanceof ProjectFallbackMoved) await flushGroupAudits()
-                if (pgErrorCode(err) !== '55P03') throw err
-                consola.warn('[read-joiner] session tag lock timed out; writing without it', {
-                  instanceId: session.instance_id,
+            : await writeUnit(TAG_LOCK_TIMEOUT)
+                .catch((err: unknown) => {
+                  if (pgErrorCode(err) !== '55P03') throw err
+                  // why(invariant): never written without the lock: a set_work or tag committing meanwhile would leave these rows on the old answer.
+                  consola.warn('[read-joiner] session tag lock busy; waiting for it again', {
+                    instanceId: session.instance_id,
+                  })
+                  return writeUnit(TAG_LOCK_RETRY_TIMEOUT)
                 })
-                return writeUnit(false)
-              })
+                .catch(async (err: unknown) => {
+                  if (err instanceof ProjectFallbackMoved) await flushGroupAudits()
+                  throw err
+                })
         written += tally.rows
         groupNewRows += tally.rows
+        groupDroppedRows += tally.dropped
         groupEndedSpillNew += tally.spills
       }
 
@@ -1130,8 +1440,8 @@ export async function runReadJoiner(
             },
           })
         }
-        if (groupNewRows > 0 && unauthorizedProjectId) {
-          spilledUnauthorized += groupNewRows
+        if (groupDroppedRows > 0 && unauthorizedProjectId) {
+          spilledUnauthorized += groupDroppedRows
           await auditFailSoft(db, {
             eventType: 'attribution-spill-unauthorized',
             actorTeammateId: session.teammate_id,
@@ -1141,28 +1451,29 @@ export async function runReadJoiner(
             payload: {
               project_code_hash: key,
               project_id: unauthorizedProjectId,
-              spans: groupNewRows,
+              spans: groupDroppedRows,
               reason: 'teammate not assigned to tagged project — billed as unallocated (spill)',
             },
           })
         }
 
-        if (groupEndedSpillNew > 0 && projectId) {
+        const endedProjectId = projectId ?? covered?.projectId
+        if (groupEndedSpillNew > 0 && endedProjectId) {
           spilledEnded += groupEndedSpillNew
           await auditFailSoft(db, {
             eventType: 'attribution-spill-ended',
             actorTeammateId: session.teammate_id,
             actorSystem: 'read-joiner',
             subjectKind: 'project',
-            subjectId: projectId,
+            subjectId: endedProjectId,
             payload: {
               project_code_hash: key,
-              project_id: projectId,
+              project_id: endedProjectId,
               spans: groupEndedSpillNew,
               reason: 'project ended — events past end_date + grace spilled to unallocated (re-tag signal)',
             },
           })
-          await notifyProjectEndedRetag(db, { teammateId: session.teammate_id, projectId })
+          await notifyProjectEndedRetag(db, { teammateId: session.teammate_id, projectId: endedProjectId })
         }
       }
     }
@@ -1349,31 +1660,60 @@ export async function runReadJoiner(
   }
 }
 
-async function resolveRateCard(
+// why(invariant): precedence is Business Unit, then region, then organisation (mig 0050); the newest version of each tier in force, narrowest first. The Business Unit is the one the session's unit sits under, the unit the device carried when the usage was read; rows already written are never re-priced, so a move changes the card only for usage read after it.
+async function resolveRateCards(
   db: PostgresJsDatabase<typeof schema>,
   tool: string,
   eventTs: string,
   regionId: string | null,
-): Promise<RateCardWithLines | null> {
+  orgUnitId: string | null,
+): Promise<RateCardWithLines[]> {
   const scopeKey = rateCardScopeKey(tool)
-  if (!scopeKey) return null
-  const cards = await db.execute<{ id: string; version: number }>(
-    sql`SELECT id::text AS id, version FROM rate_card
-        WHERE scope_key = ${scopeKey}
-          AND retired_at IS NULL
-          AND effective @> ${eventTs}::timestamptz
-          AND (region_id IS NULL OR region_id = ${regionId}::uuid)
-          AND cou_id IS NULL
-        ORDER BY (region_id IS NOT NULL) DESC, version DESC
-        LIMIT 1`,
+  if (!scopeKey) return []
+  const rows = await db.execute<{ id: string; version: number; tier: number } & Partial<RateLine>>(
+    sql`WITH chosen AS (
+          SELECT DISTINCT ON (tier) id, version, tier
+            FROM (SELECT id, version,
+                         (CASE WHEN cou_id IS NOT NULL THEN 2 WHEN region_id IS NOT NULL THEN 1 ELSE 0 END) AS tier
+                    FROM rate_card
+                   WHERE scope_key = ${scopeKey}
+                     AND retired_at IS NULL
+                     AND effective @> ${eventTs}::timestamptz
+                     AND ((cou_id IS NULL AND (region_id IS NULL OR region_id = ${regionId}::uuid))
+                          OR cou_id = (SELECT c.cost_owning_unit_id FROM v_org_unit_cost_owner c
+                                        WHERE c.org_unit_id = ${orgUnitId}::uuid))) c
+           ORDER BY tier DESC, version DESC
+        )
+        SELECT ch.id::text AS id, ch.version, ch.tier,
+               rl.unit, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd, rl.model
+          FROM chosen ch
+          LEFT JOIN rate_line rl ON rl.rate_card_id = ch.id
+         ORDER BY ch.tier DESC`,
   )
-  const card = cards[0]
-  if (!card) return null
-  const lines = await db.execute<RateLine>(
-    sql`SELECT unit, unit_qty::text AS unit_qty, unit_cost_usd::text AS unit_cost_usd, model
-        FROM rate_line WHERE rate_card_id = ${card.id}::uuid`,
-  )
-  return { id: card.id, version: card.version, lines }
+  const cards = new Map<string, RateCardWithLines>()
+  for (const r of rows) {
+    let c = cards.get(r.id)
+    if (!c) {
+      c = { id: r.id, version: Number(r.version), lines: [] }
+      cards.set(r.id, c)
+    }
+    if (r.unit != null) c.lines.push({ unit: r.unit, unit_qty: r.unit_qty!, unit_cost_usd: r.unit_cost_usd!, model: r.model ?? null } as RateLine)
+  }
+  return [...cards.values()]
+}
+
+// why(invariant): the winning card prices a row when it has a rate for the row's token type; when it has none (an input-only region card, say), the next card down prices it, so a narrower card that leaves a token type out never drops that usage. The row records the card that priced it.
+function priceFromChain(
+  chain: readonly RateCardWithLines[],
+  tokenType: string,
+  model: string,
+  tokens: number,
+): { micros: bigint; card: RateCardWithLines } | null {
+  for (const card of chain) {
+    const micros = usdToMicros(computeCost(card, tokenType, model, tokens))
+    if (micros !== null) return { micros, card }
+  }
+  return null
 }
 
 function computeCost(

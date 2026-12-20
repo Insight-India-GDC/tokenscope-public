@@ -4,7 +4,7 @@ import { mount } from '@vue/test-utils'
 import ProjectOutlook from '../../../app/components/projects/ProjectOutlook.vue'
 import ModelSplitPanel from '../../../app/components/reporting/ModelSplitPanel.vue'
 import type { PoolAllocationHistory } from '../../../server/projects/budget-replay'
-import { buildOutlook, resolveOutlookFrame, type OutlookReads } from '../../../server/projects/outlook'
+import { buildOutlook, resolveOutlookFrame, resolveRangeFrame, type OutlookReads } from '../../../server/projects/outlook'
 import type { ProjectOutlookResponse } from '../../../shared/schemas/project-outlook'
 
 const PID = '9a1e0000-0000-4000-8000-000000000001'
@@ -128,12 +128,58 @@ describe('Budget against time with budget changes', () => {
     expect(w.find('[data-testid="outlook-budget-changes"]').text()).toContain('Dec 31: Budget period ended, budget down $1,000 to $0.')
   })
 
-  it('draws the level a past month had when nothing changed in it', () => {
+  // why(invariant): a month counts an allocation's current amount, so a past month whose budget was later edited in place draws flat at that amount, not at the level replayed for its days (issue 1212 moves amount edits to the current month).
+  it('draws a past month flat at the amount it counts when its budget was later edited in place', () => {
     const o = outlook({ budgetUsd: 1400, budgetHistory: [{ id: 'base', kind: 'baseline', initial: { amountUsd: 1000, ...RANGE }, addedAt: null, addedBy: null, updates: [{ at: '2027-02-10T10:00:00.000Z', approvedBy: 'Sam Lee', state: { amountUsd: 1400, ...RANGE } }] }] })
-    expect(o.chart.budget_start_usd).toBe(1000)
+    expect(o.chart.budget_start_usd).toBeUndefined()
+    expect(o.chart.budget_usd).toBe(1400)
     const w = mountIt(o)
-    expect(w.find('[data-testid="outlook-budget-steps"]').text()).toContain('Budget $1,000')
+    expect(w.find('[data-testid="outlook-budget-steps"]').exists()).toBe(false)
+    expect(w.find('[data-testid="outlook-budget-line"]').exists()).toBe(true)
     expect(w.find('[data-testid="outlook-budget-changes-table"]').exists()).toBe(false)
+  })
+})
+
+describe('Budget against time over several months', () => {
+  const q4 = (budgetUsd: number) =>
+    buildOutlook({
+      project: { id: PID, code: 'ATLAS', display_name: 'Atlas migration' },
+      facts: { createdDay: '2026-06-16', endDay: '2026-12-31', firstSpendDay: null, ended: false },
+      frame: resolveRangeFrame('2026-10-01', '2026-12-31'),
+      today: '2027-01-05',
+      settledThrough: '2027-01-04',
+      reads: {
+        daily: new Map([['2026-10-02', 307]]),
+        budgetUsd,
+        budgetHistory: [
+          { id: 'base', kind: 'baseline', initial: { amountUsd: 1000, from: '2026-06-16T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }, addedAt: null, addedBy: null, updates: [] },
+          { id: 'top', kind: 'top-up', initial: { amountUsd: 500, from: '2026-10-01T00:00:00.000Z', to: '2027-01-01T00:00:00.000Z' }, addedAt: '2026-10-10T09:00:00.000Z', addedBy: { viaRequest: true, askedBy: 'Priya Nair', approvedBy: 'Sam Lee' }, updates: [] },
+        ],
+        kinds: [{ activity: null, costUsd: 307 }],
+        tools: [{ tool: 'claude-code', basis: 'own-tag', costUsd: 307 }],
+        dollarsIncomplete: null,
+      },
+      pending: null,
+    })
+
+  it('draws the running line to the frame budget, no flat line, and the marker with its amount a month', () => {
+    const w = mountIt(q4(4500))
+    expect(w.find('[data-testid="outlook-budget-steps"]').exists()).toBe(true)
+    expect(w.findAll('[data-testid="outlook-budget-line"]')).toHaveLength(1)
+    expect(w.find('[data-testid="outlook-budget-line"]').element.tagName.toLowerCase()).toBe('path')
+    expect(w.find('[data-testid="outlook-budget-label"]').text()).toBe('Budget $4,500')
+    expect(w.find('[data-testid="outlook-budget-mark-0"] title').text()).toBe('Oct 10, 2026: budget up $500 a month from Oct 2026 (Oct 2026: $1,500 a month). Asked by: Priya Nair. Approved by: Sam Lee.')
+    const table = w.find('[data-testid="outlook-budget-changes-table"]')
+    expect(table.find('thead').text()).toContain("Month's budget")
+    expect(table.find('tbody tr').text()).toContain('Priya Nair')
+    expect(table.find('tbody tr').text()).toContain('Oct 2026')
+  })
+
+  it('falls back to the one flat line with no markers when the history does not add up', () => {
+    const w = mountIt(q4(5000))
+    expect(w.find('[data-testid="outlook-budget-steps"]').exists()).toBe(false)
+    expect(w.find('[data-testid="outlook-budget-line"]').element.tagName.toLowerCase()).toBe('line')
+    expect(w.find('[data-testid="outlook-budget-changes"]').exists()).toBe(false)
   })
 })
 

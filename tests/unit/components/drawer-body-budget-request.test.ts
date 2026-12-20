@@ -15,7 +15,7 @@ const request = {
 describe('DrawerBodyBudgetRequest', () => {
   it('a manager’s request item links to the Manage drawer', () => {
     const w = mount(DrawerBodyBudgetRequest, { props: { category: 'quota-request', body: request }, global: { stubs } })
-    expect(w.find('[data-testid="budget-request-facts"]').text()).toContain('Ada asked for $50.00 more budget on Acme')
+    expect(w.find('[data-testid="budget-request-facts"]').text()).toContain('Ada asked for $50.00 a month more budget on Acme')
     expect(w.find('[data-testid="budget-request-open-project"]').attributes('href')).toBe('/projects/ACME-1#manage')
     expect(w.find('[data-testid="budget-request-no-manager"]').exists()).toBe(false)
   })
@@ -38,7 +38,7 @@ describe('DrawerBodyBudgetRequest', () => {
       global: { stubs },
     })
     const text = w.find('[data-testid="budget-request-decision"]').text()
-    expect(text).toContain('$40.00')
+    expect(text).toContain('went up by $40.00 a month')
     expect(text).toContain('you asked for $50.00')
     expect(w.text()).not.toMatch(/quota/i)
   })

@@ -6,17 +6,19 @@ const money = (n: number | null): string => (n === null ? '' : n.toFixed(2))
 const line = (cells: (string | number | boolean | null)[]): string => cells.map(cell).join(',')
 
 export function summaryToCsv(s: AiBudgetSummary): string {
+  const unpricedCodex = s.codex?.unpriced_months ?? []
   const out: string[] = [
     csvMetaLine(`# AI budget ${s.year}, billed lane, UTC days, settled through ${s.clock.settled_through ?? 'no day yet (a tool has no settled day)'}`),
     csvMetaLine(`# ${s.consumption_note}`),
     csvMetaLine('# Microsoft 365 Copilot dollars are estimated and kept in their own column'),
+    csvMetaLine(`# openai_codex_indicative_usd is attributed Codex usage at TokenScope rates, not a bill: no OpenAI bill is connected, and it is not in spent_usd or the forecast. A month with unpriced Codex usage shows only its priced part, rounded down to the cent: a lower bound${unpricedCodex.length > 0 ? ` (${unpricedCodex.join(', ')})` : ''}. Empty means unknown (unpriced usage) or a month not yet started, not $0`),
     csvMetaLine(`# Forecast rules: ${s.settle_rule}`),
     ...(s.tools.some((t) => t.no_bill) ? [csvMetaLine(`# spent_usd leaves out ${s.tools.filter((t) => t.no_bill).map((t) => t.label).join(', ')}: no bill yet, so its spend is unknown, not zero`)] : []),
     ...s.forecast.excluded.map((e) => csvMetaLine(`# Left out of the company forecast: ${e.reason}`)),
-    line(['month', 'state', 'budget_usd', 'claude_usd', 'github_copilot_usd', 'microsoft_estimated_usd', 'spent_usd', 'forecast_usd']),
+    line(['month', 'state', 'budget_usd', 'claude_usd', 'github_copilot_usd', 'microsoft_estimated_usd', 'openai_codex_indicative_usd', 'spent_usd', 'forecast_usd']),
   ]
   for (const m of s.months) {
-    out.push(line([m.month, m.state, money(m.budget_usd), money(m.anthropic_usd), money(m.github_usd), money(m.microsoft_usd), money(m.spent_usd), money(m.forecast_usd)]))
+    out.push(line([m.month, m.state, money(m.budget_usd), money(m.anthropic_usd), money(m.github_usd), money(m.microsoft_usd), money(m.openai_usd), money(m.spent_usd), money(m.forecast_usd)]))
   }
   return out.join('\n') + '\n'
 }

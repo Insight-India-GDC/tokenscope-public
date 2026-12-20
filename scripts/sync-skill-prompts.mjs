@@ -22,6 +22,13 @@ const CLAUDE_SETUP_TOOLS = [
   `PowerShell(${PS} "${ROOT_VAR}/scripts/claude-redeem.ps1":*)`,
 ]
 
+const CLAUDE_RECLASSIFY_TOOLS = [
+  'list_recent_sessions',
+  'reclassify_sessions',
+  'list_activity_types',
+  'list_my_projects',
+].flatMap((t) => [`mcp__plugin_tokenscope_tokenscope__${t}`, `mcp__tokenscope__${t}`])
+
 // why(invariant): one row per source file; each target's own frontmatter lives here because the clients' frontmatter keys differ from the MCP skill's
 export const MANIFEST = [
   {
@@ -55,6 +62,20 @@ export const MANIFEST = [
         frontmatter: [
           "description: 'Tag your untagged sessions to TokenScope projects: accept the suggested projects in one go, or tag one session to a budget and/or activity'",
           "argument-hint: '[session id]'",
+        ],
+      },
+    ],
+  },
+  {
+    file: 'reclassify.md',
+    konst: 'SKILL_RECLASSIFY',
+    targets: [
+      {
+        kind: 'claude-code',
+        path: 'plugin/commands/reclassify.md',
+        frontmatter: [
+          'description: Review your last week of sessions and fix their activity and budget in groups, with one approval per group',
+          `allowed-tools: ${CLAUDE_RECLASSIFY_TOOLS.join(', ')}`,
         ],
       },
     ],

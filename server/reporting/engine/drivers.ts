@@ -8,7 +8,8 @@ import {
 import type { ConcentrationStats } from '../../../shared/reports/concentration'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { toolToVendor, VENDOR_LANES, VENDOR_LABELS, type Vendor } from '../../../shared/usage/vendor'
-import { modelDriverLabel, modelDriverKey } from '../../../shared/reports/model-attribution'
+import { PROVIDER_CAPABILITIES } from '../../../shared/usage/provider-capabilities'
+import { spendModelMix, toDriverRows } from '../../usage/spend'
 import { GITHUB_USAGE_LANE_IDS } from '../../../shared/usage/github-surface'
 import type { SpendLens } from '../../../shared/usage/lens'
 import { isChargeMeasure } from '../../../shared/reports/provider-measure'
@@ -339,13 +340,35 @@ export async function fetchDrivers(
     return { rows, headlineUsd, lane: 'attributed' }
   }
 
+  if (axis === 'model') {
+    // why(invariant): every other axis reads the rollup for the whole window, so the model axis reads it too: a gate that settles the window's last day leaves no live arm, and before the rollup refreshes its total is the same as theirs.
+    const startDay = range.startIso.slice(0, 10)
+    const endDay = range.endIso.slice(0, 10)
+    const lastDay = new Date(Date.parse(`${endDay}T00:00:00.000Z`) - 86_400_000).toISOString().slice(0, 10)
+    const mix = await spendModelMix(tx, {
+      scope: { clamp: scope, gate: { settledThrough: lastDay, todayUtc: endDay } },
+      window: { startIso: `${startDay}T00:00:00.000Z`, endIso: `${endDay}T00:00:00.000Z` },
+    })
+    const headlineUsd = mix.totalUsd
+    const rows = toDriverRows(mix.rows, PROVIDER_CAPABILITIES, { denominatorUsd: headlineUsd }).map(
+      ({ dims: _dims, gap_reason, ...r }, i): DriverRow => {
+        const provenances = mix.rows[i]!.provenances
+        return {
+          ...r,
+          indicativeReason: 'usage-not-yet-billed',
+          ...(gap_reason ? { gap_reason } : {}),
+          ...(provenances ? { provenanceBreakdown: driverProvenanceBreakdown(new Map(Object.entries(provenances))) } : {}),
+        }
+      },
+    )
+    return { rows, headlineUsd, lane: 'attributed' }
+  }
+
   interface Raw extends Record<string, unknown> {
     key: string | null
     label: string | null
     value: string
     pooled: boolean
-    provenance?: string | null
-    gap_reason?: string | null
   }
   let raws: Raw[]
   if (axis === 'region') {
@@ -358,33 +381,6 @@ export async function fetchDrivers(
         GROUP BY u.region_id, r.display_name
         ORDER BY SUM(u.cost_usd) DESC NULLS LAST`)),
     ]
-  } else if (axis === 'model') {
-    const grouped = [
-      ...(await tx.execute<Raw>(sql`
-        SELECT u.model AS key, u.model AS label, u.usage_provenance AS provenance,
-               u.model_gap_reason AS gap_reason,
-               COALESCE(SUM(u.cost_usd), 0)::text AS value, FALSE AS pooled
-        FROM v_usage_rollup_current u
-        WHERE ${clamp} AND ${window}
-        GROUP BY u.model, u.usage_provenance, u.model_gap_reason
-        ORDER BY SUM(u.cost_usd) DESC NULLS LAST`)),
-    ]
-    const byKey = new Map<string, Raw & { provMap: Map<string, number> }>()
-    for (const r of grouped) {
-      const key = modelDriverKey(r.key, r.provenance, r.gap_reason)
-      const usd = Number(r.value)
-      const cur = byKey.get(key)
-      if (cur) {
-        cur.value = String(Number(cur.value) + usd)
-        if (r.provenance) cur.provMap.set(r.provenance, (cur.provMap.get(r.provenance) ?? 0) + usd)
-      } else {
-        byKey.set(key, {
-          ...r,
-          provMap: new Map(r.provenance ? [[r.provenance, usd]] : []),
-        })
-      }
-    }
-    raws = [...byKey.values()].sort((a, b) => Number(b.value) - Number(a.value))
   } else {
     raws = [
       ...(await tx.execute<Raw>(sql`
@@ -403,20 +399,12 @@ export async function fetchDrivers(
   const rows: DriverRow[] = raws.map((r) => {
     const usd = Number(r.value)
     return {
-      key: axis === 'model' ? modelDriverKey(r.key, r.provenance, r.gap_reason) : (r.key ?? `__null_${axis}`),
-      label: axis === 'model' ? modelDriverLabel(r.key, r.provenance, r.gap_reason) : (r.label ?? nullLabel),
+      key: r.key ?? `__null_${axis}`,
+      label: r.label ?? nullLabel,
       usd,
       sharePct: headlineUsd > 0 ? usd / headlineUsd : 0,
       spendClass: r.pooled ? 'pooled-usage' : 'indicative',
       indicativeReason: r.pooled ? undefined : 'usage-not-yet-billed',
-      ...(axis === 'model' && r.gap_reason ? { gap_reason: r.gap_reason } : {}),
-      ...(axis === 'model' && (r as Raw & { provMap?: Map<string, number> }).provMap?.size
-        ? {
-            provenanceBreakdown: driverProvenanceBreakdown(
-              (r as Raw & { provMap: Map<string, number> }).provMap,
-            ),
-          }
-        : {}),
     }
   })
   return { rows, headlineUsd, lane: 'attributed' }

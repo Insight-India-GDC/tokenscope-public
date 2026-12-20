@@ -43,18 +43,15 @@
  *
  * TWO CONSEQUENCES OF THAT SOURCE, stated rather than discovered later:
  *
- * 1. **A `matched` day produces no ledger row, so it produces no fact row.**
- *    The reconcile engine `continue`s without writing when |delta| <= epsilon
- *    (engine.ts:282-285), so a Copilot user-day whose OTel emission already
- *    accounts for its credits is absent from the ledger — and therefore from
- *    this lane. This is the same bounded, documented gap the Anthropic arm has
- *    against `actual_spend.raw_payload`, and it is why the conservation
- *    invariant below is stated against THE LEDGER and never against "all
- *    Copilot consumption". `copilot-bill.ts` reads the provider month total
- *    directly for exactly this reason.
- *    REMOVAL CONDITION: a GitHub raw-capture writer (feat/provider-raw-capture,
- *    mig 0117) would let this arm read the provider response instead of the
- *    delta ledger, and the gap closes with it.
+ * 1. **A matched Copilot CLI / IDE day still has a ledger row.** The engine keeps a
+ *    positive matched `copilot_interactive` amount (and always keeps code review
+ *    and coding-agent money), and refreshes an existing row in place, so the
+ *    ledger holds every Copilot person-day GitHub priced. Other providers' matched
+ *    days write nothing, which is why the conservation invariant below is stated
+ *    against THE LEDGER and never against "all Copilot consumption".
+ *    A person-day GitHub billing splits by surface replaces its one-line total:
+ *    the old row, proposed or applied, is superseded in the same transaction, so
+ *    the DISTINCT ON below never sees a total beside its parts.
  *
  * 2. **An unresolved actor CANNOT arise from this source.** The adapter
  *    `continue`s a login it cannot map to a teammate before a line is ever built
@@ -76,15 +73,15 @@
  * never sent and indistinguishable at read time from one it did. So each truth is
  * written at the grain it actually has:
  *
- *   row      | tool          | model | cost_type    | measure
- *   ---------|---------------|-------|--------------|---------------------------
- *   CREDITS  | from category | NULL  | 'ai-credits' | cost_usd — the day's money
- *   MODEL    | from category | model | NULL         | requests
- *   TOKENS   | per harness   | NULL  | NULL         | input_tokens/output_tokens
+ *   row      | tool          | model | cost_type                  | measure
+ *   CREDITS  | from category | NULL  | 'ai-credits'               | cost_usd — the day's money
+ *   BILLED   | from category | model | 'ai-credits-billed:<surf>' | cost_usd — GitHub billing's price per model
+ *   MODEL    | from category | model | NULL                       | requests, and billing's tokens
+ *   TOKENS   | per harness   | NULL  | NULL                       | input_tokens/output_tokens
  *
  * mig 0120's `provider_usage_fact_github_money_grain_chk` REJECTS a github row
  * carrying both a model and a cost, so a future ratio is a constraint violation
- * rather than a silent number.
+ * rather than a silent number; mig 0263 admits only the BILLED cost types.
  *
  * MEASURES ARE SINGLE-HOMED within one (source, teammate, date, tool), which is
  * what makes a plain SUM over the arm safe: cost on the CREDITS row alone, tokens
@@ -98,7 +95,7 @@
  *    `Σ cost_usd WHERE provider='github'` equals the live ledger's `actual_usd`
  *    for that key. Neither invented nor lost, and no allowance applied.
  * G2 MONEY IS DAY GRAIN. No `provider='github'` row carries both a model and a
- *    cost. Enforced by CHECK, asserted by test.
+ *    cost, but a BILLED one. Enforced by CHECK, asserted by test.
  * G3 THE POOLED BILL IS INDEPENDENT. This module never reads
  *    `copilot_pool_bill`. G1 and G2 hold unchanged when the pooled bill and the
  *    summed per-user consumption disagree — which they normally do, because one
@@ -123,6 +120,8 @@ import {
   COPILOT_APP_TOOL,
   COPILOT_CLI_TOOL,
 } from '../../shared/usage/github-surface'
+import { surfaceForCategory } from '../../shared/usage/copilot-surface'
+import { allocateModelMoney, appBillingItems, billingCostType, billingTokensComplete } from './copilot-model-money'
 import { accumulate, blankFact, nonNegInt, type DerivedFacts, type Db, type FactRow } from './provider-fact'
 
 /**
@@ -325,12 +324,13 @@ export async function discoverGithubConsumptionSources(
   db: Db,
   opts: { startingAt: string; endingAt: string },
 ): Promise<string[]> {
+  // why(invariant): superseded rows count, so an enterprise whose window was all retired is still visited and its facts pruned.
   const rows = await db.execute<{ enterprise_ref: string }>(
     sql`SELECT DISTINCT enterprise_ref
           FROM reconciliation_record
          WHERE provider = 'github'
            AND scope = 'teammate'
-           AND status NOT IN ('rejected', 'superseded')
+           AND status <> 'rejected'
            AND period_date >= ${opts.startingAt}::date
            AND period_date <= ${opts.endingAt}::date
          ORDER BY enterprise_ref`,
@@ -391,6 +391,15 @@ export async function deriveGithubFacts(
   let unresolvedActorRows = 0
   let identityEligibleRows = 0
 
+  // why(invariant): billing's tokens replace the metrics report's harness tokens for a person-day only when every billed item of it carries token counts.
+  const billedTokenDays = new Map<string, boolean>()
+  for (const row of rows) {
+    const items = appBillingItems(row.raw)
+    if (!items) continue
+    const key = `${row.teammate_id}|${row.date}`
+    billedTokenDays.set(key, (billedTokenDays.get(key) ?? true) && billingTokensComplete(items))
+  }
+
   for (const row of rows) {
     const envelopes = rawEnvelopes(row.raw)
     const base = {
@@ -431,10 +440,20 @@ export async function deriveGithubFacts(
      * branch — and a defensive branch is not evidence that a case occurs.)
      */
     const usd = row.actual_usd === null ? Number.NaN : Number(row.actual_usd)
+    const surface = surfaceForCategory(row.category)
+    const items = appBillingItems(row.raw)
+    const byModel = items && Number.isFinite(usd) ? allocateModelMoney(items, usd) : null
     if (!Number.isFinite(usd)) {
       consola.warn(
         `[provider-transform:github] non-numeric actual_usd skipped for ${row.date} (source ${source}) — no credits fact row written`,
       )
+    } else if (byModel) {
+      const costType = billingCostType(surface)
+      for (const [model, amount] of byModel) {
+        accumulate(facts, blankFact({ ...base, model, costType }), (into) => {
+          into.costUsd = (into.costUsd ?? 0) + amount
+        })
+      }
     } else {
       accumulate(
         facts,
@@ -443,6 +462,16 @@ export async function deriveGithubFacts(
           into.costUsd = (into.costUsd ?? 0) + usd
         },
       )
+    }
+    for (const i of items ?? []) {
+      if (i.input + i.output + i.cacheRead + i.cacheWrite === 0) continue
+      // why(provider): a costless row has no cost type to name its surface, so the surface rides context_window, a grain member no GitHub reader uses; the same model on two surfaces keeps two rows.
+      accumulate(facts, blankFact({ ...base, model: i.model, costType: null, contextWindow: surface }), (into) => {
+        into.inputTokens = (into.inputTokens ?? 0) + i.input
+        into.outputTokens = (into.outputTokens ?? 0) + i.output
+        into.cacheReadTokens = (into.cacheReadTokens ?? 0) + i.cacheRead
+        into.cacheCreationTokens = (into.cacheCreationTokens ?? 0) + i.cacheWrite
+      })
     }
 
     for (const envelope of envelopes) {
@@ -458,6 +487,7 @@ export async function deriveGithubFacts(
       }
 
       // Token rows — one per harness surface, day grain, model NULL.
+      if (billedTokenDays.get(`${row.teammate_id}|${row.date}`)) continue
       for (const surface of TOKEN_SURFACES) {
         const tokens = deriveSurfaceTokens(shape[surface.key])
         if (!tokens) continue

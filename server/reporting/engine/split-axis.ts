@@ -14,6 +14,7 @@ import {
   type SplitAxis,
 } from '../../../shared/reports/split-axes'
 import { activityDisplayLabel } from '../../utils/activity-vocabulary'
+import { ACTIVITY_ROLLUP_JOIN, activityRollupText } from '../../usage/activity-key'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -55,11 +56,11 @@ export async function fetchSplitAxis(
         ]
       : [
           ...(await tx.execute<Raw>(sql`
-            SELECT NULLIF(lower(btrim(u.activity)), '') AS key,
-                   MIN(btrim(u.activity)) AS label,
+            SELECT NULLIF(lower(btrim(${activityRollupText})), '') AS key,
+                   MIN(btrim(${activityRollupText})) AS label,
                    0 AS projects,
                    COALESCE(SUM(u.cost_usd), 0)::text AS value
-            FROM ${from}
+            FROM ${from} ${ACTIVITY_ROLLUP_JOIN}
             WHERE ${where}
             GROUP BY 1`)),
         ]

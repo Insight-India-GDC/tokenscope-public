@@ -35,7 +35,7 @@ const projectHref = computed(() =>
         Budget request
       </div>
       <p class="text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-facts">
-        {{ requester }} asked for <strong>{{ usd(amount) }}</strong> more budget on {{ projectName }}.
+        {{ requester }} asked for <strong>{{ usd(amount) }} a month</strong> more budget on {{ projectName }}.
       </p>
       <p v-if="reason" class="mt-2 text-sm text-carbon-2 leading-relaxed whitespace-pre-line" data-testid="budget-request-reason">
         “{{ reason }}”
@@ -56,11 +56,11 @@ const projectHref = computed(() =>
         Your budget request
       </div>
       <p v-if="decision === 'approved'" class="text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-decision">
-        Approved: {{ projectName }}'s budget went up by <strong>{{ usd(approvedAmount) }}</strong>
+        Approved: {{ projectName }}'s budget went up by <strong>{{ usd(approvedAmount) }} a month</strong>
         <span v-if="approvedAmount !== amount"> (you asked for {{ usd(amount) }})</span>.
       </p>
       <p v-else class="text-sm text-carbon-2 leading-relaxed" data-testid="budget-request-decision">
-        Your request for {{ usd(amount) }} more budget on {{ projectName }} was declined.
+        Your request for {{ usd(amount) }} a month more budget on {{ projectName }} was declined.
       </p>
       <p v-if="note" class="mt-2 text-sm text-carbon-2 leading-relaxed whitespace-pre-line" data-testid="budget-request-note">
         Note: “{{ note }}”

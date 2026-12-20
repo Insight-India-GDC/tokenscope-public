@@ -7,7 +7,7 @@ const HOME = userInfo().homedir
 
 function guarded(): Record<string, string | null> {
   const out: Record<string, string | null> = {}
-  for (const f of ['config.json', 'config.claude-code.json', 'config.copilot-cli.json']) {
+  for (const f of ['config.json', 'config.claude-code.json', 'config.copilot-cli.json', 'config.codex.json', 'codex-server-url']) {
     const p = join(HOME, '.tokenscope', f)
     out[p] = existsSync(p) ? fingerprint(p) : null
   }

@@ -115,6 +115,33 @@ beforeEach(() => {
 })
 
 describe('ProviderDayDetailDrawer', () => {
+  it('shows native OpenAI credits and leaves out zero-dollar pricing on a credits-only day', async () => {
+    const { wrapper } = open({
+      ...DAY_GRAIN,
+      tool: 'codex',
+      unallocated_cost_usd: '0.00',
+      unallocated_credits: '12.3456',
+      provider_cost_usd: null,
+      by_model: [{ model: 'gpt-5', cost_usd: null, tokens: null, requests: 12, null_model_reason: null }],
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="provider-day-unallocated"]').text()).toBe('12.3456 OpenAI credits')
+    expect(wrapper.find('[data-testid="provider-day-detail-models"]').exists()).toBe(false)
+  })
+
+  it('shows both native OpenAI credits and a nonzero USD amount', async () => {
+    const { wrapper } = open({
+      ...DAY_GRAIN,
+      tool: 'codex',
+      unallocated_cost_usd: '9.00',
+      unallocated_credits: '12.3456',
+    })
+    await flushPromises()
+    const amount = wrapper.get('[data-testid="provider-day-unallocated"]').text()
+    expect(amount).toContain('$9.00')
+    expect(amount).toContain('12.3456 OpenAI credits')
+  })
+
   it('a day older than the floor keeps its amount and shows the note where the model and token lanes were', async () => {
     const { wrapper } = open(RETIRED)
     await flushPromises()
@@ -187,7 +214,7 @@ describe('ProviderDayDetailDrawer', () => {
     const { wrapper: w2 } = open(DAY_GRAIN)
     await flushPromises()
     const structuralText = w2.find('[data-testid="provider-day-detail-model-table"]').text()
-    expect(structuralText).toContain('Reported at day grain')
+    expect(structuralText).toContain('Day total only')
     expect(structuralText).not.toContain('Awaiting provider detail')
   })
 
@@ -195,7 +222,7 @@ describe('ProviderDayDetailDrawer', () => {
     const { wrapper } = open(DAY_GRAIN)
     await flushPromises()
     const table = wrapper.find('[data-testid="provider-day-detail-model-table"]')
-    expect(table.text()).toContain('Reported at day grain')
+    expect(table.text()).toContain('Day total only')
     expect(table.text()).toContain('$9.00')
     expect(table.text()).toContain('GPT-5')
     expect(table.text()).toContain('12')

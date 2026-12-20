@@ -74,6 +74,7 @@ scripts/spikes/
 # Node/V8 core dumps (e.g. from an OOM during build)
 core
 core.*
+!server/usage/spend/core.ts
 # TokenScope repo tag (carries device config; do not commit)
 .claude/settings.local.json
 # Security-audit machine outputs: SARIF goes to code scanning, the SBOM is regenerated per run

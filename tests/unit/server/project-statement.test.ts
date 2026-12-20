@@ -25,11 +25,18 @@ vi.mock('../../../server/usage/complete-spend', () => ({
     reads.windows.push(w)
     return { costUsd: 420, tokens: 900, assignedUsd: 0, assignedPeople: 0 }
   }),
-  completeProjectSpendByActivity: vi.fn(async () => [{ activity: 'feature-dev', costUsd: 420, tokens: 900 }]),
-  completeProjectModelMix: vi.fn(async () => [{ key: 'm', label: 'Model M', cost_usd: '420.00', tokens: 900, gap_reason: null }]),
   completeProjectPeople: vi.fn(async () => ({
     members: [{ displayName: 'Ana', email: 'ana@x.test', costUsd: 420, tokens: 900, activeDays: 5 }],
   })),
+}))
+const spendRow = (key: string, label: string, dims: Record<string, string | null>) => ({
+  key, label, dims, usd: 420, tokens: 900, interactions: 0, measured: true, unpricedTokens: 0, gaps: [], sources: [],
+})
+const floor = { archivedThrough: null, windowReachesBelow: false }
+vi.mock('../../../server/usage/spend', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../server/usage/spend')>()),
+  spendByActivity: vi.fn(async () => ({ rows: [spendRow('feature-dev', 'feature-dev', { activity: 'feature-dev' })], floor })),
+  spendModelMix: vi.fn(async () => ({ rows: [spendRow('m', 'Model M', { model: 'm' })], floor, totalUsd: 420 })),
 }))
 vi.mock('../../../server/projects/outlook-load', () => ({
   loadProjectOutlook: vi.fn(async (_tx: unknown, _p: unknown, _c: unknown, _d: unknown, range: { from: string; to: string } | null = null) => {

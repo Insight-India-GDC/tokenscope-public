@@ -2,7 +2,7 @@
 import { dateTimeFormat } from '#shared/format/date-time-format'
 import { computed, ref, watch } from 'vue'
 import UiButton from '../ui/Button.vue'
-import { fmtUsd, fmtTokens, fmtSessionSpan, fmtUtcDay, clientMeta, parseInstantMs } from '../../composables/useFormat'
+import { fmtUsd, fmtTokens, fmtSessionSpan, fmtUtcDay, fmtProviderDayAmount, clientMeta, parseInstantMs } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { apiErrorDetail } from '../../composables/useApiError'
 import { keptOnEndedNote } from '#shared/usage/counts-towards'
@@ -18,6 +18,7 @@ import {
   WORKLIST_BULK_MAX_ITEMS,
 } from '#shared/schemas/worklist'
 import { suggestionReason } from '#shared/usage/project-suggestion'
+import { daySurfaceParts } from '#shared/usage/copilot-surface'
 import { groupSuggested, suggestionLookup } from '#shared/usage/suggestion-groups'
 
 export interface WorklistSummary {
@@ -42,7 +43,7 @@ const emit = defineEmits<{
   tagDay: [WorklistDay]
   dayDetail: [WorklistDay]
   tagM365: [WorklistM365Session]
-  tagBulk: [{ sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number }]
+  tagBulk: [{ sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number; openai_credits?: number }]
   changed: []
 }>()
 
@@ -84,6 +85,7 @@ const selectedSessions = computed(() =>
   props.sessions.filter((s) => selected.value.has(sKey(s))),
 )
 const selectedDays = computed(() => props.unaccounted.filter((d) => selected.value.has(dKey(d))))
+const selectedOpenaiCredits = computed(() => dayCreditsOf(selectedDays.value))
 const selectedM365 = computed(() => m365.value.filter((m) => selected.value.has(mKey(m))))
 const selectedCount = computed(() => selectedSessions.value.length + selectedDays.value.length + selectedM365.value.length)
 const selectedCost = computed(
@@ -102,8 +104,8 @@ function toggleAll() {
   selected.value = allSelected.value ? new Set() : new Set(activeKeys.value)
 }
 
-const isSmall = (r: { cost_usd: string; dollars_incomplete?: string }) =>
-  !r.dollars_incomplete && Number(r.cost_usd) < WORKLIST_SMALL_ITEM_USD
+const isSmall = (r: { cost_usd: string; dollars_incomplete?: string; openai_credits?: string }) =>
+  !r.dollars_incomplete && r.openai_credits === undefined && Number(r.cost_usd) < WORKLIST_SMALL_ITEM_USD
 const smallKeys = computed(() => [
   ...props.sessions.filter(isSmall).map(sKey),
   ...props.unaccounted.filter(isSmall).map(dKey),
@@ -144,8 +146,8 @@ const daysAtCap = computed(() => props.unaccounted.length >= WORKLIST_LIST_LIMIT
 const m365AtCap = computed(() => m365.value.length >= WORKLIST_LIST_LIMIT)
 const monthLabel = (month: string) =>
   dateTimeFormat('en-GB', { month: 'long', year: 'numeric', timeZone: 'UTC' }).format(Date.parse(`${month}-01T00:00:00Z`))
-const foldLabel = (count: number, cost: number, atCap: boolean) =>
-  `Earlier months · ${count} ${count === 1 ? 'item' : 'items'}${atCap ? ' of those shown' : ''} · ${fmtUsd(cost)}`
+const foldLabel = (count: number, cost: number, atCap: boolean, openaiCredits?: number) =>
+  `Earlier months · ${count} ${count === 1 ? 'item' : 'items'}${atCap ? ' of those shown' : ''} · ${fmtProviderDayAmount(cost, openaiCredits)}`
 type GroupItem<T> = { kind: 'row'; key: string; row: T } | { kind: 'fold'; key: string } | { kind: 'month'; key: string; label: string }
 
 function groupItems<T>(
@@ -185,18 +187,26 @@ const m365When = (m: WorklistM365Session) => {
 }
 const creditsLabel = (c: string) => formatCredits(Number(c))
 
-function priceLabel(r: { cost_usd: string; dollars_incomplete?: string }): string {
+function priceLabel(r: { cost_usd: string; dollars_incomplete?: string; openai_credits?: string }): string {
+  if (r.openai_credits !== undefined) return fmtProviderDayAmount(r.cost_usd, r.openai_credits)
   return r.dollars_incomplete ? 'not priced yet' : fmtUsd(r.cost_usd)
 }
 
-function dismissTitle(r: { cost_usd: string; dollars_incomplete?: string }): string {
-  return `Dismiss: leave ${r.dollars_incomplete ? 'it' : fmtUsd(r.cost_usd)} unallocated on your Business Unit`
+function dismissTitle(r: { cost_usd: string; dollars_incomplete?: string; openai_credits?: string }): string {
+  const amount = r.dollars_incomplete && r.openai_credits === undefined ? 'it' : priceLabel(r)
+  return `Dismiss: leave ${amount} unallocated on your Business Unit`
 }
 
 const smallLabel = computed(() => `Select the ${smallKeys.value.length} under ${fmtUsd(WORKLIST_SMALL_ITEM_USD)}`)
 
 const sessionsShownCost = computed(() => props.sessions.reduce((a, s) => a + Number(s.cost_usd), 0))
 const daysShownCost = computed(() => props.unaccounted.reduce((a, d) => a + Number(d.cost_usd), 0))
+function dayCreditsOf(days: WorklistDay[]): number | undefined {
+  const creditedDays = days.filter((d) => d.openai_credits !== undefined)
+  return creditedDays.length ? creditedDays.reduce((a, d) => a + Number(d.openai_credits), 0) : undefined
+}
+const daysShownOpenaiCredits = computed(() => dayCreditsOf(props.unaccounted))
+const dismissedOpenaiCredits = computed(() => dayCreditsOf(props.dismissed.unaccounted))
 const m365ShownCost = computed(() => costOf(m365.value))
 const dismissedShown = computed(
   () => props.dismissed.sessions.length + props.dismissed.unaccounted.length + dismissedM365.value.length,
@@ -295,6 +305,7 @@ const suggestedSessions = computed(() => props.sessions.filter((s) => sessionSug
 const suggestedDays = computed(() => props.unaccounted.filter((d) => daySuggestion(d)))
 const suggestedCount = computed(() => suggestedSessions.value.length + suggestedDays.value.length)
 const suggestedCost = computed(() => costOf(suggestedSessions.value) + costOf(suggestedDays.value))
+const suggestedOpenaiCredits = computed(() => dayCreditsOf(suggestedDays.value))
 const suggestedKeys = computed(() => [...suggestedSessions.value.map(sKey), ...suggestedDays.value.map(dKey)])
 const suggestedLabel = computed(() => `Select the ${suggestedKeys.value.length} with a suggestion`)
 function selectSuggested() {
@@ -363,6 +374,7 @@ function tagSelected() {
     m365_sessions: selectedM365.value.map((m) => m.id),
     count: selectedCount.value,
     cost_usd: selectedCost.value,
+    ...(selectedOpenaiCredits.value === undefined ? {} : { openai_credits: selectedOpenaiCredits.value }),
   })
 }
 
@@ -382,7 +394,7 @@ const showDismissed = ref(false)
         class="text-2xl font-bold text-brand-zeal-ink"
         style="font-variant-numeric: tabular-nums"
         data-testid="undecided-total"
-      >{{ fmtUsd(listedCost) }}</span>
+      >{{ fmtProviderDayAmount(listedCost, daysShownOpenaiCredits) }}</span>
       <span v-if="listedCount" class="text-sm text-carbon-2">
         · {{ listedCount }} {{ listedCount === 1 ? 'item' : 'items' }}
       </span>
@@ -394,12 +406,12 @@ const showDismissed = ref(false)
         :aria-expanded="showDismissed"
         @click="showDismissed = !showDismissed"
       >
-        {{ dismissedShown }} dismissed · {{ fmtUsd(dismissedShownCost) }}
+        {{ dismissedShown }} dismissed · {{ fmtProviderDayAmount(dismissedShownCost, dismissedOpenaiCredits) }}
         · {{ showDismissed ? 'hide' : 'show' }}
       </button>
     </div>
 
-    <div v-if="listedCount" class="mt-3 max-w-[420px]" data-testid="undecided-split">
+    <div v-if="listedCount && (daysShownOpenaiCredits === undefined || listedCost !== 0)" class="mt-3 max-w-[420px]" data-testid="undecided-split">
       <div
 class="flex h-1.5 rounded-full overflow-hidden bg-calm-2" role="img"
            :aria-label="`${fmtUsd(monthCost)} this month, ${fmtUsd(olderCost)} from earlier months`">
@@ -433,7 +445,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
     >
       <span class="text-carbon-2">
         <b class="text-carbon">{{ suggestedCount }}</b> {{ suggestedCount === 1 ? 'has' : 'have' }} a suggestion from your own earlier choices
-        · <span style="font-variant-numeric: tabular-nums">{{ fmtUsd(suggestedCost) }}</span>
+        · <span style="font-variant-numeric: tabular-nums">{{ fmtProviderDayAmount(suggestedCost, suggestedOpenaiCredits) }}</span>
       </span>
       <UiButton
         kind="primary"
@@ -512,7 +524,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         data-testid="worklist-action-bar"
       >
         <span class="font-semibold text-carbon" style="font-variant-numeric: tabular-nums">
-          {{ selectedCount }} selected · {{ fmtUsd(selectedCost) }}
+          {{ selectedCount }} selected · {{ fmtProviderDayAmount(selectedCost, selectedOpenaiCredits) }}
         </span>
         <UiButton kind="primary" size="sm" data-testid="worklist-tag-selected" @click="tagSelected">
           Tag…
@@ -649,11 +661,11 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
     <div v-if="unaccounted.length" class="mt-5 pt-4 border-t border-brand-zeal-lite/70" data-testid="unaccounted-section">
       <div class="flex items-baseline gap-2 text-[11px] text-carbon-3 mb-2">
         <span class="font-bold uppercase tracking-[1px] text-carbon-2">Provider-recorded days</span>
-        <span data-testid="days-subtotal">{{ unaccounted.length }} · {{ fmtUsd(daysShownCost) }}</span>
+        <span data-testid="days-subtotal">{{ unaccounted.length }} · {{ fmtProviderDayAmount(daysShownCost, daysShownOpenaiCredits) }}</span>
         <span v-if="moreDays">· {{ moreDays }} more this month not shown</span>
       </div>
       <p class="text-xs text-carbon-2 mb-2">
-        Days your provider billed for with nothing recorded on your machine.
+        Usage your provider recorded for these days outside the usage matched from your devices.
       </p>
       <div class="grid grid-cols-1 md:grid-cols-2 gap-2">
         <template v-for="item in dayItems" :key="item.key">
@@ -664,7 +676,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
           :aria-expanded="daysOpen"
           data-testid="days-earlier-toggle"
           @click="daysOpen = !daysOpen"
-        >{{ daysOpen ? '▾' : '▸' }} {{ foldLabel(earlierDays.length, costOf(earlierDays), daysAtCap) }}</button>
+        >{{ daysOpen ? '▾' : '▸' }} {{ foldLabel(earlierDays.length, costOf(earlierDays), daysAtCap, dayCreditsOf(earlierDays)) }}</button>
         <p
           v-else-if="item.kind === 'month'"
           class="md:col-span-2 text-[11px] font-bold uppercase tracking-[1px] text-carbon-3 mt-1"
@@ -688,7 +700,8 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
           <div class="min-w-32 sm:min-w-0 flex-1">
             <div class="text-xs text-carbon truncate">
               <span class="font-semibold">{{ dayLabel(item.row.day) }}</span>
-              <span class="text-carbon-3"> · {{ clientMeta(item.row.tool).name }}<template v-if="item.row.tokens"> · {{ fmtTokens(item.row.tokens) }}</template></span>
+              <span class="text-carbon-3"> · {{ clientMeta(item.row.tool).name }}<template v-if="daySurfaceParts(item.row).title"> · <span :data-testid="`day-surface-${item.row.id}`">{{ daySurfaceParts(item.row).title }}</span></template><template v-if="item.row.tokens"> · {{ fmtTokens(item.row.tokens) }}</template></span>
+              <span v-if="daySurfaceParts(item.row).used" class="text-[11px] text-carbon-3" :data-testid="`day-surfaces-used-${item.row.id}`"> · {{ daySurfaceParts(item.row).used }}</span>
             </div>
             <div
               v-if="daySuggestion(item.row)"
@@ -865,7 +878,7 @@ class="flex flex-wrap gap-x-6 gap-y-1 mt-1.5 text-[12px]"
         >
           <Icon :name="clientMeta(u.tool).icon" class="text-sm shrink-0 opacity-60" aria-hidden="true" />
           <span class="text-[11px] text-carbon-3 min-w-0 flex-1 truncate">
-            {{ dayLabel(u.day) }} · {{ clientMeta(u.tool).name }}
+            {{ dayLabel(u.day) }} · {{ clientMeta(u.tool).name }}<template v-if="daySurfaceParts(u).title"> · {{ daySurfaceParts(u).title }}</template>
           </span>
           <span class="text-xs text-carbon-2 shrink-0" style="font-variant-numeric: tabular-nums">{{ priceLabel(u) }}</span>
           <UiButton

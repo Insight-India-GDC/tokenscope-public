@@ -1,16 +1,20 @@
 import { M365_COPILOT_TOOL } from './microsoft-surface'
 
-export const AI_TOOL_CLASSES = ['claude', 'github-copilot', 'm365-copilot', 'other'] as const
+import { CODEX_LABEL, CODEX_TOOL } from './openai-surface'
+
+export const AI_TOOL_CLASSES = ['claude', 'github-copilot', 'm365-copilot', CODEX_TOOL, 'other'] as const
 export type AiToolClass = (typeof AI_TOOL_CLASSES)[number]
 
 export const AI_TOOL_LABEL: Record<AiToolClass, string> = {
   claude: 'Claude',
   'github-copilot': 'GitHub Copilot',
   'm365-copilot': 'Microsoft 365 Copilot',
+  [CODEX_TOOL]: CODEX_LABEL,
   other: 'Other tools',
 }
 
 export function aiToolClassOf(tool: string): AiToolClass {
+  if (tool === CODEX_TOOL) return CODEX_TOOL
   if (tool === M365_COPILOT_TOOL) return 'm365-copilot'
   if (tool.startsWith('claude')) return 'claude'
   if (tool.startsWith('copilot')) return 'github-copilot'
@@ -22,7 +26,7 @@ export interface MyAiToolSpend {
   spend_usd: string
   credits?: string
   unpriced_credits?: string
-  // why(invariant): true whenever any credit is unpriced, however few; the rounded unpriced_credits string can read "0" for a fraction of a credit and must not decide it.
+  // why(invariant): true whenever any credit (Microsoft 365 Copilot) or token (Codex) is unpriced, however few; the rounded unpriced_credits string can read "0" for a fraction of a credit and must not decide it.
   unpriced?: boolean
   included_usd?: string | null
 }
@@ -32,7 +36,7 @@ export interface MyAiProjectRow {
   code: string | null
   display_name: string | null
   total_usd: string
-  by_tool: Array<{ tool: AiToolClass; usd: string }>
+  by_tool: Array<{ tool: AiToolClass; usd: string; unpriced?: boolean }>
 }
 
 export interface MyAiBudgetBody {

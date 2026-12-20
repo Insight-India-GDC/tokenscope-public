@@ -9,7 +9,7 @@ const wiki = readFileSync(join(ROOT, 'docs', 'wiki', 'API-Reference.md'), 'utf8'
 const gate = readFileSync(join(ROOT, 'server', 'usage', 'consumption.ts'), 'utf8')
 
 const projectDepthRow =
-  wiki.split('\n').find((l) => l.includes('/api/v1/reports/project/{code}')) ?? ''
+  wiki.split('\n').find((l) => l.includes('| `/api/v1/reports/project/{code}` |')) ?? ''
 
 describe('API-Reference member depth ↔ requireProjectMembership', () => {
   it('the gate really does admit a cost-centre owner who is not a member', () => {

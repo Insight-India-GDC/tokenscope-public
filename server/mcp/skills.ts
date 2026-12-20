@@ -10,6 +10,8 @@ import {
   SKILL_PROJECT_NAME,
   SKILL_USAGE_MD,
   SKILL_USAGE_NAME,
+  SKILL_RECLASSIFY_MD,
+  SKILL_RECLASSIFY_NAME,
 } from '../utils/skill-prompts.gen'
 
 const logger = consola.withTag('mcp-skills')
@@ -32,6 +34,7 @@ const STATIC_SKILLS: ReadonlyArray<{ name: string; md: string }> = [
   { name: SKILL_TAG_NAME, md: SKILL_TAG_MD },
   { name: SKILL_PROJECT_NAME, md: SKILL_PROJECT_MD },
   { name: SKILL_USAGE_NAME, md: SKILL_USAGE_MD },
+  { name: SKILL_RECLASSIFY_NAME, md: SKILL_RECLASSIFY_MD },
 ]
 
 export function skillUri(name: string): string {

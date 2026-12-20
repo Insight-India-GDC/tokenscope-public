@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { monthRange, yearRange } from '../../shared/schemas/ai-budget'
+import { poolRowsOfMonth } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -50,15 +51,19 @@ export async function readUnitBudgets(tx: Tx, period: PeriodRange, unitIds: read
 }
 
 // why(rbac): scope is written into the SQL; project budgets are the usage-lane context for a unit with no budget of its own.
+// why(invariant): a project budget is an amount a month, so the period's figure adds each UTC calendar month's budget of the period (poolRowsOfMonth): a month view reads that month's, a year view the sum over the year's months.
+// why(perf): the month reads run only for projects with a budget touching the period, one indexed probe each, so a year view of every unit costs by budgeted projects.
 export async function readProjectBudgets(tx: Tx, period: PeriodRange, unitIds: readonly string[] | 'all'): Promise<Map<string, number>> {
   const rows = await tx.execute<{ unit_id: string; usd: string }>(sql`
-    SELECT p.cost_owning_unit_id::text AS unit_id, SUM(a.budget_usd)::text AS usd
-      FROM allocation a
-      JOIN project p ON p.id = a.scope_id
-     WHERE a.scope_type = 'project' AND a.allocation_kind IN ('baseline', 'top-up') AND a.teammate_id IS NULL
-       AND a.effective && ${period.range}::tstzrange
-       AND p.cost_owning_unit_id IS NOT NULL
+    SELECT p.cost_owning_unit_id::text AS unit_id, SUM(c.budget_usd)::text AS usd
+      FROM generate_series(lower(${period.range}::tstzrange) AT TIME ZONE 'UTC', (upper(${period.range}::tstzrange) AT TIME ZONE 'UTC') - interval '1 month', interval '1 month') AS m(mstart)
+      CROSS JOIN project p
+      CROSS JOIN LATERAL (${poolRowsOfMonth(sql`p.id`, sql`m.mstart`)}) c
+     WHERE p.cost_owning_unit_id IS NOT NULL
        AND ${unitIds === 'all' ? sql`TRUE` : sql`p.cost_owning_unit_id = ANY(${sql.param([...unitIds])}::uuid[])`}
+       AND EXISTS (SELECT 1 FROM allocation a
+                    WHERE a.scope_type = 'project' AND a.scope_id = p.id AND a.allocation_kind IN ('baseline', 'top-up')
+                      AND a.teammate_id IS NULL AND a.effective && ${period.range}::tstzrange)
      GROUP BY p.cost_owning_unit_id`)
   return new Map([...rows].map((r) => [r.unit_id, Number(r.usd)]))
 }

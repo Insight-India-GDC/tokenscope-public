@@ -11,6 +11,7 @@ import { displayText, ACTIVITY_LABEL_MAX } from '#shared/schemas/display-text'
 import { activityType } from '../../../../../drizzle/schema'
 import { clientAddress } from '../../../../utils/client-address'
 import { AgentPartBody } from '#shared/schemas/agent-cost'
+import { refuseStandardActivityName } from '../../../../utils/standard-activity-clash'
 
 const Body = z.object({
   region_id: z.string().uuid().nullable(),
@@ -31,6 +32,7 @@ export default defineEventHandler(async (event) => {
   const ua = getHeader(event, 'user-agent') ?? null
 
   return await withRequestRls(event, async (tx) => {
+    await refuseStandardActivityName(tx, body.region_id, body.label)
     let created: { id: string; label: string }
     try {
       const [row] = await tx

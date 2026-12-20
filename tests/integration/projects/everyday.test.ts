@@ -253,8 +253,9 @@ describe('close-out of an ended project', () => {
 
   it('totals equal the project spend from its first day to its end date', async () => {
     const c = await get(DEV, ended)
-    const spend = await completeOneProjectSpend(t.db, endedId, { startIso: `${c.window.from}T00:00:00.000Z`, endIso: '2026-07-01T00:00:00.000Z' })
-    expect(c.window.to).toBe('2026-06-30')
+    // why(invariant): the end date is exclusive (the project ended at 30 Jun 00:00 UTC), so its last day is 29 Jun, as the outlook frame reads it.
+    const spend = await completeOneProjectSpend(t.db, endedId, { startIso: `${c.window.from}T00:00:00.000Z`, endIso: '2026-06-30T00:00:00.000Z' })
+    expect(c.window.to).toBe('2026-06-29')
     expect(c.spend.people_usd).toBe(spend.costUsd.toFixed(2))
     expect(c.spend.people_usd).toBe('420.00')
     expect(c.project).toMatchObject({ code: ended, wbs_code: 'WBS-1', type: 'billable', end_date: '2026-06-30' })

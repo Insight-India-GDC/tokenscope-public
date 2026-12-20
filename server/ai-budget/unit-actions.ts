@@ -23,6 +23,7 @@ import { placedInUnit } from './usage-lane'
 import { calendarMonthWindow } from '../utils/period'
 import { completeProjectSpend } from '../usage/complete-spend'
 import { fetchAgentTotalsForProjects } from '../agent-cost/project-agent-totals'
+import { projectMonthBudget, utcMonthStartOf } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -101,9 +102,7 @@ export async function askManager(
   const [p] = [
     ...(await tx.execute<ProjectFacts & Record<string, unknown>>(sql`
       SELECT p.id::text AS id, p.code, p.display_name AS name,
-             (SELECT SUM(al.budget_usd)::text FROM allocation al
-               WHERE al.scope_type = 'project' AND al.scope_id = p.id AND al.allocation_kind IN ('baseline', 'top-up')
-                 AND al.teammate_id IS NULL AND al.effective @> ${clock.now}::timestamptz) AS budget,
+             ${projectMonthBudget(sql`p.id`, utcMonthStartOf(sql`${clock.now}::timestamptz`))}::text AS budget,
              (SELECT jsonb_agg(jsonb_build_object('id', mt.id, 'name', COALESCE(NULLIF(mt.display_name, ''), mt.email)) ORDER BY lower(pa.effective), mt.id)
                 FROM project_assignment pa JOIN teammate mt ON mt.id = pa.teammate_id
                WHERE pa.project_id = p.id AND pa.role = 'manager' AND pa.effective @> ${clock.now}::timestamptz

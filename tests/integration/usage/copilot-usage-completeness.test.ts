@@ -77,7 +77,7 @@ describe('Copilot §A usage completeness', () => {
     for (const r of rows) expect(r.tokens).toBeNull()
   })
 
-  it('RESOLVED surface divergence (mig 0101, A3): copilot-agent is now visible in v_complete_usage too, via the ingest-only completeness arm — still never taggable', async () => {
+  it('the coding agent is a taggable unaccounted row on its own surface, and v_complete_usage counts the day once as a rest-of-day row', async () => {
     await copApiUsage('20.00', { category: 'copilot_interactive' })
     await copApiUsage('14.00', { category: 'copilot_coding_agent' })
     await otelCop('cop-div', '19.00')
@@ -93,34 +93,248 @@ describe('Copilot §A usage completeness', () => {
     expect(complete).toHaveLength(1)
     expect(Number(complete[0]!.cost)).toBe(14)
     expect(complete[0]!.model).toBeNull()
-    expect(complete[0]!.provenance).toBe('provider-usage')
+    expect(complete[0]!.provenance).toBe('api-reconciled')
     expect(complete[0]!.identity_state).toBe('confirmed')
     expect(complete[0]!.project_id).toBeNull()
   })
 
-  it('coding-agent still NEVER reaches v_complete_usage via arm 1 or arm 2 — only via arm 3 (worklist safety survives A3)', async () => {
+  it('a coding-agent day with no unaccounted row is carried by arm 3 and moves to arm 2 when the row is written, never counted twice', async () => {
     await copApiUsage('14.00', { category: 'copilot_coding_agent' })
+    const lane = async () =>
+      await t.client<{ provenance: string; cost: string }[]>`
+        SELECT usage_provenance AS provenance, cost_usd::text AS cost FROM v_complete_usage
+        WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
+    const before = await lane()
+    expect(before.map((r) => [r.provenance, Number(r.cost)])).toEqual([['provider-usage', 14]])
     await reconcileUnaccountedUsage(t.db, WINDOW)
-    const uu = await t.client<{ n: string }[]>`
-      SELECT count(*)::text AS n FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
-    expect(Number(uu[0]!.n)).toBe(0)
-    const ar = await t.client<{ n: string }[]>`
-      SELECT count(*)::text AS n FROM attribution_record WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
-    expect(Number(ar[0]!.n)).toBe(0)
-    const complete = await t.client<{ n: string }[]>`
-      SELECT count(*)::text AS n FROM v_complete_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
-    expect(Number(complete[0]!.n)).toBe(1)
+    const [uu] = await t.client<{ surface: string; cost: string }[]>`
+      SELECT surface, cost_usd::text AS cost FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
+    expect([uu!.surface, Number(uu!.cost)]).toEqual(['coding-agent', 14])
+    const after = await lane()
+    expect(after.map((r) => [r.provenance, Number(r.cost)])).toEqual([['api-reconciled', 14]])
+    const [total] = await t.client<{ usd: string }[]>`
+      SELECT SUM(cost_usd)::text AS usd FROM v_complete_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
+    expect(Number(total!.usd)).toBe(14)
   })
 
-  it('coding-agent usage NEVER becomes a taggable unaccounted record (display-only lane, D4); copilot-cli reconciles against interactive ONLY', async () => {
+  it('a coding-agent day in a closed month gets no new row, while an open month does', async () => {
+    await t.client`INSERT INTO reporting_snapshot (period_month, closed_at, closed_by, basis, snapshot_version)
+      VALUES ('2026-06-01'::date, now(), ${teammateId}::uuid, 'project-homed', 1)`
+    try {
+      await copApiUsage('14.00', { category: 'copilot_coding_agent' })
+      await reconcileUnaccountedUsage(t.db, WINDOW)
+      const closed = await t.client<{ n: string }[]>`
+        SELECT count(*)::text AS n FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
+      expect(Number(closed[0]!.n)).toBe(0)
+    } finally {
+      await t.client`DELETE FROM reporting_snapshot WHERE period_month = '2026-06-01'::date`
+    }
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const open = await t.client<{ n: string }[]>`
+      SELECT count(*)::text AS n FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-agent'`
+    expect(Number(open[0]!.n)).toBe(1)
+  })
+
+  it('a person who has never signed in gets no agent row, and their agent day is counted once by arm 3', async () => {
+    const [tm] = await t.db.insert(schema.teammate).values({ entraOid: 'oid-cp-never', email: 'cp-never@x.test', regionId, orgUnitId, signedInAt: null }).returning()
+    const never = tm!.id
+    try {
+      await t.db.insert(schema.reconciliationRecord).values({
+        teammateId: never, provider: 'github', enterpriseRef: 'ent-demo', licenseOrg: 'org-demo',
+        periodDate: DAY, category: 'copilot_coding_agent', scope: 'teammate', regionId, orgUnitId,
+        actualQty: '100', actualUnitType: 'ai-credits', actualUsd: '9.00',
+        otelAttributedUsd: '0', deltaUsd: '0', spendClass: 'indicative',
+        indicativeReason: 'copilot-pre-billing', disposition: 'untagged', status: 'proposed',
+      })
+      await reconcileUnaccountedUsage(t.db, { ...WINDOW, teammateId: never })
+      const uu = await t.client<{ n: string }[]>`SELECT count(*)::text AS n FROM unaccounted_usage WHERE teammate_id = ${never}::uuid`
+      expect(Number(uu[0]!.n)).toBe(0)
+      const rows = await t.client<{ provenance: string; cost: string }[]>`
+        SELECT usage_provenance AS provenance, cost_usd::text AS cost FROM v_complete_usage
+        WHERE teammate_id = ${never}::uuid AND tool = 'copilot-agent'`
+      expect(rows.map((r) => [r.provenance, Number(r.cost)])).toEqual([['provider-usage', 9]])
+    } finally {
+      await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${never}::uuid`
+      await t.client`DELETE FROM teammate WHERE id = ${never}::uuid`
+    }
+  })
+
+  it('the coding agent is never OTel-joined: its row keeps its billed amount while copilot-cli reconciles against interactive OTel', async () => {
     await copApiUsage('20.00', { category: 'copilot_interactive' })
     await copApiUsage('14.00', { category: 'copilot_coding_agent' })
     await otelCop('cop-e', '19.00')
     await reconcileUnaccountedUsage(t.db, WINDOW)
-    const rows = await t.client<{ tool: string; cost: string }[]>`
-      SELECT tool, cost_usd::text AS cost FROM unaccounted_usage
+    const rows = await t.client<{ tool: string; surface: string; cost: string }[]>`
+      SELECT tool, surface, cost_usd::text AS cost FROM unaccounted_usage
       WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date ORDER BY tool`
-    expect(rows.map((r) => [r.tool, Number(r.cost)])).toEqual([['copilot-cli', 1]])
+    expect(rows.map((r) => [r.tool, r.surface, Number(r.cost)])).toEqual([
+      ['copilot-agent', 'coding-agent', 14],
+      ['copilot-cli', 'interactive', 1],
+    ])
+  })
+
+  it('splits a Copilot day by surface: interactive is billed less OTel, code review is its whole billed amount, and together they equal the old combined residual', async () => {
+    await copApiUsage('20.00', { category: 'copilot_interactive' })
+    await copApiUsage('7.00', { category: 'copilot_code_review' })
+    await otelCop('cop-split', '5.00')
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const rows = await t.client<{ surface: string; cost: string }[]>`
+      SELECT surface, cost_usd::text AS cost FROM unaccounted_usage
+      WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' ORDER BY surface`
+    expect(rows.map((r) => [r.surface, Number(r.cost)])).toEqual([['code-review', 7], ['interactive', 15]])
+    expect(rows.reduce((a, r) => a + Number(r.cost), 0)).toBeCloseTo(20 + 7 - 5, 6)
+    const reasons = await t.client<{ surface: string; reason: string | null }[]>`
+      SELECT surface, model_gap_reason AS reason FROM unaccounted_usage
+      WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' ORDER BY surface`
+    expect(reasons.map((r) => [r.surface, r.reason])).toEqual([
+      ['code-review', 'awaiting-provider-detail'],
+      ['interactive', 'awaiting-provider-detail'],
+    ])
+  })
+
+  it('when OTel exceeds the interactive bill the interactive row is 0 and code review still keeps its billed amount', async () => {
+    await copApiUsage('20.00', { category: 'copilot_interactive' })
+    await copApiUsage('7.00', { category: 'copilot_code_review' })
+    await otelCop('cop-over', '25.00')
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const rows = await t.client<{ surface: string; cost: string }[]>`
+      SELECT surface, cost_usd::text AS cost FROM unaccounted_usage
+      WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' ORDER BY surface`
+    expect(rows.map((r) => [r.surface, Number(r.cost)])).toEqual([['code-review', 7], ['interactive', 0]])
+  })
+
+  describe('a surface first written beside a day that was decided before the split', () => {
+    let projectId = ''
+    beforeAll(async () => {
+      const [p] = await t.db.insert(schema.project).values({ code: 'P-SPLIT', codeHash: 'p-split', displayName: 'Split Proj', type: 'billable', regionId, costOwningUnitId: orgUnitId }).returning()
+      projectId = p!.id
+    })
+    const preSplit = async (day: string, flag: boolean, project: string | null) => {
+      await t.client`
+        INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source, project_id, project_basis, activity, tagged_at, pre_surface_split, computed_at)
+        VALUES (${teammateId}::uuid, ${regionId}::uuid, ${orgUnitId}::uuid, ${day}::date, 'copilot-cli', 'interactive', 27, 0, 'api-reconciled',
+                ${project}::uuid, ${project ? 'person-tag' : null}, ${project ? 'build' : null}, ${project ? new Date().toISOString() : null}::timestamptz, ${flag}, now())`
+    }
+    const reviewRow = async (day: string) => {
+      const [r] = await t.client<{ project_id: string | null; activity: string | null; basis: string | null; cost: string }[]>`
+        SELECT project_id::text AS project_id, activity, project_basis AS basis, cost_usd::text AS cost FROM unaccounted_usage
+        WHERE teammate_id = ${teammateId}::uuid AND day = ${day}::date AND tool = 'copilot-cli' AND surface = 'code-review'`
+      return r
+    }
+
+    it('inherits the tag once, on insert, from a pre-split interactive row, and never from a row written after the split', async () => {
+      const seed = async (day: string) => {
+        for (const category of ['copilot_interactive', 'copilot_code_review']) {
+          await t.db.insert(schema.reconciliationRecord).values({
+            teammateId, provider: 'github', enterpriseRef: 'ent-demo', licenseOrg: 'org-demo',
+            periodDate: day, category, scope: 'teammate', regionId, orgUnitId,
+            actualQty: '100', actualUnitType: 'ai-credits', actualUsd: category === 'copilot_interactive' ? '20.00' : '7.00',
+            otelAttributedUsd: '0', deltaUsd: '0', spendClass: 'indicative',
+            indicativeReason: 'copilot-pre-billing', disposition: 'untagged', status: 'proposed',
+          })
+        }
+      }
+      await seed('2026-06-21')
+      await seed('2026-06-22')
+      await preSplit('2026-06-21', true, projectId)
+      await preSplit('2026-06-22', false, projectId)
+      await reconcileUnaccountedUsage(t.db, WINDOW)
+      expect(await reviewRow('2026-06-21')).toMatchObject({ project_id: projectId, activity: 'build', basis: 'person-tag', cost: '7.000000' })
+      expect(await reviewRow('2026-06-22')).toMatchObject({ project_id: null, activity: null })
+      await t.client`UPDATE unaccounted_usage SET project_id = NULL, project_basis = NULL, activity = NULL
+        WHERE teammate_id = ${teammateId}::uuid AND day = '2026-06-21'::date AND surface = 'interactive'`
+      await t.client`UPDATE reconciliation_record SET actual_usd = 8.00 WHERE teammate_id = ${teammateId}::uuid AND period_date = '2026-06-21'::date AND category = 'copilot_code_review'`
+      await reconcileUnaccountedUsage(t.db, WINDOW)
+      expect(await reviewRow('2026-06-21')).toMatchObject({ project_id: projectId, cost: '8.000000' })
+    })
+  })
+
+  it('a no-project decision (person-none, nothing else set) on a pre-split day is inherited by the new code-review row', async () => {
+    await copApiUsage('20.00', { category: 'copilot_interactive' })
+    await copApiUsage('7.00', { category: 'copilot_code_review' })
+    await t.client`
+      INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source, project_basis, pre_surface_split, computed_at)
+      VALUES (${teammateId}::uuid, ${regionId}::uuid, ${orgUnitId}::uuid, ${DAY}::date, 'copilot-cli', 'interactive', 20, 0, 'api-reconciled', 'person-none', true, now())`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const [r] = await t.client<{ basis: string | null }[]>`
+      SELECT project_basis AS basis FROM unaccounted_usage
+      WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' AND surface = 'code-review'`
+    expect(r!.basis).toBe('person-none')
+  })
+
+  it('a code-review row whose ledger money disappears is orphaned on its own, an untagged one deleted and a tagged one zeroed, while the interactive row stays', async () => {
+    const [proj] = await t.db.insert(schema.project).values({ code: 'P-ORPHAN-CR', codeHash: 'p-orphan-cr', displayName: 'Orphan CR', type: 'billable', regionId, costOwningUnitId: orgUnitId }).returning()
+    await copApiUsage('20.00', { category: 'copilot_interactive' })
+    await copApiUsage('7.00', { category: 'copilot_code_review' })
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    const surfaces = async () =>
+      (await t.client<{ surface: string; cost: string; project: string | null }[]>`
+        SELECT surface, cost_usd::text AS cost, project_id::text AS project FROM unaccounted_usage
+        WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' ORDER BY surface`)
+    expect((await surfaces()).map((r) => [r.surface, Number(r.cost)])).toEqual([['code-review', 7], ['interactive', 20]])
+    await t.client`UPDATE reconciliation_record SET status = 'rejected' WHERE teammate_id = ${teammateId}::uuid AND category = 'copilot_code_review'`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect((await surfaces()).map((r) => [r.surface, Number(r.cost)])).toEqual([['interactive', 20]])
+
+    await t.client`UPDATE reconciliation_record SET status = 'proposed' WHERE teammate_id = ${teammateId}::uuid AND category = 'copilot_code_review'`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    await t.client`UPDATE unaccounted_usage SET project_id = ${proj!.id}::uuid, project_basis = 'person-tag', tagged_at = now()
+      WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND surface = 'code-review'`
+    await t.client`UPDATE reconciliation_record SET status = 'rejected' WHERE teammate_id = ${teammateId}::uuid AND category = 'copilot_code_review'`
+    await reconcileUnaccountedUsage(t.db, WINDOW)
+    expect((await surfaces()).map((r) => [r.surface, Number(r.cost), r.project])).toEqual([['code-review', 0, proj!.id], ['interactive', 20, null]])
+  })
+
+  it('a retired (superseded) surface zeroes its residual with the decision kept: a tag, and a no-project (person-none) choice alike', async () => {
+    const [proj] = await t.db.insert(schema.project).values({ code: 'P-RETIRED-CR', codeHash: 'p-retired-cr', displayName: 'Retired CR', type: 'billable', regionId, costOwningUnitId: orgUnitId }).returning()
+    const surfaces = async () =>
+      (await t.client<{ surface: string; cost: string; project: string | null; basis: string | null }[]>`
+        SELECT surface, cost_usd::text AS cost, project_id::text AS project, project_basis AS basis FROM unaccounted_usage
+        WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND tool = 'copilot-cli' ORDER BY surface`)
+    for (const decision of ['tag', 'person-none'] as const) {
+      await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ${teammateId}::uuid`
+      await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+      await copApiUsage('20.00', { category: 'copilot_interactive' })
+      await copApiUsage('7.00', { category: 'copilot_code_review' })
+      await reconcileUnaccountedUsage(t.db, WINDOW)
+      if (decision === 'tag') {
+        await t.client`UPDATE unaccounted_usage SET project_id = ${proj!.id}::uuid, project_basis = 'person-tag', tagged_at = now()
+          WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND surface = 'code-review'`
+      } else {
+        await t.client`UPDATE unaccounted_usage SET project_basis = 'person-none'
+          WHERE teammate_id = ${teammateId}::uuid AND day = ${DAY}::date AND surface = 'code-review'`
+      }
+      await t.client`UPDATE reconciliation_record SET status = 'superseded' WHERE teammate_id = ${teammateId}::uuid AND category = 'copilot_code_review'`
+      await reconcileUnaccountedUsage(t.db, WINDOW)
+      const rows = await surfaces()
+      expect(rows.map((r) => [r.surface, Number(r.cost), r.project])).toEqual([
+        ['code-review', 0, decision === 'tag' ? proj!.id : null],
+        ['interactive', 20, null],
+      ])
+      expect(rows[0]!.basis).toBe(decision === 'tag' ? 'person-tag' : 'person-none')
+    }
+  })
+
+  it('the surface view adds back to v_teammate_usage_daily for every GitHub tool and day', async () => {
+    await copApiUsage('20.00', { category: 'copilot_interactive' })
+    await copApiUsage('7.00', { category: 'copilot_code_review' })
+    await copApiUsage('14.00', { category: 'copilot_coding_agent' })
+    await copApiUsage('99.00', { category: 'copilot_interactive', status: 'superseded' })
+    const diff = await t.client<{ tool: string; day: string; surfaces: string; daily: string }[]>`
+      SELECT COALESCE(s.tool, d.tool) AS tool, COALESCE(s.day, d.day)::text AS day, s.usd::text AS surfaces, d.usd::text AS daily
+        FROM (SELECT teammate_id, day, tool, SUM(usage_usd) AS usd FROM v_copilot_surface_daily GROUP BY 1, 2, 3) s
+        FULL JOIN (SELECT teammate_id, day, tool, SUM(usage_usd) AS usd FROM v_teammate_usage_daily WHERE tool IN ('copilot-cli', 'copilot-agent') GROUP BY 1, 2, 3) d
+          ON d.teammate_id = s.teammate_id AND d.day = s.day AND d.tool = s.tool
+       WHERE COALESCE(s.teammate_id, d.teammate_id) = ${teammateId}::uuid
+         AND s.usd IS DISTINCT FROM d.usd`
+    expect(diff).toEqual([])
+    const per = await t.client<{ tool: string; surface: string; usd: string }[]>`
+      SELECT tool, surface, usage_usd::text AS usd FROM v_copilot_surface_daily WHERE teammate_id = ${teammateId}::uuid ORDER BY tool, surface`
+    expect(per.map((r) => [r.tool, r.surface, Number(r.usd)])).toEqual([
+      ['copilot-agent', 'coding-agent', 14],
+      ['copilot-cli', 'code-review', 7],
+      ['copilot-cli', 'interactive', 20],
+    ])
   })
 
   it('coding-agent usage never corroborates interactive OTel (over-emission joins per lane; agent lane is never OTel-joined)', async () => {

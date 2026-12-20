@@ -63,7 +63,15 @@ case "$args" in
   *"deployment group show"*provisioningState*) echo "\${STUB_STATE:-Succeeded}" ;;
   *"deployment group show"*properties.error*) echo '{ "code": "DeploymentFailed" }' ;;
   # STUB_STATE=Failed: main failed in its front-door module, at one route.
-  *"deployment operation group list"*"-n main "*) echo "WARNING: this command is in preview" >&2; printf 'Microsoft.Resources/deployments\tfront-door\tnull\n' ;;
+  # STUB_MAIN_ROWS overrides main's own failed operations.
+  *"deployment operation group list"*"-n main "*)
+    echo "WARNING: this command is in preview" >&2
+    if [ -n "\${STUB_MAIN_ROWS:-}" ]; then printf '%b' "$STUB_MAIN_ROWS"
+    else printf 'Microsoft.Resources/deployments\tfront-door\tnull\n'; fi ;;
+  # STUB_READY: the app's latest ready revision; empty for one that never ran.
+  *"containerapp show"*latestReadyRevisionName*)
+    [ -z "\${STUB_SHOW_FAIL:-}" ] || { echo "az: not found" >&2; exit 1; }
+    echo "\${STUB_READY:-}" ;;
   # STUB_FD_ROWS overrides the front-door module's failed operations.
   *"deployment operation group list"*"-n front-door "*)
     if [ -n "\${STUB_FD_FILE:-}" ]; then cat "$STUB_FD_FILE"
@@ -244,6 +252,66 @@ describe('approve-front-door-private-link.sh', () => {
     const nested = `${ORIGIN}{"error":{"code":"InternalError","details":[{"code":"LinkedInvalidPropertyId","message":"x"}]}}\\n`
     const r = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_FD_ROWS: nested })
     expect(r.code).toBe(1)
+  })
+
+  const APP = 'Microsoft.App/containerApps\\tca-ts\\t'
+  const appRow = (detail: string) =>
+    `${APP}{"status":"Failed","error":{"code":"ContainerAppOperationError","message":"Failed to provision revision for container app 'ca-ts'. ${detail}"}}\\n`
+  const MISSING_IMAGE = appRow('MANIFEST_UNKNOWN: manifest tagged by latest is not found')
+  const FIREWALL = appRow(
+    "Error details: The following field(s) are either invalid or missing. Field 'template.containers.tokenscope.image' is invalid with details: "
+      + "'Invalid value: \\\\\"crtsv32stagingaue.azurecr.io/tokenscope:latest\\\\\": GET https:?scope=repository%3Atokenscope%3Apull&service=crtsv32stagingaue.azurecr.io: "
+      + "DENIED: client with IP '20.43.97.23' is not allowed access. Refer https://aka.ms/acr/firewall to grant access. CorrelationId: cdb898af-2448-4e4f-9acb-d33e4673636d';..",
+  )
+
+  it('exits 3 on a first apply whose only failure is the never-started app finding no image', async () => {
+    const r = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: MISSING_IMAGE })
+    expect(r.code).toBe(3)
+    expect(r.out).toContain('the registry has no image yet (MANIFEST_UNKNOWN)')
+  })
+
+  it("exits 4 on a first apply whose only failure is the registry's firewall refusing the never-started app's image check", async () => {
+    const r = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: FIREWALL })
+    expect(r.code).toBe(4)
+    expect(r.out).toContain("the registry's firewall refused Azure's check of the image")
+    expect(r.out).toContain("client with IP '20.43.97.23' is not allowed access")
+  })
+
+  it('does not retry a firewall refusal for an app that has served before, or beside another failure', async () => {
+    const served = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: FIREWALL, STUB_READY: 'ca-ts--abc123' })
+    expect(served.code).toBe(1)
+    expect(served.out).not.toContain('the same apply can be run again')
+    const other = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: FIREWALL + row('InvalidParameter') })
+    expect(other.code).toBe(1)
+    expect(other.out).not.toContain('the same apply can be run again')
+  })
+
+  it('finds the firewall refusal inside a module, and on a first apply where Front Door filed no request, carries nothing', async () => {
+    const carryFile = join(dir, `carry-none-${Date.now()}.txt`)
+    const r = await run('empty.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_FD_ROWS: FIREWALL, APPROVE_CARRY: carryFile })
+    expect(r.code, r.out).toBe(4)
+    expect(r.puts).toEqual([])
+    expect(await readFile(carryFile, 'utf8').catch(() => '')).toBe('')
+  })
+
+  it('does not take a DENIED without the firewall wording as a first-apply race', async () => {
+    const r = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: appRow('DENIED: requested access to the resource is denied') })
+    expect(r.code).toBe(1)
+    expect(r.out).not.toContain('the same apply can be run again')
+  })
+
+  it('clears a stale carried request on this exit 4 when Front Door filed none', async () => {
+    const carryFile = join(dir, `carry-stale-${Date.now()}.txt`)
+    await writeFile(carryFile, 'pec-afd-old\n')
+    const r = await run('empty.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: FIREWALL, APPROVE_CARRY: carryFile })
+    expect(r.code, r.out).toBe(4)
+    expect(await readFile(carryFile, 'utf8').catch(() => '')).toBe('')
+  })
+
+  it('does not retry when the app cannot be read to tell whether it ever ran', async () => {
+    const r = await run('reapply.tsv', 'empty.tsv', '', { STUB_STATE: 'Failed', STUB_MAIN_ROWS: FIREWALL, STUB_SHOW_FAIL: '1' })
+    expect(r.code).toBe(1)
+    expect(r.out).not.toContain('the same apply can be run again')
   })
 
   it('exits 4 when the deployment succeeded but Front Door still answers 404 after 30 minutes', async () => {

@@ -7,31 +7,25 @@ import UiEyebrow from '../ui/Eyebrow.vue'
 import UiAuxFetchError from '../ui/AuxFetchError.vue'
 import { assignmentWho, peopleCount } from '#shared/usage/assignment-label'
 import { assignmentPeriod, assignmentTools } from '../assignments/assignment-copy'
+import type { EarlyProjectAssignments, ProjectAssignmentLine as Line, ProjectAssignmentsResp as Resp } from './project-assignments'
 
-interface Line {
-  id: string
-  status: string
-  changeOf: string | null
-  pct: number
-  units: string[]
-  namedCount: number
-  coveredCount: number
-  fromDay: string
-  toDay: string | null
-  tools: string[] | null
+const props = defineProps<{ projectId: string; early?: EarlyProjectAssignments | null }>()
+
+// why(perf): the page's server render reads the card by code beside its own read, so a first load needs no read here; a refusal (403, 404) is the answer too, and any other failure is read again here.
+const earlyFor = (id: string) => {
+  const e = props.early
+  if (!e) return null
+  if (e.data) return e.data.projectId === id ? e : null
+  return e.status === 403 || e.status === 404 ? e : null
 }
-interface Resp {
-  lines: Line[]
-  more?: boolean
-  canAssign: boolean
-  runsProject: boolean
-  projectEnded: boolean
-}
-
-const props = defineProps<{ projectId: string }>()
-
+const early = earlyFor(props.projectId)
 const url = computed(() => `/api/v1/projects/${encodeURIComponent(props.projectId)}/assignments`)
-const { data, error, refresh } = useLazyFetch<Resp>(url, { server: false, key: `project-assignments:${props.projectId}` })
+const { data: live, error, refresh } = useLazyFetch<Resp>(url, {
+  server: false,
+  key: `project-assignments:${props.projectId}`,
+  immediate: early === null,
+})
+const data = computed<Resp | null>(() => live.value ?? (error.value ? null : (earlyFor(props.projectId)?.data ?? null)))
 
 const code = computed(() => (error.value as { statusCode?: number } | null)?.statusCode ?? null)
 const failed = computed(() => error.value != null && code.value !== 404 && code.value !== 403)

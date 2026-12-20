@@ -7,6 +7,7 @@ import { warningFromError } from '../../utils/warning-from-error'
 import { formatMonthWords } from '#shared/format/month-words'
 import { useViewerZone } from '../../composables/useViewerZone'
 import ProjectStatement from './ProjectStatement.vue'
+import ProjectRepositories from './ProjectRepositories.vue'
 import { PURSUIT_OUTCOMES, PURSUIT_OUTCOME_LABEL, type PursuitOutcome } from '#shared/schemas/pursuit-outcome'
 
 const { timeZone: viewerZone } = useViewerZone()
@@ -37,6 +38,7 @@ const tabs = computed(() => [
   { key: 'budget', label: 'Budget' },
   { key: 'end-date', label: 'End date' },
   { key: 'members', label: 'Members' },
+  { key: 'repositories', label: 'Repositories' },
   { key: 'statement', label: 'Statement' },
 ])
 
@@ -300,7 +302,7 @@ const who = (r: BudgetRequestRow) => r.requester_display_name ?? r.requester_ema
 </script>
 
 <script lang="ts">
-export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statement'
+export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'repositories' | 'statement'
 </script>
 
 <template>
@@ -354,13 +356,13 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statem
             Add to the budget →
           </NuxtLink>
           <p class="text-[12px] text-carbon-2">
-            To change the total or split it per developer, set a baseline. It is added to the top-ups, it does not replace them:
+            To change the amount a month or split it per developer, set a baseline. It is added to the top-ups, it does not replace them:
           </p>
         </template>
         <p v-else class="text-[12px] text-carbon-2">This project has no budget for the current period. Set one:</p>
         <div class="flex items-end gap-2 flex-wrap">
           <label class="text-[11px] text-carbon-3">
-            Amount (USD)
+            Amount a month (USD)
             <input v-model="budgetAmount" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="manage-budget-amount">
           </label>
           <label class="text-[11px] text-carbon-3">
@@ -555,6 +557,10 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statem
       <p v-if="memberError" class="text-[12px] text-brand-heart mt-2" data-testid="manage-member-error">{{ memberError }}</p>
     </section>
 
+    <section v-show="tab === 'repositories'" aria-label="Repositories" data-testid="manage-repositories">
+      <ProjectRepositories :project-id="projectId" @changed="emit('changed')" />
+    </section>
+
     <section v-show="tab === 'statement'" aria-label="Statement" data-testid="manage-statement">
       <ProjectStatement :code="projectCode" :today-utc="todayUtc" />
     </section>
@@ -576,14 +582,14 @@ export type ManageTab = 'requests' | 'budget' | 'end-date' | 'members' | 'statem
           :data-testid="`manage-request-${r.id}`"
         >
           <div class="text-sm text-carbon">
-            <strong>{{ who(r) }}</strong> asked for <strong>{{ fmtUsd(r.amount_usd) }}</strong> more
+            <strong>{{ who(r) }}</strong> asked for <strong>{{ fmtUsd(r.amount_usd) }} a month</strong> more
             <span class="text-[11px] text-carbon-3">· {{ fmtInstant(r.created_at, viewerZone) }}</span>
           </div>
           <p class="text-[12px] text-carbon-2 mt-1 whitespace-pre-line">“{{ r.reason }}”</p>
           <UiWarning v-if="requestWarning[r.id]" class="mt-2" :data-testid="`manage-request-warning-${r.id}`">{{ requestWarning[r.id] }}</UiWarning>
           <div class="mt-2 flex items-end gap-2 flex-wrap">
             <label class="text-[11px] text-carbon-3">
-              Amount to add (USD)
+              Amount to add a month (USD)
               <input v-model="approveAmount[r.id]" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" @input="requestWarning[r.id] = ''">
             </label>
             <label class="text-[11px] text-carbon-3 grow">

@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm'
-import { pgTable, uuid, text, date, numeric, bigint, timestamp, index, uniqueIndex, primaryKey } from 'drizzle-orm/pg-core'
+import { pgTable, uuid, text, date, numeric, bigint, timestamp, index, uniqueIndex, primaryKey, boolean } from 'drizzle-orm/pg-core'
 import { teammate, region, orgUnit } from './identity'
 import { project } from './projects'
 
@@ -55,9 +55,12 @@ export const unaccountedUsage = pgTable(
     dismissedAt: timestamp('dismissed_at', { withTimezone: true }),
     dismissedCostUsd: numeric('dismissed_cost_usd', { precision: 14, scale: 6 }),
     modelGapReason: text('model_gap_reason'),
+    surface: text('surface').notNull().default('interactive'),
+    surfacesUsed: text('surfaces_used').array(),
+    preSurfaceSplit: boolean('pre_surface_split').notNull().default(false),
   },
   (t) => [
-    uniqueIndex('unaccounted_usage_teammate_day_tool_unique').on(t.teammateId, t.day, t.tool),
+    uniqueIndex('unaccounted_usage_teammate_day_tool_surface_unique').on(t.teammateId, t.day, t.tool, t.surface),
     index('unaccounted_usage_teammate_day_idx').on(t.teammateId, t.day),
   ],
 )

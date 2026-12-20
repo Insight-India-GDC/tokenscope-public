@@ -184,9 +184,12 @@ let projectPayload: Ref<Payload> | null = null
 let reportMonth: Ref<string | null> | null = null
 let reportPatch: ReturnType<typeof vi.fn> | null = null
 
-type FetchOverrides = Record<string, { data: unknown; error: unknown; refresh?: () => unknown }>
+let fetchCalls: { url: string; opts: Record<string, unknown> }[] = []
+let extraStubs: Record<string, unknown> = {}
 
-async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '') {
+type FetchOverrides =Record<string, { data: unknown; error: unknown; refresh?: () => unknown }>
+
+async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '', lens: 'usage' | 'chargeback' = 'usage') {
   projectPayload = null
   reportPatch = null
   reportMonth = null
@@ -205,10 +208,13 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
     to: ref<string | null>(null),
     patch: (reportPatch ??= vi.fn()),
   }))
-  vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>('usage'))
-  vi.stubGlobal('useFetch', (url: MaybeRefOrGetter<string>) => {
+  vi.stubGlobal('usePersonalLens', () => ref<'usage' | 'chargeback'>(lens))
+  fetchCalls = []
+  vi.stubGlobal('useFetch', (url: MaybeRefOrGetter<string>, opts: Record<string, unknown> = {}) => {
     const u = toValue(url)
-    const hit = Object.entries(overrides).find(([suffix]) => u.endsWith(suffix))?.[1]
+    fetchCalls.push({ url: u, opts })
+    const keyed = typeof opts.key === 'string' ? overrides[`key:${opts.key.split(':')[0]}`] : undefined
+    const hit = keyed ?? Object.entries(overrides).find(([suffix]) => u.endsWith(suffix))?.[1]
     return hit
       ? { data: ref(hit.data), pending: ref(false), error: ref(hit.error), refresh: hit.refresh ?? vi.fn() }
       : { data: (projectPayload ??= ref(data)), pending: ref(false), error: ref(null) }
@@ -219,7 +225,7 @@ async function mountPage(data: Payload, overrides: FetchOverrides = {}, hash = '
   })
   const w = mount(Parent, {
     global: {
-      stubs: STUBS,
+      stubs: { ...STUBS, ...extraStubs },
       components: { UsageWindowToggle },
       mocks: { fmtUsd, fmtPct, fmtTokens, fmtTimeAgo },
     },
@@ -699,8 +705,58 @@ describe('/projects/[code] — header actions (#477)', () => {
   })
 })
 
-describe('/projects/[code] — the outlook is read in the browser only (issue 984)', () => {
-  it.each([false, true])('the server render (import.meta.client unset under vitest) starts no outlook read (ended: %s), so its HTML and payload both say loading', async (ended) => {
+describe('/projects/[code] — the server render reads the member outlook in setup, beside the project read', () => {
+  const earlyCall = () => fetchCalls.find((c) => String(c.opts.key ?? '').startsWith('project-outlook-early:'))
+  const sample = { sentence: 'On track to land at $900 of $1,000.', agents_linked: 0 }
+
+  const outlookStub = { ProjectOutlook: { name: 'ProjectOutlook', props: ['outlook', 'state'], template: '<div data-testid="outlook-stub" />' } }
+  const withEarly = (refresh = vi.fn()) => ({
+    'key:project-outlook-early': { data: sample, error: null },
+    '/outlook': { data: null, error: null, refresh },
+  })
+
+  it('starts it before the project read is awaited, with the page window, keyed by project, and the page shows that outlook', async () => {
+    const outlookRefresh = vi.fn()
+    extraStubs = outlookStub
+    const w = await mountPage(payload(), withEarly(outlookRefresh))
+    extraStubs = {}
+    const early = earlyCall()
+    expect(early?.url).toBe('/api/v1/me/projects/ACME-1/outlook')
+    expect(early?.opts).toMatchObject({ key: 'project-outlook-early:ACME-1', immediate: true, lazy: true, watch: false })
+    expect(fetchCalls.indexOf(early!)).toBeLessThan(fetchCalls.findIndex((c) => c.url === '/api/v1/me/projects/ACME-1'))
+    const card = w.findComponent({ name: 'ProjectOutlook' })
+    expect(card.props('state')).toBe('ready')
+    expect(card.props('outlook')).toMatchObject({ sentence: sample.sentence })
+    expect(outlookRefresh).not.toHaveBeenCalled()
+  })
+
+  it('shows loading, not the server outlook, once the reader picks another month', async () => {
+    extraStubs = outlookStub
+    const w = await mountPage(payload(), withEarly())
+    extraStubs = {}
+    reportMonth!.value = '2026-07'
+    await flushPromises()
+    expect(w.findComponent({ name: 'ProjectOutlook' }).props('state')).toBe('loading')
+  })
+
+  it('starts no agent read on the server when the server outlook links agents', async () => {
+    const agentsRefresh = vi.fn()
+    extraStubs = outlookStub
+    await mountPage(payload(), {
+      'key:project-outlook-early': { data: { ...sample, agents_linked: 2 }, error: null },
+      '/outlook': { data: null, error: null },
+      '/agents': { data: null, error: null, refresh: agentsRefresh },
+    })
+    extraStubs = {}
+    expect(agentsRefresh).not.toHaveBeenCalled()
+  })
+
+  it('does not start it on the chargeback lens, whose outlook comes from the reports route', async () => {
+    await mountPage(payload(), { '/outlook': { data: null, error: null } }, '', 'chargeback')
+    expect(earlyCall()?.opts.immediate).toBe(false)
+  })
+
+  it.each([false, true])('the server render (import.meta.client unset under vitest) starts no browser outlook read (ended: %s)', async (ended) => {
     const outlookRefresh = vi.fn()
     const base = payload()
     const w = await mountPage(
@@ -715,6 +771,51 @@ describe('/projects/[code] — the outlook is read in the browser only (issue 98
     }
     expect(w.find('[data-testid="outlook-loading"]').exists()).toBe(true)
     expect(outlookRefresh).not.toHaveBeenCalled()
+  })
+})
+
+describe('/projects/[code] — the server render reads the assignments card in setup, beside the project read', () => {
+  const PROJECT_ID = '9a1e0000-0000-4000-8000-000000000001'
+  const earlyCall = () => fetchCalls.find((c) => String(c.opts.key ?? '').startsWith('project-assignments-early:'))
+  const cardStub = { ProjectAssignmentsCard: { name: 'ProjectAssignmentsCard', props: ['projectId', 'early'], template: '<div data-testid="assignments-stub" />' } }
+  const sample = { projectId: PROJECT_ID, lines: [], canAssign: true, runsProject: true, projectEnded: false }
+
+  async function mountWith(early: { data: unknown; error: unknown }) {
+    extraStubs = cardStub
+    const w = await mountPage(payload(), { 'key:project-assignments-early': early })
+    extraStubs = {}
+    return w
+  }
+
+  it('starts it by code before the project read is awaited, and hands its answer to the card', async () => {
+    const w = await mountWith({ data: sample, error: null })
+    const early = earlyCall()
+    expect(early?.url).toBe('/api/v1/me/projects/ACME-1/assignments')
+    expect(early?.opts).toMatchObject({ key: 'project-assignments-early:ACME-1', immediate: true, lazy: true, watch: false })
+    expect(fetchCalls.indexOf(early!)).toBeLessThan(fetchCalls.findIndex((c) => c.url === '/api/v1/me/projects/ACME-1'))
+    expect(w.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toEqual({ data: sample, status: null })
+  })
+
+  it("hands the card the server render's refusal, and nothing for a read that never answered", async () => {
+    const refused = await mountWith({ data: null, error: { statusCode: 403 } })
+    expect(refused.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toEqual({ data: null, status: 403 })
+    const none = await mountWith({ data: null, error: null })
+    expect(none.findComponent({ name: 'ProjectAssignmentsCard' }).props('early')).toBeNull()
+  })
+
+  it('does not start it on the chargeback lens, which shows no assignments card', async () => {
+    await mountPage(payload(), { 'key:project-assignments-early': { data: null, error: null } }, '', 'chargeback')
+    expect(earlyCall()?.opts.immediate).toBe(false)
+  })
+
+  it('a card shown after the lens moves to usage gets no early answer, so it reads in the browser', async () => {
+    extraStubs = cardStub
+    const w = await mountPage(payload(), { 'key:project-assignments-early': { data: null, error: null } }, '', 'chargeback')
+    extraStubs = {}
+    expect(earlyCall()?.opts.immediate).toBe(false)
+    const card = w.findComponent({ name: 'ProjectAssignmentsCard' })
+    expect(card.exists()).toBe(true)
+    expect(card.props('early')).toBeNull()
   })
 })
 

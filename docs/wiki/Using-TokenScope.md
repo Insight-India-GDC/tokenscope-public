@@ -92,6 +92,34 @@ A row in your list of usage to tag can carry a suggestion: a project name with a
 
 Nothing is tagged until you click. Hover the suggestion to read why ("8 of your 9 sessions tagged in the last 30 days on this device went to this project"). Accept tags that one row. "Accept these" at the top tags the suggested rows listed (up to the 100 the list shows per kind) and nothing else, one project at a time, and tells you how many went to each project. A wrong tag is changed the way any tag is.
 
+### My work is placed and labelled without me tagging it
+
+Unless your organisation switched it off, the plugin labels your work as you go, and TokenScope places it in a project when one of the sources below names it. Nothing is guessed: work that matches no rule stays unlabelled, and you can tag it as before.
+
+**The label** (an activity, sometimes a use case) comes from fixed rules on your machine. They look at your branch name, your commit subjects, the commands you run and the paths of the files you edit:
+
+- Edits in the repository, commits and builds are Development.
+- A test run is Testing, except inside a session that has only read so far, where it is part of the review. A deploy or a publish is Release.
+- Comments, ready and merge on a pull request, and replies to review threads, are Coordination.
+- Reading CI logs or service logs, and health checks, are Support and operations.
+- Fixing after a review or a failed check is Rework.
+- A session that only read and searched is Review from its start, decided when it ends.
+- Reading files keeps the label you are in. Any other command that matches nothing ends it: the work after it stays unlabelled until something matches again.
+
+Your organisation's own rules (Admin, Settings, Classification) are used before these. The plugin never sends code, prompts, command text, file paths or the repository's address. It sends the label, the work item from the branch (such as `web-app#42`) and a one-way hash of the repository's remote address.
+
+**The project** comes from the first of these that answers:
+
+1. your own tag, "Not on a project" included;
+2. the repository's committed `.tokenscope` file;
+3. your organisation's binding of the repository to a project (you must be a member of that project);
+4. the project your tool was launched for (`TOKENSCOPE_PROJECT`);
+5. for Copilot days nothing else placed, your default Copilot project (set on Account; Home offers it).
+
+Anything still unplaced waits on Home, grouped by repository. A member of a project can bind a repository to it from there, which places their waiting sessions from it and the work of every member after it.
+
+Your tag wins over everything after it in that list. You can turn labelling off for yourself in your tool's status command. Your sessions are then still placed by a binding your organisation made.
+
 ### I tag a session from my AI tool
 
 Ask your AI tool to tag the session. If your tool supports forms (Claude Code
@@ -140,13 +168,15 @@ The team table has a "vs last month" column (sortable). It compares the same num
 
 Members of a running project see "Use in a repo", the steps that tag a repo to the project. "Request more budget" opens with the overshoot rounded up to the next $50 and a sentence with the figures, when the outlook forecasts one. A project with a Microsoft 365 Copilot month that has no monthly price shows no budget status or forecast, and says why.
 
+When agents or people mark their work with a work item (for example `app#1566`), the project page shows "Cost per work item" for the period. It appears only when some of the period's spend was placed on a work item; otherwise the page is as it was. The tiles are the delivered work items, the median cost per delivered item, the rework share, the completion rate (work items that started in the period and were delivered, with the spend on the ones that were not) and the Claude / Copilot split. Each row is one work item with a bar by kind of work in the same colours as the Activity mix strip, its cost, its rework share (in the warning colour above 20%) and whether it was delivered. A work item counts as delivered once it has Release spend, a Release stretch, or a call that marked it delivered. "Not tied to a work item" is the project's total for the period less the items above it, including Copilot usage that arrives only as daily totals. Open a row to see the item's spend by kind of work and use case, by harness and by model, and week by week (UTC weeks; the week still filling is dashed and today is left out). "By use case" shows each kind of work and use case with its cost, the number of work items and the model tiers it ran on, and marks a frontier share above half so routine work on frontier models stands out. Spend whose work item or kind of work came from detection or the assistant is inferred, and the footnote gives its share. The list shows the 50 costliest work items and says how many more there are; the tiles count them all.
+
 On a running project, Manage has a Statement tab. Pick a From and To day (UTC) and you get the same statement as the close-out for those dates, with Print and Export CSV. Only settled days count: today is still filling, so it is left out and the page says so.
 
 With Last month selected, the budget outlook at the top answers for that month too: how much of that month's budget was used, with no forecast. With a custom range it keeps the live frame (this month, or the project's life once it has an end date) and says which, for example "This answers for December 2026, not for the range chosen above." The active people and untagged tiles compare the same first settled days of each month as spend does.
 
 When you create a project or ask for one, a hint under the budget says what similar ended projects spent a month, for example "about $1,200 a month (4 projects, $800 to $1,900)", with Use this. It appears only when at least 3 ended projects of the same type and region ran for 28 days or more, and it never fills the field for you.
 
-An ended project opens on a close-out: type, WBS, dates, spend against budget over its life, people and sessions, usage on no project inside its dates, and the split by kind of work, model and member. Print gives the close-out alone (a long member list runs onto more pages); Export CSV gives the same rows. Sessions are the Claude Code and Copilot sessions tagged to the project, and "usage on no project" counts those sessions only, not provider-reported days or Microsoft 365.
+An ended project opens on a close-out: type, WBS, dates, spend against budget over its life, people and sessions, usage on no project inside its dates, and the split by kind of work, model and member. Print gives the close-out alone (a long member list runs onto more pages); Export CSV gives the same rows. Sessions are the sessions of every tool tagged to the project, and "usage on no project" counts session-level usage only, not provider-reported days or Microsoft 365.
 
 ### The Business Unit page: "Who stands behind the spend?"
 
@@ -178,11 +208,19 @@ Pick any day on My usage's Daily spend chart (the 30 and 90 day windows, the tot
 
 ### My usage: insights and "I'm trying this"
 
-My usage shows up to three patterns from your own last 28 days, each with what it is likely costing you a month and a link to the playbook lever that helps. "I'm trying this" moves an insight into "What you're trying", which shows the UTC day you started and how many settled days have passed. After 14 settled days it compares the habit since you started (the start day counts, and at most the first 28 days) with the 14 days before (for example, the share of your spend on frontier models) and says whether it is working, with the saving so far where the habit has a price. "Stop trying" ends it; Dismiss hides an insight for the month and ends any trial of it. Only you see your insights and trials, here and through the `my_usage` assistant tool.
+My usage shows up to three patterns from your own last 28 days, each with what it is likely costing you a month and a link to the playbook lever that helps. "I'm trying this" moves an insight into "What you're trying", which shows the UTC day you started and how many settled days have passed. After 14 settled days it compares the habit since you started (the start day counts, and at most the first 28 days) with the 14 days before (for example, the share of your spend on frontier models) and says whether it is working, with the saving so far where the habit has a price. "Stop trying" ends it; Dismiss hides an insight for the month and ends any trial of it. Only you see your trials. Your insights are yours too, unless your organisation turns on named people for FinOps: then people with the FinOps role can see your practice insights, each time they open them is recorded, and My usage says so above the insights.
 
 The playbook lists its nine levers with the ones worth most in your own usage first, each with the same monthly figure as its insight on My usage. Levers your usage does not point to keep their usual order after them.
 
 On Home, "Connect another device" under your tools opens the setup steps for another machine or tool.
+
+### My usage: "Campaigns you're part of"
+
+When your organisation's FinOps team runs a campaign that includes you (for example, "use Sonnet by default for routine work" for your Business Unit), My usage shows it under "What you're trying": what it asks, the measure and its target, your group's figure before the start and the latest one, and the next checkpoint. The figures are for the whole group, never for you alone, and nobody is named. A group of fewer than 5 people gets no group figures, and the card says so; before the first night's result it says the figures are still to come. A campaign shows from the day it is created to 30 days after its decision date, and disappears when it is archived.
+
+### FinOps: campaigns
+
+People with the FinOps role, and Admins, can run a campaign under FinOps, Campaigns: ask one group (the whole organisation, a region, a Business Unit, a project's members or a manager's reporting line) to change one practice, then see whether it moved. A campaign compares the group's last 14 settled UTC days at day 30, 60 and 90 with the 8 weeks before the start, and shows the rest of the organisation beside it for reference. Day 30 is marked early, because early results often fade. Each checkpoint says how many people who had the matching finding changed (a count, never names) and estimates the dollars avoided a month; the estimate is not proof of cause. A guardrail shows whether work held up: active developers and merged pull requests, or "not given by GitHub's daily report here" where GitHub does not report them. It says "Work did not fall" while both stay within 5% of the baseline, and "Too small to judge" when the 8 weeks before had fewer than 5 active developers or fewer than 20 merged pull requests. A manager's reporting line is named after the manager only when an Admin has turned on named people for FinOps; otherwise it reads "A reporting line" and the form offers none. Membership is today's: people who moved are counted where they are now, before and after. Notes on the chart record anything else that changed, such as a price change. Once a campaign starts, what it measures, for whom and when are locked; its name, what it asks and its owner can still change. Campaigns are archived, never deleted. "Copy summary" copies the result as plain text, and "Export report (PDF)" opens your browser's print dialog, where you can save it as a PDF.
 
 ## Alerts
 

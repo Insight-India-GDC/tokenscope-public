@@ -102,6 +102,12 @@ export function isSafeProjectCode(code) {
   return typeof code === 'string' && SAFE_PROJECT_CODE.test(code)
 }
 
+// why(security): the launch claims a project by its code; only the code's hash is sent, the same hash a committed .tokenscope file yields, and a value that is not a plausible project code is ignored.
+export function launchCodeHashOf(value) {
+  const code = typeof value === 'string' ? value.trim() : ''
+  return code && isSafeProjectCode(code) ? computeCodeHash(code) : null
+}
+
 export function resolveRepoProjectCode({ arg, cwd }) {
   if (arg && arg.trim()) {
     return { code: arg.trim(), source: 'arg', tokenscopePath: null }

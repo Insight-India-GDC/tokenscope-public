@@ -15,11 +15,18 @@ const INST_REG = '66666666-6666-6666-6666-666666666666'
 const INST_APAC = '67676767-6767-6767-6767-676767676767'
 const INST_EMEA = '68686868-6868-6868-6868-686868686868'
 const INST_SLICE = '69696969-6969-4969-8969-696969696969'
+const OU_BU = '24242424-2424-4424-8424-242424242424'
+const OU_BU_TEAM = '25252525-2525-4525-8525-252525252525'
+const OU_BU_OTHER = '26262626-2626-4626-8626-262626262626'
+const INST_BU = '6a6a6a6a-6a6a-4a6a-8a6a-6a6a6a6a6a6a'
+const INST_BU_OTHER = '6b6b6b6b-6b6b-4b6b-8b6b-6b6b6b6b6b6b'
+const INST_CODEX = '9a1e0000-0000-4000-8000-000000000011'
+const CODEX_CARD = '9a1e0000-0000-4000-8000-000000000012'
 
 const GLOBAL_CARD = '90000000-0000-4000-8000-000000000001'
 const APAC_OLD = 'a0000000-0000-4000-8000-000000000001'
 const APAC_CUR = 'a0000000-0000-4000-8000-000000000002'
-const APAC_COU = 'a0000000-0000-4000-8000-000000000003' // CoU-scoped, must never be selected: TODO(#806)
+const APAC_COU = 'a0000000-0000-4000-8000-000000000003' // the Business Unit OU_BU's card
 
 class StubReader {
   constructor(public readonly map: Map<string, UsageRecord[]>) {}
@@ -54,6 +61,10 @@ beforeAll(async () => {
     INSERT INTO org_unit (id, region_id, path, code, display_name, unit_type) VALUES
       ('${OU_APAC}','${APAC}','apac.services'::ltree,'apac-svcs','APAC Services','bu'),
       ('${OU_EMEA}','${EMEA}','emea.services'::ltree,'emea-svcs','EMEA Services','bu');
+    INSERT INTO org_unit (id, region_id, path, code, display_name, unit_type, is_cost_owning_unit) VALUES
+      ('${OU_BU}','${APAC}','apac.delivery'::ltree,'apac-delivery','APAC Delivery','bu',true),
+      ('${OU_BU_TEAM}','${APAC}','apac.delivery.team'::ltree,'apac-delivery-team','Delivery team','team',false),
+      ('${OU_BU_OTHER}','${APAC}','apac.advisory'::ltree,'apac-advisory','APAC Advisory','bu',true);
     INSERT INTO teammate (id, entra_oid, email, region_id, org_unit_id)
       VALUES ('${TEAM}','oid','dev@i.com','${APAC}','${OU_APAC}');
     INSERT INTO instance_attestation
@@ -68,13 +79,58 @@ beforeAll(async () => {
       ('${INST_EMEA}','oid','dev@i.com','${TEAM}',NULL,NULL,'claude-code','hEmea',
        '2026-05-01T09:00:00Z','2026-09-01T11:00:00Z','${EMEA}','${OU_EMEA}',NULL,'unassigned'),
       ('${INST_SLICE}','oid','dev@i.com','${TEAM}',NULL,NULL,'claude-code','hSlice',
-       '2026-05-01T09:00:00Z','2026-09-01T11:00:00Z','${APAC}','${OU_APAC}',NULL,'unassigned');
+       '2026-05-01T09:00:00Z','2026-09-01T11:00:00Z','${APAC}','${OU_APAC}',NULL,'unassigned'),
+      ('${INST_BU}','oid','dev@i.com','${TEAM}',NULL,NULL,'claude-code','hBu',
+       '2026-05-01T09:00:00Z',NULL,'${APAC}','${OU_BU_TEAM}',NULL,'unassigned'),
+      ('${INST_BU_OTHER}','oid','dev@i.com','${TEAM}',NULL,NULL,'claude-code','hBuOther',
+       '2026-05-01T09:00:00Z','2026-09-01T11:00:00Z','${APAC}','${OU_BU_OTHER}',NULL,'unassigned');
   `)
 }, 120_000)
 
 afterAll(async () => {
   await stopTestDb(t)
 }, 30_000)
+
+it('attributes Codex tokens with estimated local prices and preserves usage when an entire request cannot be priced', async () => {
+  await t.client`
+    INSERT INTO instance_attestation
+      (instance_id, principal_oid, teammate_id, tool, ts_start, ts_actual_end, region_id, org_unit_id, attestation_state)
+    VALUES (${INST_CODEX}::uuid, 'oid', ${TEAM}::uuid, 'codex', '2026-05-10T09:00:00Z',
+            '2026-05-10T11:00:00Z', ${APAC}::uuid, ${OU_APAC}::uuid, 'unassigned')`
+  await t.client`
+    INSERT INTO rate_card (id, scope_key, effective, basis, provenance, version)
+    VALUES (${CODEX_CARD}::uuid, 'openai:codex', tstzrange('2026-05-01T00:00:00Z', '2026-06-01T00:00:00Z'),
+            'list', '{}'::jsonb, 1)`
+  await t.client`
+    INSERT INTO rate_line (rate_card_id, unit, unit_qty, unit_cost_usd, model)
+    VALUES (${CODEX_CARD}::uuid, 'input', 1000000, 4, 'codex-test')`
+  const priced = '2026-05-10T10:00:00Z'
+  const partial = '2026-05-10T10:01:00Z'
+
+  const result = await runReadJoiner(
+    t.db,
+    reader(INST_CODEX, [
+      { tokens: 500_000, tokenType: 'input', model: 'codex-test', tsEvent: priced, lawCostUsd: 99 },
+      { tokens: 500_000, tokenType: 'input', model: 'codex-test', tsEvent: partial },
+      { tokens: 25_000, tokenType: 'output', model: 'codex-test', tsEvent: partial },
+    ]),
+    { sessionIds: [INST_CODEX] },
+  )
+  const rows = await t.client<
+    { tokens: string; cost: string; card: string | null; lane: string; basis: string; availability: string | null }[]
+  >`
+    SELECT tokens::text, cost_usd::text AS cost, rate_card_id::text AS card,
+           billing_lane AS lane, cost_basis AS basis, metadata->>'cost_availability' AS availability
+    FROM attribution_record WHERE instance_id = ${INST_CODEX}::uuid
+    ORDER BY ts_event, token_type`
+
+  expect(result.attributionRowsWritten).toBe(3)
+  expect(rows).toEqual([
+    { tokens: '500000', cost: '2.000000', card: CODEX_CARD, lane: 'unknown', basis: 'telemetry-only', availability: null },
+    { tokens: '500000', cost: '0.000000', card: null, lane: 'unknown', basis: 'telemetry-only', availability: 'rate-unavailable' },
+    { tokens: '25000', cost: '0.000000', card: null, lane: 'unknown', basis: 'telemetry-only', availability: 'rate-unavailable' },
+  ])
+})
 
 describe('regression — only the seeded global card (mig 0004)', () => {
   it('costing output is unchanged: exact pre-0050 numbers, pinned card id + version', async () => {
@@ -146,7 +202,6 @@ describe('regression — only the seeded global card (mig 0004)', () => {
 
 describe('scope + temporal — region cards alongside the global card (mig 0050)', () => {
   beforeAll(async () => {
-    // implemented (resolveRateCard excludes cou_id IS NOT NULL). TODO(#806)
     await t.client.unsafe(`
       INSERT INTO rate_card (id, scope_key, effective, basis, provenance, version, region_id, cou_id) VALUES
         ('${APAC_OLD}','anthropic:claude-code','[2026-01-01, 2026-06-01)'::tstzrange,'list',
@@ -154,14 +209,14 @@ describe('scope + temporal — region cards alongside the global card (mig 0050)
         ('${APAC_CUR}','anthropic:claude-code','[2026-06-01, 2026-07-01)'::tstzrange,'list',
          '{"source":"test"}'::jsonb, 1, '${APAC}', NULL),
         ('${APAC_COU}','anthropic:claude-code','[2026-06-01, 2026-07-01)'::tstzrange,'list',
-         '{"source":"test"}'::jsonb, 99, '${APAC}', '${OU_APAC}');
+         '{"source":"test"}'::jsonb, 1, '${APAC}', '${OU_BU}');
       INSERT INTO rate_line (rate_card_id, unit, unit_qty, unit_cost_usd, model, notes) VALUES
         ('${APAC_OLD}', 'input', 1000000, 10.00, NULL, 'APAC old period'),
         ('${APAC_CUR}', 'input', 1000000, 20.00, NULL, 'APAC current period'),
         -- Second unit on the current APAC card so the SLICE ratio it implies
         -- (1:3) is distinguishable from the global card's (1:5).
         ('${APAC_CUR}', 'output', 1000000, 60.00, NULL, 'APAC current period'),
-        ('${APAC_COU}', 'input', 1000000, 50.00, NULL, 'CoU-scoped — must not be selected yet');
+        ('${APAC_COU}', 'input', 1000000, 50.00, NULL, 'Business Unit card');
     `)
   }, 30_000)
 
@@ -181,7 +236,6 @@ describe('scope + temporal — region cards alongside the global card (mig 0050)
   })
 
   it('temporal: the CURRENT period\'s card wins even though its version is LOWER (effective beats version)', async () => {
-    // ts) is EXCLUDED: the cou tier is not built in resolveRateCard. TODO(#806)
     const res = await runReadJoiner(
       t.db,
       reader(INST_APAC, [
@@ -269,6 +323,87 @@ describe('scope + temporal — region cards alongside the global card (mig 0050)
       SELECT SUM(cost_usd)::text AS total FROM attribution_record
       WHERE instance_id = ${INST_SLICE}::uuid AND source_run_id = 'req_apac_slice'`
     expect(total!.total).toBe('0.120000')
+  })
+
+  it('Business Unit: outside its card\'s period the unit\'s sessions use the region\'s card in force', async () => {
+    await runReadJoiner(
+      t.db,
+      reader(INST_BU, [
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-05-20T10:00:00Z' },
+      ]),
+      { sessionIds: [INST_BU] },
+    )
+    const row = await cardOf(INST_BU, '2026-05-20T10:00:00Z')
+    expect(row.rate_card_id).toBe(APAC_OLD)
+    expect(row.cost_usd).toBe('10.000000')
+  })
+
+  it('Business Unit: a session under the unit uses its card over the region card, though its version is not higher', async () => {
+    const res = await runReadJoiner(
+      t.db,
+      reader(INST_BU, [
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-06-05T10:00:00Z' },
+      ]),
+      { sessionIds: [INST_BU] },
+    )
+    expect(res.attributionRowsWritten).toBe(1)
+    const row = await cardOf(INST_BU, '2026-06-05T10:00:00Z')
+    expect(row.rate_card_id).toBe(APAC_COU)
+    expect(row.cost_usd).toBe('50.000000')
+  })
+
+  it('Business Unit: a token type its card leaves out is priced by the region card, never dropped', async () => {
+    const res = await runReadJoiner(
+      t.db,
+      reader(INST_BU, [
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-06-05T11:00:00Z', sourceRunId: 'req_bu_gap' },
+        { tokens: 1_000_000, tokenType: 'output', model: 'claude-sonnet-4-7', tsEvent: '2026-06-05T11:00:00Z', sourceRunId: 'req_bu_gap' },
+      ]),
+      { sessionIds: [INST_BU] },
+    )
+    expect(res.spansSkippedNoRateCard).toBe(0)
+    expect(res.attributionRowsWritten).toBe(2)
+    const rows = await t.client<{ token_type: string; cost_usd: string; rate_card_id: string | null; cost_basis: string }[]>`
+      SELECT token_type, cost_usd::text AS cost_usd, rate_card_id::text AS rate_card_id, cost_basis
+        FROM attribution_record
+       WHERE instance_id = ${INST_BU}::uuid AND source_run_id = 'req_bu_gap'
+       ORDER BY token_type`
+    expect(rows.map((r) => [r.token_type, r.cost_usd, r.rate_card_id])).toEqual([
+      ['input', '50.000000', APAC_COU],
+      ['output', '60.000000', APAC_CUR],
+    ])
+  })
+
+  it('Business Unit: a session in another unit of the region uses the region card', async () => {
+    await runReadJoiner(
+      t.db,
+      reader(INST_BU_OTHER, [
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-06-05T10:00:00Z' },
+      ]),
+      { sessionIds: [INST_BU_OTHER] },
+    )
+    const row = await cardOf(INST_BU_OTHER, '2026-06-05T10:00:00Z')
+    expect(row.rate_card_id).toBe(APAC_CUR)
+    expect(row.cost_usd).toBe('20.000000')
+  })
+
+  it('Business Unit: a move re-prices only usage read after it; written rows keep the card they were priced with', async () => {
+    const { rehomeLiveDevicesOf } = await import('../../../server/utils/device-lifecycle')
+    await rehomeLiveDevicesOf(t.db as never, TEAM, { regionId: APAC, orgUnitId: OU_BU_OTHER })
+    await runReadJoiner(
+      t.db,
+      reader(INST_BU, [
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-06-05T10:00:00Z' },
+        { tokens: 1_000_000, tokenType: 'input', model: 'claude-sonnet-4-7', tsEvent: '2026-06-06T10:00:00Z' },
+      ]),
+      { sessionIds: [INST_BU] },
+    )
+    const before = await cardOf(INST_BU, '2026-06-05T10:00:00Z')
+    expect(before.rate_card_id).toBe(APAC_COU)
+    expect(before.cost_usd).toBe('50.000000')
+    const after = await cardOf(INST_BU, '2026-06-06T10:00:00Z')
+    expect(after.rate_card_id).toBe(APAC_CUR)
+    expect(after.cost_usd).toBe('20.000000')
   })
 
   it('CHECK: a CoU-scoped card without a region is rejected (strict scope ladder)', async () => {

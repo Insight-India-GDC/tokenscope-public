@@ -364,6 +364,23 @@ describe('GET /reports/region/drivers (region=all) — sum-back = headline (ever
     expect(d.rows.some((r) => r.label === UNATTRIBUTED_MODEL_LABEL)).toBe(false)
   })
 
+  it('before the rollup refreshes, the model axis still totals what the other axes total', async () => {
+    const [{ inst }] = await t.client<{ inst: string }[]>`SELECT instance_id::text AS inst FROM attribution_record WHERE teammate_id = ${alice}::uuid LIMIT 1`
+    await t.client`INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, project_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+      VALUES (${inst}::uuid, ${alice}::uuid, ${regionA}::uuid, ${unitA}::uuid, NULL::uuid, 'claude-code', 'claude-sonnet-4-6', 'input', 1000, 7, 'tier-1', 'estimated', '2026-07-03T00:00:00Z'::timestamptz, 'conv-unrolled-up')`
+    try {
+      const totals: Record<string, number> = {}
+      for (const axis of ['practice', 'model', 'project'] as const) {
+        totals[axis] = ((await acrossDriversHandler(evAll(gfo(), `month=2026-07&axis=${axis}`))) as unknown as DriversResp).headlineUsd
+      }
+      expect(totals.model).toBe(totals.practice)
+      expect(totals.model).toBe(totals.project)
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE claude_session_id = 'conv-unrolled-up'`
+    }
+  })
+
   it('the project axis re-cuts the SAME total into the tagged project + an UNTAGGED bucket', async () => {
     const d = (await acrossDriversHandler(evAll(gfo(), 'month=2026-07&axis=project'))) as unknown as DriversResp
     expect(d.rows.find((r) => r.label === 'Project X')!.usd).toBe(20)

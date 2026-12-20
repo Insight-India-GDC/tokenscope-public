@@ -94,12 +94,12 @@ onBeforeUnmount(() => cleanup?.())
         <UiCard>
           <UiEyebrow>Sessions</UiEyebrow>
           <p class="text-[22px] font-extrabold text-carbon tabular-nums" data-testid="close-out-sessions">{{ data.people.sessions.toLocaleString('en-US') }}</p>
-          <p class="text-[12px] text-carbon-3">Claude Code and Copilot sessions tagged to this project · {{ fmtTokens(data.spend.tokens) }} tokens</p>
+          <p class="text-[12px] text-carbon-3">Sessions tagged to this project, all tools · {{ fmtTokens(data.spend.tokens) }} tokens</p>
         </UiCard>
         <UiCard>
           <UiEyebrow>Still untagged</UiEyebrow>
           <p class="text-[22px] font-extrabold text-carbon tabular-nums" data-testid="close-out-untagged">{{ fmtUsd(data.untagged.cost_usd) }}</p>
-          <p class="text-[12px] text-carbon-3">{{ count(data.untagged.conversations, 'session', 'sessions') }} by members in these dates that may belong here (Claude Code and Copilot sessions only; provider-reported days and Microsoft 365 are not counted)</p>
+          <p class="text-[12px] text-carbon-3">{{ count(data.untagged.conversations, 'session', 'sessions') }} by members in these dates that may belong here (session-level usage of any tool; provider-reported days and Microsoft 365 are not counted)</p>
         </UiCard>
       </div>
       <p v-if="Number(data.spend.agent_run_usd) > 0" class="text-[12px] text-carbon-2" data-testid="close-out-agent-run">

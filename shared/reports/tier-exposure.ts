@@ -69,6 +69,8 @@ export interface TierExposureArm {
   bandedSpendUsd: number
   unbandedSpendUsd: number
   unbandedNote: string | null
+  basis?: 'indicative'
+  unbandedTokens?: number
   totalConsumption: number | null
   consumptionCoveredSpendUsd: number
   bands: TierExposureBand[]

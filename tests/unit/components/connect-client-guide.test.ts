@@ -128,6 +128,49 @@ describe('ConnectClientGuide — default config', () => {
     ])
   })
 
+  it('Codex: six steps built from the policy and the page origin', () => {
+    const w = render('codex', cfg({ origin: 'https://ts.acme.example', marketplaceRef: 'v1.2.0', codexPlugin: 'acme-codex', marketplaceName: 'acme-ts' }))
+    expect(titles(w)).toEqual([
+      '1. Add the plugin marketplace',
+      '2. Install the plugin',
+      '3. Register this server',
+      '4. Sign in and enrol this device',
+      '5. Activate and approve the hooks',
+      '6. Check it works',
+    ])
+    expect(stepCommands(w)).toEqual([
+      'codex plugin marketplace add Insight-Services-APAC/tokenscope-public --ref v1.2.0',
+      'codex plugin add acme-codex@acme-ts',
+      'codex mcp add tokenscope --url https://ts.acme.example/api/v1/mcp',
+      'codex mcp login tokenscope',
+      '$tokenscope-codex-setup https://ts.acme.example',
+      '$tokenscope-codex-status',
+    ])
+    const text = w.text()
+    expect(text).toContain('Node.js 24')
+    expect(text).toContain('Windows is not supported yet')
+    expect(text).toContain('gh auth login')
+    expect(text).toContain('four TokenScope hooks')
+    expect(text).toContain('Adding the marketplace says access denied')
+    expect(text).toContain('codex plugin marketplace upgrade acme-ts')
+  })
+
+  it('Codex: no ref flag when unpinned, and no commands that need an unknown server address', () => {
+    const w = render('codex', cfg({ origin: null }))
+    expect(stepCommands(w)).toEqual([
+      'codex plugin marketplace add Insight-Services-APAC/tokenscope-public',
+      'codex plugin add tokenscope@tokenscope',
+      '$tokenscope-codex-status',
+    ])
+    expect(w.text()).toContain('no server address set')
+  })
+
+  it('Codex: a deployment that did not offer it shows the not-turned-on note', () => {
+    const w = render('codex', cfg({ enabledClients: ['claude-code'] }))
+    expect(w.find('[data-testid="connect-client-disabled"]').exists()).toBe(true)
+    expect(w.find('[data-testid="connect-step"]').exists()).toBe(false)
+  })
+
   it('uses the shipped colon-form setup command, not a dashed form', () => {
     const text = render('claude-cli', cfg()).text()
     expect(text).toContain('/tokenscope:setup')

@@ -16,14 +16,14 @@ import {
 import { detectManagedTelemetry } from './managed-telemetry.mjs'
 import { realHome } from './real-home.mjs'
 import { resolveStorePath } from './device-store.mjs'
-import { findFolderActivity } from './tokenscope-project.mjs'
+import { findFolderActivity, launchCodeHashOf } from './tokenscope-project.mjs'
 import { recordLastSession } from './copilot-session.mjs'
+import { placementAllowed } from './work-client.mjs'
 import {
   TOKENSCOPE_DIR,
   CONFIG_PATH,
   configPathNow,
   LEGACY_SPAN_PATH,
-  extensionsEnabled,
   loadConfig,
   mintBearer,
   httpsPost,
@@ -33,6 +33,8 @@ import {
   resolveGithubOrg,
   resolveProjectCodeHash,
 } from './copilot-emit.mjs'
+import { readRepoFingerprint } from './repo-fingerprint.mjs'
+import { withoutCapturedSessions } from './copilot-capture-marker.mjs'
 
 
 export { TOKENSCOPE_DIR, CONFIG_PATH, postWithRetry, parseGithubOrg, gitRemoteOrgUrl, resolveGithubOrg, resolveProjectCodeHash }
@@ -113,7 +115,14 @@ async function forwardSpans(spans) {
   if (!logRecords.length) return 0
 
   const activity = findFolderActivity(process.cwd())
-  const payload = buildCopilotOtlpPayload(logRecords, instanceId, projectCodeHash, { githubOrg, activity })
+  // why(security): the placement hashes go only while the organisation's switch is on in the settings the Copilot extension cached; with none cached, nothing is sent.
+  const placing = placementAllowed(TOKENSCOPE_DIR, 'copilot-cli')
+  const payload = buildCopilotOtlpPayload(logRecords, instanceId, projectCodeHash, {
+    githubOrg,
+    activity,
+    repoFingerprint: placing ? readRepoFingerprint(process.cwd()) : null,
+    launchCodeHash: placing ? launchCodeHashOf(process.env.TOKENSCOPE_PROJECT) : null,
+  })
   const proto = encodeExportLogsServiceRequest(payload)
 
   const result = await postWithRetry(cfg.logs_endpoint, proto, mintBearer, httpsPost)
@@ -390,11 +399,16 @@ export function ensureGitignored(
   }
 }
 
-export async function readAndForward(filePath, label, forwardFn = forwardSpans) {
+export async function readAndForward(filePath, label, forwardFn = forwardSpans, captureOpts = undefined) {
   const snapOffset = offset
   const snapBuf = buf
-  const spans = readNewSpans(filePath)
-  if (!spans.length) return 0
+  const read = readNewSpans(filePath)
+  if (!read.length) return 0
+  const spans = withoutCapturedSessions(read, captureOpts)
+  if (!spans.length) {
+    persistOffset(filePath)
+    return 0
+  }
   try {
     const n = await forwardFn(spans)
     persistOffset(filePath)
@@ -415,11 +429,6 @@ async function catchUpForward(filePath) {
 function startDaemonLoop(filePath, startedAt) {
   let inFlight = false
   const timer = setInterval(async () => {
-    if (extensionsEnabled(process.env)) {
-      console.error('[tokenscope-fwd] Copilot extensions were enabled: the usage extension captures sessions now; forwarder exiting.')
-      removePidFile()
-      process.exit(0)
-    }
     writeHeartbeat(startedAt)
     if (inFlight) return
     inFlight = true
@@ -470,17 +479,6 @@ async function main() {
     process.exit(0)
   }
 
-  if (extensionsEnabled(process.env)) {
-    const spanFile = resolve(process.cwd(), LEGACY_SPAN_PATH)
-    try {
-      offset = fs.statSync(spanFile).size
-      persistOffset(spanFile)
-    } catch {
-      /* no span file here */
-    }
-    console.error('[tokenscope-fwd] Copilot extensions are enabled: the usage extension captures this session; forwarder idle.')
-    return
-  }
   const rawFilePath = (process.env.COPILOT_OTEL_FILE_EXPORTER_PATH ?? '').trim() || LEGACY_SPAN_PATH
   const filePath = resolve(process.cwd(), rawFilePath)
   if (!fs.existsSync(filePath)) {

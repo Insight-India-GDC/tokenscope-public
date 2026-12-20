@@ -1,9 +1,11 @@
 import { describe, it, expect } from 'vitest'
+import { modelDisplay } from '../../../shared/format/model-display'
 import {
   modelDriverLabel,
   modelDriverKey,
   modelBucketKind,
   modelBucketNote,
+  modelRowLabel,
   MODEL_GAP_REASONS,
   MODEL_GAP_REASON_LABELS,
   BILLED_NO_MODEL_KEY,
@@ -199,5 +201,15 @@ describe('modelBucketNote', () => {
     const note = modelBucketNote(modelDriverKey(null, 'provider-usage', 'surface-remainder'))!
     expect(note).not.toMatch(/provider (does not|doesn't) report/i)
     expect(note).not.toMatch(/no model (dimension|reported)/i)
+  })
+})
+
+describe('modelRowLabel', () => {
+  it('shows the family label for a known model and the server label for a key the family table does not know', () => {
+    expect(modelRowLabel('gpt-6.1-terra', 'GPT-6.1 Terra')).toBe(modelDisplay('gpt-6.1-terra').label)
+    expect(modelRowLabel('copilot-code-review', 'Copilot code review')).toBe('Copilot code review')
+  })
+  it('keeps the server label of a remainder row', () => {
+    expect(modelRowLabel('__null_model:awaiting-provider-detail', 'Awaiting provider detail')).toBe('Awaiting provider detail')
   })
 })

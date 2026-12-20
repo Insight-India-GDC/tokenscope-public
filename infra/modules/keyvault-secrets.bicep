@@ -109,6 +109,14 @@ param anthropicApiKey string = ''
 // 'github-app-key-github-1') -> env NUXT_GITHUB_PAT_GITHUB_<n> /
 // NUXT_GITHUB_APP_KEY_GITHUB_1. The named slots below are superseded by these
 // and kept so a deployment that supplies them keeps working.
+@description('OpenAI workspace admin key for credential name openai-1. Empty leaves the stored secret untouched.')
+@secure()
+param openAiAdminKey1 string = ''
+
+@description('OpenAI workspace admin key for credential name openai-2. Empty leaves the stored secret untouched.')
+@secure()
+param openAiAdminKey2 string = ''
+
 @description('GitHub credential slot 1 PAT (credential_secret_name "github-1"). Empty = NO-OP.')
 @secure()
 param githubPat1 string = ''
@@ -333,6 +341,21 @@ resource secretAnthropicApiKey 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = 
   name: 'anthropic-admin-api-key'
   properties: {
     value: anthropicApiKey
+  }
+}
+
+resource secretOpenAiAdminKey1 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(openAiAdminKey1)) {
+  parent: keyVault
+  name: 'openai-admin-key-1'
+  properties: {
+    value: openAiAdminKey1
+  }
+}
+resource secretOpenAiAdminKey2 'Microsoft.KeyVault/vaults/secrets@2024-11-01' = if (!empty(openAiAdminKey2)) {
+  parent: keyVault
+  name: 'openai-admin-key-2'
+  properties: {
+    value: openAiAdminKey2
   }
 }
 

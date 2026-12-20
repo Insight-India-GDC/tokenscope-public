@@ -9,6 +9,7 @@ import { ADVISORY_INFO, advisorySentence } from '#shared/usage/advisory-copy'
 import ScopeKpiTile from '../../components/reporting/ScopeKpiTile.vue'
 import DateRangeControl from '../../components/reporting/DateRangeControl.vue'
 import { monthEnd, monthWithin, type PeriodBounds } from '../../components/reporting/period-presets'
+import { monthLabel } from '../../components/reporting/window-labels'
 import CcHeaderNotes from '../../components/reporting/cost-centre/CcHeaderNotes.vue'
 import ModelSplitPanel from '../../components/reporting/ModelSplitPanel.vue'
 import ExportCsvButton from '../../components/reporting/ExportCsvButton.vue'
@@ -28,9 +29,12 @@ import type { ProjectSetupResponse } from '#shared/projects/setup'
 import AskAboutChange from '../../components/projects/AskAboutChange.vue'
 import ProjectOutlook from '../../components/projects/ProjectOutlook.vue'
 import ProjectAgents from '../../components/projects/ProjectAgents.vue'
+import ProjectWorkItems from '../../components/projects/ProjectWorkItems.vue'
+import ProjectSpendLines from '../../components/projects/ProjectSpendLines.vue'
 import ProjectActionDrawer from '../../components/projects/ActionDrawer.vue'
 import AssignedFreshnessNote from '../../components/projects/AssignedFreshnessNote.vue'
 import ProjectAssignmentsCard from '../../components/projects/ProjectAssignmentsCard.vue'
+import type { EarlyProjectAssignments, ProjectAssignmentsResp } from '../../components/projects/project-assignments'
 import { closeOnFillingDay } from '../../utils/spark-filling'
 import BrokenDownBar, { type BrokenDownSegment } from '../../components/usage/BrokenDownBar.vue'
 import type { AssignedFreshness } from '#shared/usage/assigned-freshness'
@@ -39,6 +43,7 @@ import type { BudgetRequestListResponse } from '#shared/schemas/project-budget'
 import type { ProjectOutlookResponse } from '#shared/schemas/project-outlook'
 import type { TeamChange } from '#shared/schemas/project-team-change'
 import type { ProjectAgentsResponse } from '#shared/agent-cost/project-section'
+import type { WorkItemsResponse } from '#shared/work/report'
 import {
   entryReportRoute,
   teammateDrillTarget,
@@ -49,7 +54,7 @@ import {
   budgetPaceKind,
   budgetPaceLabel,
 } from '../../composables/useRagState'
-import { modelBucketKind } from '#shared/reports/model-attribution'
+import { modelBucketKind, modelRowLabel } from '#shared/reports/model-attribution'
 import { seriesColor } from '../../composables/useChartScale'
 import type { DriverRow, ProviderState, ReportCoverageMeta } from '#shared/reports/types'
 import type {
@@ -173,6 +178,8 @@ interface ProjectResp {
     assigned_people: number
     assigned_freshness?: AssignedFreshness | null
   }
+  copilot_by_repository: { bound_repositories: number; lines: { month: string; repository: string; cost_usd: string }[] }
+  copilot_surfaces?: { surface: string; label: string; cost_usd: string }[] | null
   untagged_pressure: { conversations: number; cost_usd: string; tokens: number }
   page_freshness: { aggregate_minutes_ago: number | null }
   providerStates: ProviderState[]
@@ -206,6 +213,41 @@ const windowQuery = computed(() => ({
   lane: lane.value,
 }))
 
+const outlookQuery = computed(() => ({
+  month: rs.month.value ?? undefined,
+  from: rs.from.value ?? undefined,
+  to: rs.to.value ?? undefined,
+}))
+const outlookWindow = computed(() => `${code.value}|${rs.month.value ?? ''}|${rs.from.value ?? ''}|${rs.to.value ?? ''}`)
+// why(perf): the server render starts the member outlook before it waits on the project read, so both run at once and the render waits for both: the page arrives with its outlook. Started from a watch after the project read, it was not waited for and hydration mismatched. A reader who is not a member gets a refusal here, which is ignored, and the browser reads the reports outlook as before.
+const earlyOutlookWindow = outlookWindow.value
+const { data: outlookEarly } = useFetch<ProjectOutlookResponse>(
+  () => `/api/v1/me/projects/${encodeURIComponent(code.value)}/outlook`,
+  {
+    key: `project-outlook-early:${code.value}`,
+    query: outlookQuery,
+    lazy: true,
+    immediate: !import.meta.client && lane.value !== 'chargeback',
+    watch: false,
+  },
+)
+// why(perf): the server render reads the assignments card by code beside the project read, so the page arrives with it and the browser makes no read after hydration; a later project in the same page reads its own in the browser.
+const earlyAssignmentsCode = code.value
+const { data: assignmentsEarlyData, error: assignmentsEarlyError } = useFetch<ProjectAssignmentsResp>(
+  () => `/api/v1/me/projects/${encodeURIComponent(code.value)}/assignments`,
+  {
+    key: `project-assignments-early:${code.value}`,
+    lazy: true,
+    immediate: !import.meta.client && lane.value !== 'chargeback',
+    watch: false,
+  },
+)
+const assignmentsEarly = computed<EarlyProjectAssignments | null>(() => {
+  if (code.value !== earlyAssignmentsCode) return null
+  if (assignmentsEarlyData.value) return { data: assignmentsEarlyData.value, status: null }
+  const status = (assignmentsEarlyError.value as { statusCode?: number } | null)?.statusCode ?? null
+  return status === null ? null : { data: null, status }
+})
 const { data: payload, error, pending, refresh: refreshProject } = await useFetch<ProjectResp | ProjectChargebackResp>(
   () => `/api/v1/me/projects/${encodeURIComponent(code.value)}`,
   { query: windowQuery, lazy: true },
@@ -247,13 +289,8 @@ const budgetRequestsState = computed<'loading' | 'error' | 'ready'>(() =>
 function retryBudgetRequests() {
   void refreshBudgetRequests?.()
 }
-const outlookQuery = computed(() => ({
-  month: rs.month.value ?? undefined,
-  from: rs.from.value ?? undefined,
-  to: rs.to.value ?? undefined,
-}))
 const {
-  data: outlook,
+  data: outlookLive,
   error: outlookError,
   refresh: refreshOutlook,
 } = await useFetch<ProjectOutlookResponse>(
@@ -263,6 +300,12 @@ const {
       : `/api/v1/reports/project/${encodeURIComponent(code.value)}/outlook`,
   { query: outlookQuery, lazy: true, immediate: false, watch: false },
 )
+// why(invariant): the server's member outlook stands until the browser reads one of its own (a budget change, a retry), only on the member view and the window it was read for; another window shows loading until its own outlook arrives.
+const outlook = computed<ProjectOutlookResponse | null>(() => {
+  if (outlookLive.value) return outlookLive.value
+  const early = data.value && !outlookError.value && outlookWindow.value === earlyOutlookWindow
+  return early ? (outlookEarly.value ?? null) : null
+})
 const outlookState = computed<'loading' | 'error' | 'ready'>(() =>
   outlookError.value ? 'error' : typeof outlook.value?.sentence === 'string' ? 'ready' : 'loading',
 )
@@ -275,7 +318,8 @@ const { data: agentSection, error: agentsError, refresh: refreshAgents } = await
       : `/api/v1/reports/project/${encodeURIComponent(code.value)}/agents`,
   { query: { month: computed(() => rs.month.value ?? undefined) }, lazy: true, immediate: false, watch: false },
 )
-watch(hasAgents, (on) => { if (on) void refreshAgents() }, { immediate: true })
+// why(invariant): the agent section is read in the browser only: the server render does not wait for a read a watch starts, so its answer could reach the payload after the HTML was drawn.
+watch(hasAgents, (on) => { if (on && import.meta.client) void refreshAgents() }, { immediate: true })
 // why(invariant): with agent run cost on the page the model split measures against the people's attributed spend and says so, because the page total also holds money no model explains; without it the wording is what it was.
 const modelBaseWord = computed(() => (hasAgents.value || data.value?.agent != null ? "people's attributed spend" : undefined))
 // why(invariant): the every-agent panel is read again when the page's month changes, so it never shows another month than the page.
@@ -443,6 +487,27 @@ const reportsCb = computed<ProjectReportsChargebackResp | null>(() =>
   reportsPayload.value?.lane === 'chargeback' ? reportsPayload.value : null,
 )
 
+// why(invariant): the work-item section is read in the browser only, after the page's own read, so it never slows the first waves; it asks for the window the page shows and draws nothing when the project has no work-item spend.
+const workItemsQuery = computed(() => ({
+  month: rs.month.value ?? undefined,
+  from: rs.from.value ?? undefined,
+  to: rs.to.value ?? undefined,
+}))
+const workItemsBase = computed(() =>
+  data.value
+    ? `/api/v1/me/projects/${encodeURIComponent(code.value)}`
+    : `/api/v1/reports/project/${encodeURIComponent(code.value)}`,
+)
+const { data: workItems, error: workItemsError, refresh: refreshWorkItems } = await useFetch<WorkItemsResponse>(
+  () => `${workItemsBase.value}/work-items`,
+  { query: workItemsQuery, lazy: true, immediate: false, watch: false },
+)
+watch(
+  [() => data.value !== null || reportsData.value !== null, workItemsBase, workItemsQuery],
+  ([ready]) => { if (ready && import.meta.client) void refreshWorkItems() },
+  { immediate: true },
+)
+
 const echoedLane = computed<SpendLens>(
   () => (payload.value ?? reportsPayload.value)?.lane ?? 'usage',
 )
@@ -462,9 +527,10 @@ watch(
 )
 watch(
   () => (data.value || reportsDepthEligible.value ? `${code.value}|${data.value ? 'member' : 'reports'}|${rs.month.value ?? ''}|${rs.from.value ?? ''}|${rs.to.value ?? ''}` : null),
-  (c) => {
-    // why(invariant): the outlook is read in the browser only. The server render never waits for it, so a server read could land in the payload after the HTML drew its loading line (an ended project's close-out read held the render long enough) and hydration then mismatched.
-    if (c && import.meta.client) refreshOutlook?.()
+  (c, was) => {
+    // why(invariant): the browser reads the outlook again only for a view the server's read does not cover: another window, or the reports view; the first member view arrives with the page.
+    const covered = was === undefined && c?.includes('|member|') && outlookEarly.value != null
+    if (c && import.meta.client && !covered) refreshOutlook?.()
   },
   { immediate: true },
 )
@@ -499,10 +565,11 @@ const reportsPanelRows = computed<DriverRow[] | null>(() => {
   if (!reportsData.value) return null
   return reportsData.value.mix.by_model.map((m) => ({
     key: m.key,
-    label: modelBucketKind(m.key) === 'model' ? modelDisplay(m.key).label : m.label,
+    label: modelRowLabel(m.key, m.label),
     usd: Number(m.cost_usd),
     sharePct: reportsMixTotalUsd.value > 0 ? Number(m.cost_usd) / reportsMixTotalUsd.value : 0,
     spendClass: 'indicative' as const,
+    ...(m.note ? { note: m.note } : {}),
     ...(m.gap_reason ? { gap_reason: m.gap_reason as DriverRow['gap_reason'] } : {}),
   }))
 })
@@ -816,10 +883,11 @@ const panelRows = computed<DriverRow[] | null>(() => {
   if (!data.value) return null
   return data.value.mix.by_model.map((m) => ({
     key: m.key,
-    label: modelBucketKind(m.key) === 'model' ? modelDisplay(m.key).label : m.label,
+    label: modelRowLabel(m.key, m.label),
     usd: Number(m.cost_usd),
     sharePct: mixTotalUsd.value > 0 ? Number(m.cost_usd) / mixTotalUsd.value : 0,
     spendClass: 'indicative' as const,
+    ...(m.note ? { note: m.note } : {}),
     ...(m.gap_reason ? { gap_reason: m.gap_reason as DriverRow['gap_reason'] } : {}),
   }))
 })
@@ -827,6 +895,11 @@ const panelRows = computed<DriverRow[] | null>(() => {
 const activityTotalUsd = computed(() =>
   (data.value?.mix.by_activity ?? []).reduce((a, s) => a + Number(s.cost_usd), 0),
 )
+// why(invariant): one chosen activity filters the "What makes up this spend" list; a click on the Activity mix sets it, a second click clears it.
+const spendActivity = ref<string | null>(null)
+function pickActivity(label: string) {
+  spendActivity.value = spendActivity.value === label ? null : label
+}
 const activitySegments = computed(() =>
   (data.value?.mix.by_activity ?? []).map((s, i) => ({
     label: s.activity ?? 'untagged',
@@ -1075,6 +1148,7 @@ const memberIngestOnlyTools = computed(
           @changed="onManaged"
         />
         <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
+        <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
         <section data-testid="project-hero-band">
           <div class="flex items-baseline gap-3 flex-wrap border-b border-calm-2 pb-3 mb-4">
             <span class="text-[17px] font-extrabold text-carbon">{{ windowWord }}</span>
@@ -1270,17 +1344,28 @@ const memberIngestOnlyTools = computed(
             />
           </div>
           <div class="flex flex-wrap gap-x-4 gap-y-1 mt-2">
-            <span
+            <button
               v-for="s in activitySegments"
               :key="s.label"
-              class="inline-flex items-center gap-1.5 text-[11px] text-carbon-2"
+              type="button"
+              class="inline-flex items-center gap-1.5 text-[11px] text-carbon-2 hover:underline"
+              :class="spendActivity === (s.label === 'untagged' ? 'No activity' : s.label) ? 'font-bold underline' : ''"
+              :aria-pressed="spendActivity === (s.label === 'untagged' ? 'No activity' : s.label)"
               :data-testid="`activity-seg-${s.label}`"
+              @click="pickActivity(s.label === 'untagged' ? 'No activity' : s.label)"
             >
               <span class="inline-block w-2 h-2 rounded-sm" :style="{ background: s.color }" aria-hidden="true" />
               {{ s.label }} · {{ fmtUsd(s.usd) }} · {{ Math.round(s.pct * 100) }}%
-            </span>
+            </button>
           </div>
         </UiCard>
+
+        <ProjectSpendLines
+          v-model:activity="spendActivity"
+          :base="`/api/v1/me/projects/${encodeURIComponent(code)}`"
+          :window-query="windowQuery"
+          viewer="self"
+        />
 
         <UseInRepo
           v-if="data.viewer.access === 'member' && !data.project.ended"
@@ -1456,7 +1541,7 @@ const memberIngestOnlyTools = computed(
           >No spend in this window yet.</p>
         </UiCard>
 
-        <ProjectAssignmentsCard :project-id="data.project.id" />
+        <ProjectAssignmentsCard :key="data.project.id" :project-id="data.project.id" :early="assignmentsEarly" />
 
         <UiCard v-if="memberIngestOnlyUsd > 0" data-testid="lane-excluded-bucket">
           <UiEyebrow>Not attributable to any project</UiEyebrow>
@@ -1474,6 +1559,46 @@ const memberIngestOnlyTools = computed(
           <p class="text-[11px] text-carbon-3 mt-1" data-testid="lane-excluded-non-additive">
             This is each member's own total, not this project's share. The same spend appears
             in full on every project they're on, so don't add it up across projects.
+          </p>
+        </UiCard>
+
+        <UiCard v-if="data.copilot_surfaces?.length" data-testid="copilot-surfaces">
+          <UiEyebrow>Copilot by surface</UiEyebrow>
+          <p class="text-[11px] text-carbon-3 mt-1">Part of the Copilot spend already in this project's total, split by where it was used.</p>
+          <ul class="mt-2 divide-y divide-calm-2 text-sm">
+            <li v-for="s in data.copilot_surfaces" :key="s.surface" class="flex justify-between py-1.5" :data-testid="`copilot-surface-${s.surface}`">
+              <span class="text-carbon">{{ s.label }}</span>
+              <span class="font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(s.cost_usd) }}</span>
+            </li>
+          </ul>
+        </UiCard>
+
+        <UiCard v-if="data.copilot_by_repository?.bound_repositories" data-testid="copilot-by-repository">
+          <UiEyebrow>By repository</UiEyebrow>
+          <p class="text-[11px] text-carbon-3 mt-1" data-testid="copilot-by-repository-note">
+            The same money is already counted on people's days; this shows where it was spent.
+          </p>
+          <div v-if="data.copilot_by_repository.lines.length" class="overflow-x-auto mt-2">
+            <table class="w-full text-sm">
+              <caption class="sr-only">Copilot spend by repository bound to this project</caption>
+              <thead class="text-[11px] text-carbon-3 uppercase tracking-[1.2px]">
+                <tr>
+                  <th scope="col" class="text-left py-2 pr-4 font-normal">Month</th>
+                  <th scope="col" class="text-left py-2 px-4 font-normal">Repository</th>
+                  <th scope="col" class="text-right py-2 pl-4 font-normal">Copilot</th>
+                </tr>
+              </thead>
+              <tbody class="divide-y divide-calm-2">
+                <tr v-for="l in data.copilot_by_repository.lines" :key="`${l.month}|${l.repository}`" data-testid="copilot-by-repository-line">
+                  <td class="py-2 pr-4 text-carbon-3">{{ monthLabel(l.month.slice(0, 7)) }}</td>
+                  <td class="py-2 px-4 text-carbon">{{ l.repository }}</td>
+                  <td class="py-2 pl-4 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">{{ fmtUsd(l.cost_usd) }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <p v-else class="text-sm text-carbon-3 mt-2" data-testid="copilot-by-repository-empty">
+            GitHub has not named these repositories on any Copilot billing item yet.
           </p>
         </UiCard>
 
@@ -1600,6 +1725,7 @@ const memberIngestOnlyTools = computed(
           @changed="onManaged"
         />
         <ProjectAgents v-if="hasAgents && agentSection && !agentsError" :agents="agentSection" />
+        <ProjectWorkItems :report="workItems" :base="workItemsBase" :failed="!!workItemsError" :window-query="workItemsQuery" @retry="refreshWorkItems()" />
         <div class="flex items-center gap-2 flex-wrap">
           <UiBadge kind="neutral" data-testid="proj-reports-lane-pill">Attributed usage</UiBadge>
           <InfoDot label="About this page's lane">
@@ -1775,7 +1901,13 @@ const memberIngestOnlyTools = computed(
             </InfoDot>
           </p>
         </UiCard>
-        <ProjectAssignmentsCard :project-id="reportsData.project.id" />
+        <ProjectSpendLines
+          v-model:activity="spendActivity"
+          :base="`/api/v1/reports/project/${encodeURIComponent(code)}`"
+          :window-query="windowQuery"
+          viewer="manager"
+        />
+        <ProjectAssignmentsCard :key="reportsData.project.id" :project-id="reportsData.project.id" :early="assignmentsEarly" />
         </template>
       </div>
     </template>

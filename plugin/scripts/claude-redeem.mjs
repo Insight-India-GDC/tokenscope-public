@@ -13,6 +13,7 @@ import {
   assertConfinedPath,
   assertKnownFlag,
   flagValue,
+  readHandoffCodeFromStdin,
 } from './argv-guard.mjs'
 import {
   resolveScriptsDir,
@@ -36,6 +37,7 @@ import { applyDesktopEnv, desktopRestartAdvice, isNearDesktopSession, isTrustedD
 function parseArgs(argv) {
   const out = {
     handoffCode: null,
+    handoffStdin: false,
     apiBase: null,
     instanceId: null,
     settingsPath: null,
@@ -44,6 +46,9 @@ function parseArgs(argv) {
   for (let i = 0; i < argv.length; i++) {
     const flag = argv[i]
     switch (flag) {
+      case '--handoff-code-stdin':
+        out.handoffStdin = true
+        break
       case '--handoff-code':
         out.handoffCode = flagValue(argv, ++i, flag, { allowLeadingDash: true })
         break
@@ -321,10 +326,14 @@ function underVitestWorker() {
 
 async function main() {
   const args = parseArgs(process.argv.slice(2))
+  if (args.handoffStdin) {
+    if (args.handoffCode) throw new Error('give the handoff code on stdin or as an argument, not both')
+    args.handoffCode = await readHandoffCodeFromStdin()
+  }
 
   if (!args.handoffCode) {
     console.error(
-      '[tokenscope] handoff code is required (pass it as the first argument or via --handoff-code)',
+      '[tokenscope] handoff code is required (pass it as the first argument, via --handoff-code, or on stdin with --handoff-code-stdin)',
     )
     process.exit(1)
   }

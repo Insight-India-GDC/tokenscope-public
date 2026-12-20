@@ -1,7 +1,10 @@
-import { sql } from 'drizzle-orm'
+import { sql, type SQL } from 'drizzle-orm'
+import { rateCardScopeKey } from '../admin/rate-card-scope'
 import { PgTransaction } from 'drizzle-orm/pg-core'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import type { FrontierPricing } from '../../shared/finops/opportunities'
 import { classifyQuerySource, MAIN_EXACT, MAIN_PREFIXES } from '../../shared/usage/query-source'
+import { modelDisplay } from '../../shared/format/model-display'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -35,6 +38,7 @@ export interface RateLineLite {
   model: string | null
   unit_qty: number
   unit_cost_usd: number
+  scope?: string
 }
 
 export type PracticeGroup = 'tool-mastery' | 'context-management' | 'session-hygiene'
@@ -79,7 +83,6 @@ export const THRESHOLDS = {
   AUX_MIN_TOKENS: 1_000_000,
   AUX_MIN_MAIN_TOKENS: 10_000,
   CONSERVATISM: 0.5,
-  LIST_RATIO_FALLBACK: 0.2,
   MEDIUM_SEVERITY_MIN_USD: 10,
   MONTHLY_SCALE: 30 / 28,
   SIGNAL_MIN_SAMPLES: 20,
@@ -109,30 +112,202 @@ export function resolveTier(model: string, catalog: CatalogEntry[]): CatalogEntr
   return best?.tier ?? null
 }
 
-function ratePerToken(lines: RateLineLite[], unit: string, model: string): number | null {
-  const candidates = lines.filter((l) => l.unit === unit && l.unit_qty > 0)
+const OPENAI_MODEL = /^(gpt|o\d|codex)/i
+
+const CLAUDE_CARD = rateCardScopeKey('claude-code')!
+const CODEX_CARD = rateCardScopeKey('codex')!
+
+// why(provider): a line prices only usage of its own card (no scope means the Claude Code card), exact model first, then the card's model-less line, as computeCost applies cards; a caller knowing only the model reads the card from its name.
+function ratePerToken(
+  lines: RateLineLite[],
+  unit: string,
+  model: string,
+  card: string = OPENAI_MODEL.test(model.trim()) ? CODEX_CARD : CLAUDE_CARD,
+): number | null {
+  const candidates = lines.filter((l) => l.unit === unit && l.unit_qty > 0 && (l.scope ?? CLAUDE_CARD) === card)
   const exact = candidates.find((l) => l.model === model)
   const line = exact ?? candidates.find((l) => l.model === null)
   if (!line) return null
   return line.unit_cost_usd / line.unit_qty
 }
 
-export function blendedCostPerTurn(lines: RateLineLite[], model: string): number | null {
-  const input = ratePerToken(lines, 'input', model)
-  const output = ratePerToken(lines, 'output', model)
-  const cached = ratePerToken(lines, 'cache-read', model) ?? input
+// why(provider): a turn is priced only when every rate it reads is a real positive price; a zero or negative line is a card not yet filled in, and blending it into a positive turn would claim a gap the card never stated.
+function turnCost(lines: RateLineLite[], model: string, card?: string): number | null {
+  const input = ratePerToken(lines, 'input', model, card)
+  const output = ratePerToken(lines, 'output', model, card)
+  const cached = ratePerToken(lines, 'cache-read', model, card) ?? input
   if (input == null || output == null || cached == null) return null
+  if (!(input > 0 && output > 0 && cached > 0)) return null
   return 5000 * 0.6 * input + 5000 * 0.4 * cached + 1000 * output
 }
 
+export function blendedCostPerTurn(lines: RateLineLite[], model: string): number | null {
+  return turnCost(lines, model)
+}
+
 // why(invariant): one definition of "what a workhorse-tier turn costs against a frontier turn", used by the personal finding and the unit forecast so the two quote the same ratio.
-export function cheaperModelPriceRatio(lines: RateLineLite[], frontierModel: string): { ratio: number; method: string } {
-  const frontierTurn = blendedCostPerTurn(lines, frontierModel)
-  const workhorseTurn = blendedCostPerTurn(lines, 'claude-sonnet')
-  if (frontierTurn != null && workhorseTurn != null && workhorseTurn < frontierTurn) {
-    return { ratio: workhorseTurn / frontierTurn, method: 'blended $/turn ratio from rate card' }
+export const CHEAPER_MODEL_REFERENCE = { anthropic: 'claude-sonnet', openai: 'gpt-5-mini' } as const
+
+export function cheaperModelReference(frontierModel: string): string {
+  return OPENAI_MODEL.test(frontierModel.trim()) ? CHEAPER_MODEL_REFERENCE.openai : CHEAPER_MODEL_REFERENCE.anthropic
+}
+
+const hasOwnLine = (lines: RateLineLite[], unit: string, model: string, card: string) =>
+  lines.some((l) => l.unit === unit && l.unit_qty > 0 && (l.scope ?? CLAUDE_CARD) === card && l.model === model)
+
+// why(provider): the Claude version in a model id (claude-sonnet-5-5 is 5.5, claude-3-5-sonnet-20241022 is 3.5), read as the model's display name reads it; null for an id with none, and for a non-Claude id, whose names carry no comparable version.
+function claudeVersion(model: string): number[] | null {
+  const shown = modelDisplay(model)
+  if (shown.family === 'gpt' || shown.family === 'other') return null
+  const v = /(\d+(?:\.\d+)*)$/.exec(shown.label)
+  return v ? v[1]!.split('.').map(Number) : null
+}
+
+function compareVersions(a: number[], b: number[]): number {
+  for (let i = 0; i < Math.max(a.length, b.length); i += 1) {
+    const d = (a[i] ?? 0) - (b[i] ?? 0)
+    if (d !== 0) return d
   }
-  return { ratio: THRESHOLDS.LIST_RATIO_FALLBACK, method: `list-ratio fallback (${THRESHOLDS.LIST_RATIO_FALLBACK})` }
+  return 0
+}
+
+// why(provider): the cheaper model is a real line of the same card of the reference model, never the card's model-less line: for Claude a line whose id reads as a Sonnet (so the older claude-3-7-sonnet-20250219 form counts too), for OpenAI one whose id carries the reference. Of several, the newest by the version in its id, as a move made today lands on the current model and the card keeps older lines to price past usage; when no id carries a version, the dearest, so the gap is never overstated. A turn priced at zero or less prices nothing.
+function workhorseTurn(lines: RateLineLite[], card: string, frontierModel: string): { model: string; turn: number } | null {
+  const reference = cheaperModelReference(frontierModel)
+  const isReference =
+    reference === CHEAPER_MODEL_REFERENCE.anthropic
+      ? (model: string) => modelDisplay(model).family === 'sonnet'
+      : (model: string) => model.toLowerCase().includes(reference)
+  let newest: { model: string; turn: number; version: number[] } | null = null
+  let dearest: { model: string; turn: number } | null = null
+  for (const l of lines) {
+    if (l.unit !== 'output' || l.model === null || (l.scope ?? CLAUDE_CARD) !== card) continue
+    if (!isReference(l.model)) continue
+    const turn = turnCost(lines, l.model, card)
+    if (turn === null || turn <= 0) continue
+    if (!dearest || turn > dearest.turn) dearest = { model: l.model, turn }
+    const version = claudeVersion(l.model)
+    if (!version) continue
+    const order = newest ? compareVersions(version, newest.version) : 1
+    if (order > 0 || (order === 0 && turn > newest!.turn)) newest = { model: l.model, turn, version }
+  }
+  return newest ? { model: newest.model, turn: newest.turn } : dearest
+}
+
+export type FrontierSpendCell = Pick<InsightCell, 'tool' | 'model' | 'cost_usd'>
+
+export interface FrontierMovePrice {
+  saving: number
+  pricedUsd: number
+  unpricedUsd: number
+  pricedKeys: string[]
+  unpricedModels: string[]
+  noWorkhorseModels: string[]
+  workhorseModels: string[]
+  gaps: Record<string, number>
+}
+
+export function frontierPriceKey(tool: string, model: string): string {
+  return `${rateCardScopeKey(tool) ?? ''}/${model}`
+}
+
+const addOnce = (list: string[], value: string) => {
+  if (!list.includes(value)) list.push(value)
+}
+
+// why(provider): each frontier model is priced only from its own output line on its own card against that card's workhorse line, as the cache detector prices each model at its own card; a model with no line of its own, or no workhorse to move to, saves nothing rather than a guessed ratio.
+export function priceFrontierMove(cells: FrontierSpendCell[], lines: RateLineLite[]): FrontierMovePrice {
+  const byModel = new Map<string, { card: string | null; model: string; usd: number }>()
+  for (const c of cells) {
+    const key = frontierPriceKey(c.tool, c.model)
+    const m = byModel.get(key) ?? { card: rateCardScopeKey(c.tool), model: c.model, usd: 0 }
+    m.usd += c.cost_usd
+    byModel.set(key, m)
+  }
+  const out: FrontierMovePrice = {
+    saving: 0, pricedUsd: 0, unpricedUsd: 0, pricedKeys: [], unpricedModels: [], noWorkhorseModels: [], workhorseModels: [], gaps: {},
+  }
+  for (const [key, m] of [...byModel.entries()].sort((a, b) => b[1].usd - a[1].usd)) {
+    const own = m.card && hasOwnLine(lines, 'output', m.model, m.card) ? turnCost(lines, m.model, m.card) : null
+    const frontier = own !== null && own > 0 ? own : null
+    const workhorse = m.card && frontier !== null ? workhorseTurn(lines, m.card, m.model) : null
+    if (frontier === null || !workhorse) {
+      out.unpricedUsd += m.usd
+      addOnce(out.unpricedModels, m.model)
+      if (frontier !== null) addOnce(out.noWorkhorseModels, m.model)
+      continue
+    }
+    const gap = Math.min(1, Math.max(0, 1 - workhorse.turn / frontier))
+    out.pricedUsd += m.usd
+    out.saving += m.usd * gap
+    out.pricedKeys.push(key)
+    out.gaps[key] = gap
+    addOnce(out.workhorseModels, workhorse.model)
+  }
+  return out
+}
+
+// why(invariant): the one per-model saving: each frontier dollar saves its own (card, model) gap, and a model with no gap saves nothing, so a total over cells never spreads one model's gap onto another's work.
+export function frontierSaving(cells: FrontierSpendCell[], gaps: Readonly<Record<string, number>>): number {
+  let saving = 0
+  for (const c of cells) {
+    const key = frontierPriceKey(c.tool, c.model)
+    if (Object.hasOwn(gaps, key)) saving += c.cost_usd * gaps[key]!
+  }
+  return saving
+}
+
+const listOrNull = (list: string[]) => (list.length ? list.join(', ') : null)
+const listOf = (value: number | string | null | undefined) => (typeof value === 'string' && value ? value.split(', ') : [])
+
+function frontierMoveEvidence(p: FrontierMovePrice): Record<string, number | string | null> {
+  return {
+    rate_ratio: p.pricedUsd > 0 ? Number((1 - p.saving / p.pricedUsd).toFixed(4)) : null,
+    priced_frontier_spend_usd: usd(p.pricedUsd),
+    unpriced_frontier_spend_usd: usd(p.unpricedUsd),
+    priced_models: listOrNull(p.pricedKeys),
+    priced_model_gaps: listOrNull(p.pricedKeys.map((k) => `${k}=${p.gaps[k]!}`)),
+    unpriced_models: listOrNull(p.unpricedModels),
+    no_workhorse_models: listOrNull(p.noWorkhorseModels),
+    workhorse_reference: listOrNull(p.workhorseModels),
+  }
+}
+
+export function frontierGapsOf(finding: Finding | undefined): Record<string, number> {
+  const gaps: Record<string, number> = {}
+  for (const entry of listOf(finding?.evidence.priced_model_gaps)) {
+    const at = entry.lastIndexOf('=')
+    const gap = Number(entry.slice(at + 1))
+    if (at > 0 && Number.isFinite(gap)) gaps[entry.slice(0, at)] = Math.min(1, Math.max(0, gap))
+  }
+  return gaps
+}
+
+export function frontierPricingOf(finding: Finding): FrontierPricing | null {
+  if (finding.id !== 'frontier-overreliance' && finding.id !== 'subagents-on-frontier') return null
+  const noWorkhorse = listOf(finding.evidence.no_workhorse_models)
+  return {
+    pricedUsd: Number(finding.evidence.priced_frontier_spend_usd ?? 0),
+    unpricedUsd: Number(finding.evidence.unpriced_frontier_spend_usd ?? 0),
+    noLineModels: listOf(finding.evidence.unpriced_models).filter((m) => !noWorkhorse.includes(m)),
+    noWorkhorseModels: noWorkhorse,
+  }
+}
+
+const namedModels = (models: string[]) =>
+  models.length > 3 ? `${models.slice(0, 3).join(', ')} and ${models.length - 3} more` : models.join(', ')
+
+export function notPricedText(noLineModels: string[], noWorkhorseModels: string[]): string {
+  const reasons = [
+    ...(noLineModels.length ? [`no rate line for ${namedModels(noLineModels)}`] : []),
+    ...(noWorkhorseModels.length ? [`no cheaper model on the rate card for ${namedModels(noWorkhorseModels)}`] : []),
+  ]
+  return `Not priced: ${reasons.length ? reasons.join('; ') : 'no frontier model has a rate line of its own'}`
+}
+
+function frontierMoveMethod(p: FrontierMovePrice, what: string): string {
+  if (p.pricedUsd <= 0) return 'not priced: no frontier model has a rate line of its own and a workhorse line on its card'
+  return `each ${what} frontier model's spend × (1 − workhorse $/turn ÷ its own $/turn, from its own rate line) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month; a model with no rate line of its own adds nothing`
 }
 
 export function compoundSavings(fractions: number[]): number {
@@ -178,15 +353,37 @@ function detectCacheHitStarvation(cells: InsightCell[], lines: RateLineLite[], s
   const hit = t.cacheRead / promptTokens
   if (hit >= THRESHOLDS.CACHE_HIT_MIN_RATIO) return null
 
-  const inputRate = ratePerToken(lines, 'input', '')
-  const cacheRate = ratePerToken(lines, 'cache-read', '')
+  // why(provider): each tool and model's own shortfall to the target is priced at the rates of that tool's own card, so a Codex token is never priced at Claude's rate, a model already at the target saves nothing, and usage no card prices adds nothing.
+  const byModel = new Map<
+    string,
+    { card: string; model: string; input: number; cacheRead: number }
+  >()
+  for (const c of cells) {
+    if (c.token_type !== 'input' && c.token_type !== 'cache-read') continue
+    const card = rateCardScopeKey(c.tool)
+    if (!card) continue
+    const key = `${card}|${c.model}`
+    const m = byModel.get(key) ?? { card, model: c.model, input: 0, cacheRead: 0 }
+    if (c.token_type === 'input') m.input += c.tokens
+    else m.cacheRead += c.tokens
+    byModel.set(key, m)
+  }
+  let movedValue = 0
+  let priced = false
+  for (const m of byModel.values()) {
+    const inputRate = ratePerToken(lines, 'input', m.model, m.card)
+    const cacheRate = ratePerToken(lines, 'cache-read', m.model, m.card)
+    if (inputRate == null || cacheRate == null || inputRate <= cacheRate) continue
+    priced = true
+    const tokens = m.input + m.cacheRead
+    const moved = Math.min(m.input, Math.max(0, THRESHOLDS.CACHE_HIT_TARGET_RATIO * tokens - m.cacheRead))
+    movedValue += moved * (inputRate - cacheRate)
+  }
   let estimate: number | null = null
   let method = 'no-rates'
-  if (inputRate != null && cacheRate != null && inputRate > cacheRate) {
-    const movedTokens = (THRESHOLDS.CACHE_HIT_TARGET_RATIO - hit) * promptTokens
-    estimate =
-      movedTokens * (inputRate - cacheRate) * THRESHOLDS.CONSERVATISM * scale
-    method = `moved-tokens × (input − cache-read rate) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`
+  if (priced) {
+    estimate = movedValue * THRESHOLDS.CONSERVATISM * scale
+    method = `each model's moved-tokens to the target × its (input − cache-read rate) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`
   }
   return {
     id: 'cache-hit-starvation',
@@ -271,9 +468,11 @@ function detectFrontierOverreliance(
   const share = frontier / classified
   if (share <= THRESHOLDS.FRONTIER_MIN_SHARE) return null
 
-  const { ratio, method } = cheaperModelPriceRatio(lines, topFrontierModel)
-  const estimate =
-    frontier * (1 - ratio) * THRESHOLDS.CONSERVATISM * scale
+  const move = priceFrontierMove(
+    cells.filter((c) => resolveTier(c.model, catalog) === 'frontier'),
+    lines,
+  )
+  const estimate = move.pricedUsd > 0 ? move.saving * THRESHOLDS.CONSERVATISM * scale : null
   return {
     id: 'frontier-overreliance',
     severity: severityFor(estimate),
@@ -288,11 +487,11 @@ function detectFrontierOverreliance(
       frontier_share: Number(share.toFixed(4)),
       threshold: THRESHOLDS.FRONTIER_MIN_SHARE,
       top_frontier_model: topFrontierModel,
-      rate_ratio: Number(ratio.toFixed(4)),
-      estimate_method: `frontier spend × (1 − ${method}) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`,
+      ...frontierMoveEvidence(move),
+      estimate_method: frontierMoveMethod(move, 'classified'),
     },
     related_levers: ['R1'],
-    estimated_monthly_savings_usd: usd(estimate),
+    estimated_monthly_savings_usd: estimate === null ? null : usd(estimate),
   }
 }
 
@@ -530,6 +729,7 @@ function detectSubagentsOnFrontier(
   let classified = 0
   let frontier = 0
   const byModel = new Map<string, number>()
+  const frontierCells: InsightCell[] = []
   for (const c of cells) {
     if (!(c.query_source ?? '').trim().toLowerCase().startsWith('agent:')) continue
     const tier = resolveTier(c.model, catalog)
@@ -538,14 +738,15 @@ function detectSubagentsOnFrontier(
     if (tier === 'frontier') {
       frontier += c.cost_usd
       byModel.set(c.model, (byModel.get(c.model) ?? 0) + c.cost_usd)
+      frontierCells.push(c)
     }
   }
   if (classified < THRESHOLDS.SUBAGENT_MIN_SPEND_USD) return null
   const share = frontier / classified
   if (share < THRESHOLDS.SUBAGENT_FRONTIER_MIN_SHARE) return null
   const topModel = [...byModel.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? ''
-  const { ratio, method } = cheaperModelPriceRatio(lines, topModel)
-  const estimate = frontier * (1 - ratio) * THRESHOLDS.CONSERVATISM * scale
+  const move = priceFrontierMove(frontierCells, lines)
+  const estimate = move.pricedUsd > 0 ? move.saving * THRESHOLDS.CONSERVATISM * scale : null
   return {
     id: 'subagents-on-frontier',
     severity: severityFor(estimate),
@@ -557,11 +758,11 @@ function detectSubagentsOnFrontier(
       frontier_share: Number(share.toFixed(4)),
       threshold: THRESHOLDS.SUBAGENT_FRONTIER_MIN_SHARE,
       top_frontier_model: topModel,
-      rate_ratio: Number(ratio.toFixed(4)),
-      estimate_method: `subagent frontier spend × (1 − ${method}) × ${THRESHOLDS.CONSERVATISM} conservatism, scaled 28d→month`,
+      ...frontierMoveEvidence(move),
+      estimate_method: frontierMoveMethod(move, 'subagent'),
     },
     related_levers: ['R9'],
-    estimated_monthly_savings_usd: usd(estimate),
+    estimated_monthly_savings_usd: estimate === null ? null : usd(estimate),
   }
 }
 
@@ -608,6 +809,15 @@ export function outputHeavyCandidate(cells: InsightCell[]): boolean {
     if (c.token_type === 'output') output += c.cost_usd
   }
   return main >= THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD && output / main >= THRESHOLDS.OUTPUT_HEAVY_MIN_SHARE
+}
+
+// why(invariant): every detector except aux-overhead quotes half its arithmetic saving, so the full arithmetic is that estimate with the halving undone.
+const UNHALVED_FINDINGS: ReadonlySet<string> = new Set(['aux-overhead'])
+
+export function arithmeticSavings(finding: Finding): number | null {
+  if (finding.estimated_monthly_savings_usd === null) return null
+  const estimate = Number(finding.estimated_monthly_savings_usd)
+  return UNHALVED_FINDINGS.has(finding.id) ? estimate : estimate / THRESHOLDS.CONSERVATISM
 }
 
 export function detectFindings(
@@ -700,21 +910,82 @@ async function readCatalog(tx: Tx): Promise<CatalogEntry[]> {
   }))
 }
 
-export async function fetchRateLines(tx: Tx): Promise<RateLineLite[]> {
-  const rows = await tx.execute<Record<string, unknown>>(sql`
-    SELECT rl.unit, rl.model, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd
-    FROM rate_line rl
-    JOIN rate_card rc ON rc.id = rl.rate_card_id
-    WHERE rc.scope_key = 'anthropic:claude-code'
-      AND rc.retired_at IS NULL
-      AND rc.effective @> now()
+export type RateLineScope = { teammateId: string } | { costOwningUnitId: string } | { regionId: string | null }
+
+// why(invariant): lines apply as the costing worker applies them (azure-monitor-reader.ts, priceFromChain): a card's line counts unless a narrower card of the same scope prices the same token type for that model or any model. Each line keeps its card's scope, so a Codex card's model-less line prices Codex usage only.
+const chainLines = sql`
+    SELECT ch.who_key, rl.unit, rl.model, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd, ch.scope_key AS scope
+      FROM chain ch
+      JOIN rate_line rl ON rl.rate_card_id = ch.id
+     WHERE NOT EXISTS (
+       SELECT 1 FROM chain hi JOIN rate_line h ON h.rate_card_id = hi.id
+        WHERE hi.who_key = ch.who_key AND hi.scope_key = ch.scope_key AND hi.tier > ch.tier
+          AND h.unit = rl.unit AND (h.model IS NULL OR h.model = rl.model))`
+
+function rateLineWho(scope: RateLineScope): SQL {
+  if ('teammateId' in scope)
+    return sql`SELECT ''::text AS who_key, (SELECT t.region_id FROM teammate t WHERE t.id = ${scope.teammateId}::uuid) AS region_id,
+                      (SELECT c.cost_owning_unit_id FROM teammate t JOIN v_org_unit_cost_owner c ON c.org_unit_id = t.org_unit_id
+                        WHERE t.id = ${scope.teammateId}::uuid) AS cou_id`
+  if ('costOwningUnitId' in scope)
+    return sql`SELECT ''::text AS who_key, (SELECT u.region_id FROM org_unit u WHERE u.id = ${scope.costOwningUnitId}::uuid) AS region_id,
+                      ${scope.costOwningUnitId}::uuid AS cou_id`
+  return sql`SELECT ''::text AS who_key, ${scope.regionId}::uuid AS region_id, NULL::uuid AS cou_id`
+}
+
+interface ChainLineRow extends Record<string, unknown> {
+  who_key: string
+  unit: string
+  model: string | null
+  unit_qty: string
+  unit_cost_usd: string
+  scope: string
+}
+
+// why(invariant): `at` is the instant whose cards apply, taken from the caller's server clock; without it the cards in force now apply, as the per-person readers have always read them.
+async function fetchChainLines(tx: Tx, who: SQL, at?: string): Promise<ChainLineRow[]> {
+  const instant = at === undefined ? sql`now()` : sql`${at}::timestamptz`
+  // why(invariant): the cards chosen as the costing worker chooses them (Business Unit, then region, then organisation, the newest version of each), so an estimate never mixes in the prices of cards that do not price this usage.
+  // why(invariant): a card counts while it was live at the instant, as the costing worker saw it when it priced that instant's usage; a card retired since still prices a past instant, so retiring one today never rewrites an earlier campaign checkpoint, and with no instant (now) a retired card is out.
+  const rows = await tx.execute<ChainLineRow>(sql`
+    WITH who AS (${who}), chain AS (
+      SELECT DISTINCT ON (who_key, scope_key, tier) id, tier, scope_key, who_key
+        FROM (SELECT rc.id, rc.version, rc.scope_key, who.who_key,
+                     (CASE WHEN rc.cou_id IS NOT NULL THEN 2 WHEN rc.region_id IS NOT NULL THEN 1 ELSE 0 END) AS tier
+                FROM rate_card rc, who
+               WHERE rc.scope_key IN ('anthropic:claude-code', 'openai:codex')
+                 AND (rc.retired_at IS NULL OR rc.retired_at > ${instant})
+                 AND rc.effective @> ${instant}
+                 AND ((rc.cou_id IS NULL AND (rc.region_id IS NULL OR rc.region_id = who.region_id))
+                      OR rc.cou_id = who.cou_id)) c
+       ORDER BY who_key, scope_key, tier DESC, version DESC
+    )
+    ${chainLines}
   `)
-  return [...rows].map((r) => ({
-    unit: String(r.unit),
-    model: r.model === null ? null : String(r.model),
-    unit_qty: Number(r.unit_qty),
-    unit_cost_usd: Number(r.unit_cost_usd),
-  }))
+  return [...rows]
+}
+
+const lineOf = (r: ChainLineRow): RateLineLite => ({
+  unit: String(r.unit),
+  model: r.model === null ? null : String(r.model),
+  unit_qty: Number(r.unit_qty),
+  unit_cost_usd: Number(r.unit_cost_usd),
+  scope: String(r.scope),
+})
+
+export async function fetchRateLines(tx: Tx, scope: RateLineScope, at?: string): Promise<RateLineLite[]> {
+  return (await fetchChainLines(tx, rateLineWho(scope), at)).map(lineOf)
+}
+
+// why(invariant): `who` gives one row per pricing scope (who_key, region_id, cou_id), and each scope gets exactly the lines fetchRateLines gives a person placed there, in one read.
+export async function fetchRateLinesByScope(tx: Tx, who: SQL, at: string): Promise<Map<string, RateLineLite[]>> {
+  const out = new Map<string, RateLineLite[]>()
+  for (const r of await fetchChainLines(tx, who, at)) {
+    const list = out.get(r.who_key)
+    if (list) list.push(lineOf(r))
+    else out.set(r.who_key, [lineOf(r)])
+  }
+  return out
 }
 
 // why(invariant): a session spanning a card change, or one no card covers, gets no lines, so it is shown as priced for the whole session.
@@ -723,37 +994,58 @@ export async function fetchRateLinesDuring(
   startTs: string,
   endTs: string,
   regionId: string | null,
+  orgUnitId: string | null,
 ): Promise<RateLineLite[]> {
+  // why(invariant): the joiner's precedence (Business Unit, then region, then organisation, then version), so the lines shown are the ones that priced the session.
   const rows = await tx.execute<Record<string, unknown>>(sql`
     WITH cand AS (
-      SELECT rc.id, rc.effective, rc.region_id, rc.version FROM rate_card rc
+      SELECT rc.id, rc.effective, rc.version,
+             (CASE WHEN rc.cou_id IS NOT NULL THEN 2 WHEN rc.region_id IS NOT NULL THEN 1 ELSE 0 END) AS tier
+        FROM rate_card rc
        WHERE rc.scope_key = 'anthropic:claude-code'
          AND rc.retired_at IS NULL
-         AND rc.cou_id IS NULL
-         AND (rc.region_id IS NULL OR rc.region_id = ${regionId}::uuid)
-    ), at_start AS (
-      SELECT id, effective, region_id, version FROM cand
-       WHERE effective @> ${startTs}::timestamptz
-       ORDER BY (region_id IS NOT NULL) DESC, version DESC LIMIT 1
+         AND ((rc.cou_id IS NULL AND (rc.region_id IS NULL OR rc.region_id = ${regionId}::uuid))
+              OR rc.cou_id = (SELECT c.cost_owning_unit_id FROM v_org_unit_cost_owner c
+                               WHERE c.org_unit_id = ${orgUnitId}::uuid))
+    ), pts AS (
+      -- why(invariant): the lines can change only where a card starts or ends, so checking the session's start, its end and every boundary between covers every moment of it.
+      SELECT ${startTs}::timestamptz AS at
+      UNION SELECT ${endTs}::timestamptz
+      UNION SELECT lower(c.effective) FROM cand c
+             WHERE lower(c.effective) > ${startTs}::timestamptz AND lower(c.effective) <= ${endTs}::timestamptz
+      UNION SELECT upper(c.effective) FROM cand c
+             WHERE upper(c.effective) > ${startTs}::timestamptz AND upper(c.effective) <= ${endTs}::timestamptz
+    ), in_force AS (
+      SELECT DISTINCT ON (p.at, c.tier) p.at, c.id, c.tier
+        FROM pts p JOIN cand c ON c.effective @> p.at
+       ORDER BY p.at, c.tier, c.version DESC
+    ), lines AS (
+      SELECT f.at, rl.unit, rl.model, rl.unit_qty, rl.unit_cost_usd
+        FROM in_force f
+        JOIN rate_line rl ON rl.rate_card_id = f.id
+       WHERE NOT EXISTS (
+         SELECT 1 FROM in_force hi JOIN rate_line h ON h.rate_card_id = hi.id
+          WHERE hi.at = f.at AND hi.tier > f.tier AND h.unit = rl.unit AND (h.model IS NULL OR h.model = rl.model))
+    ), sig AS (
+      SELECT p.at,
+             COALESCE(jsonb_agg(jsonb_build_array(l.unit, l.model, l.unit_qty, l.unit_cost_usd)
+                                ORDER BY l.unit, l.model NULLS FIRST, l.unit_qty, l.unit_cost_usd) FILTER (WHERE l.unit IS NOT NULL), '[]'::jsonb) AS s
+        FROM pts p LEFT JOIN lines l ON l.at = p.at
+       GROUP BY p.at
     )
-    SELECT rl.unit, rl.model, rl.unit_qty::text AS unit_qty, rl.unit_cost_usd::text AS unit_cost_usd
-      FROM rate_line rl
-      JOIN at_start s ON s.id = rl.rate_card_id
-     WHERE s.effective @> ${endTs}::timestamptz
-       AND NOT EXISTS (
-         SELECT 1 FROM cand c
-          WHERE c.id <> s.id
-            AND c.effective && tstzrange(${startTs}::timestamptz, ${endTs}::timestamptz, '[]')
-            -- why(invariant): only a card that outranks the chosen one (own region over global, then a higher version) would price part of the session; a global card under a region card never does.
-            AND ((c.region_id IS NOT NULL AND s.region_id IS NULL)
-                 OR ((c.region_id IS NOT NULL) = (s.region_id IS NOT NULL) AND c.version > s.version))
-       )
+    -- why(invariant): a card that changes no line the session is priced by (one shadowed by a higher tier) leaves the lines as they were, so it does not cost the session its prices.
+    SELECT l.unit, l.model, l.unit_qty::text AS unit_qty, l.unit_cost_usd::text AS unit_cost_usd
+      FROM lines l
+     WHERE l.at = ${startTs}::timestamptz
+       AND (SELECT count(DISTINCT s) FROM sig) = 1
+       AND NOT EXISTS (SELECT 1 FROM sig WHERE s = '[]'::jsonb)
   `)
   return [...rows].map((r) => ({
     unit: String(r.unit),
     model: r.model === null ? null : String(r.model),
     unit_qty: Number(r.unit_qty),
     unit_cost_usd: Number(r.unit_cost_usd),
+    scope: CLAUDE_CARD,
   }))
 }
 
@@ -778,13 +1070,21 @@ export function fetchOutputCohort(
   const hit = cohortCache.get(key)
   if (hit) return hit
   const patterns = catalog.filter((c) => c.tier === tier).map((c) => `%${c.model_pattern.toLowerCase()}%`)
+  const allPatterns = catalog.map((c) => `%${c.model_pattern.toLowerCase()}%`)
+  const allTiers = catalog.map((c) => c.tier)
+  const allOrders = catalog.map((c) => String(c.sort_order))
   const exact = [...MAIN_EXACT]
   const prefixes = MAIN_PREFIXES.filter((p) => p !== 'agent:').map((p) => `${p}%`)
   const read = (async (): Promise<OutputCohort> => {
     if (!patterns.length) return { tier, people: 0, median: 0, p75: 0 }
+    // why(invariant): a model belongs to the tier of its winning catalogue entry (lowest sort_order, then catalogue order), the rule resolveTier applies, so a Flash or mini build matched by a broader frontier pattern stays out of the frontier cohort.
     const rows = await tx.execute<CohortRow>(sql`
-      WITH per AS (
-        SELECT scope_id,
+      WITH cat AS (
+        SELECT c.pat, c.tier, c.ord::int AS ord, c.idx
+          FROM unnest(${sql.param(allPatterns)}::text[], ${sql.param(allTiers)}::text[], ${sql.param(allOrders)}::text[])
+               WITH ORDINALITY AS c(pat, tier, ord, idx)
+      ), per_model AS (
+        SELECT scope_id, lower(model) AS m,
                SUM(total_cost_usd) AS spend,
                SUM(total_cost_usd) FILTER (WHERE token_type = 'output') AS output
         FROM attribution_aggregate
@@ -794,8 +1094,13 @@ export function fetchOutputCohort(
           AND lower(model) LIKE ANY (${sql.param(patterns)}::text[])
           AND (lower(trim(query_source)) = ANY (${sql.param(exact)}::text[])
                OR lower(trim(query_source)) LIKE ANY (${sql.param(prefixes)}::text[]))
+        GROUP BY scope_id, lower(model)
+      ), per AS (
+        SELECT scope_id, SUM(spend) AS spend, SUM(output) AS output
+        FROM per_model p
+        WHERE (SELECT c.tier FROM cat c WHERE p.m LIKE c.pat ORDER BY c.ord, c.idx LIMIT 1) = ${tier}
         GROUP BY scope_id
-        HAVING SUM(total_cost_usd) >= ${THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD}
+        HAVING SUM(spend) >= ${THRESHOLDS.OUTPUT_HEAVY_MIN_SPEND_USD}
       )
       SELECT COUNT(*)::text AS people,
              percentile_cont(0.5)  WITHIN GROUP (ORDER BY COALESCE(output, 0) / spend)::text AS median,

@@ -4,7 +4,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, sep } from 'node:path'
 import ts from 'typescript'
 
-export const SOURCE_ROOTS = ['app', 'server', 'shared', 'lib', 'plugin', 'copilot-plugin', 'scripts', 'drizzle']
+export const SOURCE_ROOTS = ['app', 'server', 'shared', 'lib', 'plugin', 'copilot-plugin', 'codex-plugin', 'scripts', 'drizzle']
 export const TEST_ROOTS = ['tests']
 
 const EXTENSIONS = new Set(['.ts', '.tsx', '.mts', '.cts', '.js', '.jsx', '.mjs', '.cjs', '.vue', '.sql', '.sh', '.ps1', '.py', '.css'])

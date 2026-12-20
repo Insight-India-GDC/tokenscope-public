@@ -143,7 +143,7 @@ describe('IA invariants', () => {
 describe('policyNavItemsFor — the System "editable settings" links', () => {
   const policies = [
     'report-access', 'detection-thresholds', 'project-lifecycle', 'directory-exclusions',
-    'rate-cards', 'provider-governance', 'client-connection', 'preview-features',
+    'rate-cards', 'provider-governance', 'classification', 'client-connection', 'preview-features',
   ].map((id) => allAdminNavItems().find((i) => i.testid === id)!)
 
   it('offers a platform admin every Policies page, in sidebar order', () => {

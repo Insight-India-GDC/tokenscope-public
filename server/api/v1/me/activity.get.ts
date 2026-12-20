@@ -34,6 +34,7 @@ export default defineEventHandler(async (event): Promise<ActivityListResponse> =
             cursor,
             withBreakdowns: true,
             withDeviceNames: true,
+            withBackfilledMark: true,
             withCountsTowards: on['ai-budget'],
             m365: on['m365-copilot'],
             today: requestClock(event).today,

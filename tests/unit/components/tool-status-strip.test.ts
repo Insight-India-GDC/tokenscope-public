@@ -178,4 +178,18 @@ describe('HomeToolStatusStrip', () => {
     expect(w.find('[data-testid="home-tool-claude-code"]').exists()).toBe(true)
     expect(w.find('[data-testid="home-tool-copilot-cli"]').exists()).toBe(false)
   })
+
+  it('lists Codex when enabled, with a Connect button that opens the Codex guide', async () => {
+    const { w } = mountStrip({ instances: [] }, [...BOTH, { tool: 'codex' as const, enabled: true }])
+    await flushPromises()
+    expect(w.find('[data-testid="home-tool-codex"]').text()).toContain('OpenAI Codex')
+    await w.find('[data-testid="home-tool-connect-codex"]').trigger('click')
+    expect(w.emitted('connect')?.at(-1)).toEqual(['codex'])
+  })
+
+  it('omits Codex when the deployment has not enabled it', async () => {
+    const { w } = mountStrip({ instances: [] }, [...BOTH, { tool: 'codex' as const, enabled: false }])
+    await flushPromises()
+    expect(w.find('[data-testid="home-tool-codex"]').exists()).toBe(false)
+  })
 })

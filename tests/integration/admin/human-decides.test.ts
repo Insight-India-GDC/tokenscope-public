@@ -12,6 +12,7 @@ import topupWarnPut from '../../../server/api/v1/admin/settings/topup-warning.pu
 import topupWarnGet from '../../../server/api/v1/admin/settings/topup-warning.get'
 import lifecyclePut from '../../../server/api/v1/admin/settings/project-lifecycle.put'
 import regionLifecyclePut from '../../../server/api/v1/admin/regions/[id]/project-lifecycle.put'
+import { projectPoolCents } from '../../../server/allocations/pool-total'
 
 let t: TestDb
 let regionId: string
@@ -292,5 +293,69 @@ describe('item 5: project lifecycle settings beyond the old bound', () => {
 
   it('a region admin still cannot set the company default', async () => {
     await expect(lifecyclePut(ev({ method: 'PUT', body: { grace_hours: 720, warn_days: 7 }, session: plainAdmin() }))).rejects.toMatchObject({ statusCode: 403 })
+  })
+})
+
+describe('the pool the caps are warned against is the largest month, not every top-up added once', () => {
+  const BASELINE = '[2031-01-01T00:00:00Z,2031-03-01T00:00:00Z)'
+  let monthlyProject = ''
+  let monthlyPool = ''
+  let evtId = ''
+  const topup = async (usd: string, range: string) => {
+    await t.db.insert(schema.allocation).values({ scopeType: 'project', scopeId: monthlyProject, budgetUsd: usd, effective: range, allocationKind: 'top-up', auditEventId: evtId })
+  }
+  const poolUsd = async () => (await projectPoolCents(t.db as never, monthlyProject, BASELINE, '1000.00')) / 100
+
+  beforeAll(async () => {
+    const [p] = await t.db
+      .insert(schema.project)
+      .values({ code: 'HD-MONTHS', codeHash: 'h-hd-months', displayName: 'Pool By Month', type: 'billable', regionId, costOwningUnitId: ouId })
+      .returning()
+    monthlyProject = p!.id
+    const [evt] = await t.db
+      .insert(schema.auditEvent)
+      .values({ eventType: 'allocation-created', actorTeammateId: adminId, subjectKind: 'project', subjectId: monthlyProject, payload: { seed: true } })
+      .returning({ id: schema.auditEvent.id })
+    evtId = evt!.id
+    const [pool] = await t.db
+      .insert(schema.allocation)
+      .values({ scopeType: 'project', scopeId: monthlyProject, budgetUsd: '1000.00', effective: BASELINE, allocationKind: 'baseline', auditEventId: evtId })
+      .returning({ id: schema.allocation.id })
+    monthlyPool = pool!.id
+  })
+
+  it('a $1,000 baseline with a $500 January top-up and a $500 February top-up is a $1,500 pool, on the read and the route', async () => {
+    await topup('500.00', '[2031-01-05T00:00:00Z,2031-01-20T00:00:00Z)')
+    await topup('500.00', '[2031-02-03T00:00:00Z,2031-02-25T00:00:00Z)')
+    expect(await poolUsd()).toBe(1500)
+    const g = (await allocationGet(ev({ method: 'GET', id: monthlyPool, session: admin() }))) as { pool_total_usd: number | null }
+    expect(g.pool_total_usd).toBe(1500)
+  })
+
+  it('a top-up ending exactly at 1 February counts in January only', async () => {
+    await topup('100.00', '[2031-02-10T00:00:00Z,2031-02-12T00:00:00Z)')
+    expect(await poolUsd()).toBe(1600)
+    await topup('50.00', '[2031-01-29T00:00:00Z,2031-02-01T00:00:00Z)')
+    expect(await poolUsd()).toBe(1600)
+  })
+
+  it('a top-up after the last month of the baseline adds nothing', async () => {
+    await topup('900.00', '[2031-03-01T00:00:00Z,2031-04-01T00:00:00Z)')
+    expect(await poolUsd()).toBe(1600)
+  })
+
+  it('a baseline set later in the focused range wins its month: $1,000 changed to $1,500 from 15 Feb reads February as $1,500, never $2,500', async () => {
+    const [p] = await t.db
+      .insert(schema.project)
+      .values({ code: 'HD-CHANGED', codeHash: 'h-hd-changed', displayName: 'Pool Changed', type: 'billable', regionId, costOwningUnitId: ouId })
+      .returning()
+    const focused = '[2032-01-01T00:00:00Z,2032-02-15T00:00:00Z)'
+    const base = (usd: string, range: string) =>
+      t.db.insert(schema.allocation).values({ scopeType: 'project', scopeId: p!.id, budgetUsd: usd, effective: range, allocationKind: 'baseline', auditEventId: evtId })
+    await base('1000.00', focused)
+    await base('1500.00', '[2032-02-15T00:00:00Z,2032-04-01T00:00:00Z)')
+    expect((await projectPoolCents(t.db as never, p!.id, focused, '1000.00')) / 100).toBe(1500)
+    await t.db.insert(schema.allocation).values({ scopeType: 'project', scopeId: p!.id, budgetUsd: '700.00', effective: '[2032-01-10T00:00:00Z,2032-01-20T00:00:00Z)', allocationKind: 'top-up', auditEventId: evtId })
+    expect((await projectPoolCents(t.db as never, p!.id, focused, '1000.00')) / 100).toBe(1700)
   })
 })

@@ -1,6 +1,7 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import {
   normaliseSeatDay,
+  normaliseMetricsCreditLine,
   enumerateDays,
   categoriseSku,
   seatLicenseOrg,
@@ -68,6 +69,18 @@ describe('categoriseSku', () => {
 
   it('defaults unknown SKUs to the interactive lane', () => {
     expect(categoriseSku(usageItem({ product: '', sku: 'Something New' }))).toBe('copilot_interactive')
+  })
+
+  it('maps a code-review model, sku or product to the code-review lane', () => {
+    expect(categoriseSku(usageItem({ model: 'Code Review model' }))).toBe('copilot_code_review')
+    expect(categoriseSku(usageItem({ sku: 'code_review' }))).toBe('copilot_code_review')
+    expect(categoriseSku(usageItem({ product: 'CODE-REVIEW', sku: '' }))).toBe('copilot_code_review')
+  })
+
+  it('keeps a coding-agent sku on the coding agent even with a code-review model', () => {
+    expect(categoriseSku(usageItem({ sku: 'Copilot Coding Agent', model: 'Code Review model' }))).toBe(
+      'copilot_coding_agent',
+    )
   })
 })
 
@@ -204,10 +217,64 @@ describe('normaliseSeatDay', () => {
     expect(byCat.copilot_coding_agent!.unit.quantity).toBe(40)
   })
 
+  it('splits all three surfaces into lines that sum to the day total, each with its own items', () => {
+    const interactive = usageItem({ sku: 'Copilot AI Credits', grossQuantity: 100, grossAmount: 1 })
+    const review = usageItem({ sku: 'Copilot AI Credits', model: 'Code Review model', grossQuantity: 30, grossAmount: 0.3 })
+    const agent = usageItem({ sku: 'Copilot Coding Agent', grossQuantity: 40, grossAmount: 0.4 })
+    const lines = normaliseSeatDay({ ...base, chargebackExempt: false, usageItems: [interactive, review, agent] })
+    expect(lines).toHaveLength(3)
+    const byCat = Object.fromEntries(lines.map((l) => [l.category, l]))
+    expect(byCat.copilot_interactive!.surfaces).toEqual(['interactive'])
+    expect(byCat.copilot_code_review!.surfaces).toEqual(['code-review'])
+    expect(byCat.copilot_coding_agent!.surfaces).toEqual(['coding-agent'])
+    expect((byCat.copilot_interactive!.raw as { items: GithubUsageItem[] }).items).toEqual([interactive])
+    expect((byCat.copilot_code_review!.raw as { items: GithubUsageItem[] }).items).toEqual([review])
+    expect((byCat.copilot_coding_agent!.raw as { items: GithubUsageItem[] }).items).toEqual([agent])
+    const total = lines.reduce((s, l) => s + Number(l.amountUsd), 0)
+    expect(total).toBeCloseTo(1.7, 6)
+  })
+
   it('preserves the verbatim usage items in raw for audit', () => {
     const items = [usageItem()]
     const [l] = normaliseSeatDay({ ...base, chargebackExempt: false, usageItems: items })
     expect((l!.raw as { items: GithubUsageItem[] }).items).toEqual(items)
     expect((l!.raw as { login: string }).login).toBe('octocat')
+  })
+})
+
+describe('normaliseMetricsCreditLine surfaces', () => {
+  const args = {
+    enterpriseRef: 'acme-partner-demo',
+    teammateId: '33333333-3333-3333-3333-333333333333',
+    periodDate: '2026-06-07',
+    credits: 250,
+    login: 'octocat',
+    chargebackExempt: false,
+  }
+
+  it('prices the credits at one cent and keeps the interactive category', () => {
+    const l = normaliseMetricsCreditLine({ ...args, raw: { used_cli: true } })
+    expect(l.category).toBe('copilot_interactive')
+    expect(Number(l.amountUsd)).toBeCloseTo(2.5, 6)
+  })
+
+  it('labels a passive-only code-review user as code review', () => {
+    const l = normaliseMetricsCreditLine({ ...args, raw: { used_copilot_code_review_passive: true } })
+    expect(l.surfaces).toEqual(['code-review'])
+    expect(l.category).toBe('copilot_interactive')
+  })
+
+  it('labels every surface used, in a fixed order', () => {
+    const l = normaliseMetricsCreditLine({
+      ...args,
+      raw: { used_copilot_cloud_agent: true, used_copilot_code_review_active: true, used_chat: true },
+    })
+    expect(l.surfaces).toEqual(['interactive', 'code-review', 'coding-agent'])
+  })
+
+  it('gives no label when the flags are missing or false', () => {
+    expect(normaliseMetricsCreditLine({ ...args, raw: {} }).surfaces).toEqual([])
+    expect(normaliseMetricsCreditLine({ ...args, raw: { used_cli: false } }).surfaces).toEqual([])
+    expect(normaliseMetricsCreditLine({ ...args, raw: null }).surfaces).toEqual([])
   })
 })

@@ -5,8 +5,9 @@ import { hashSessionToken, constantTimeEqualHex } from './hmac'
 import { oauthClient, oauthAuthCode, oauthToken } from '../../drizzle/schema'
 import { clientNameSchema, MAX_REDIRECT_URIS, REDIRECT_URI_MAX_LEN } from '../../shared/schemas/oauth'
 import { deviceBoundEmitSql } from './emit-revocation'
+import { isAdminRole } from '../../shared/auth/roles'
 
-export const OAUTH_SCOPES = ['tokenscope.read', 'tokenscope.tag', 'tokenscope.emit'] as const
+export const OAUTH_SCOPES = ['tokenscope.read', 'tokenscope.tag', 'tokenscope.emit', 'tokenscope.admin'] as const
 export type OAuthScope = (typeof OAUTH_SCOPES)[number]
 
 export function isValidScope(s: string): s is OAuthScope {
@@ -16,11 +17,19 @@ export function isValidScope(s: string): s is OAuthScope {
 // why(security): tokenscope.emit is excluded here so the durable emit credential never issues over the LLM-adjacent consent flow.
 export const INTERACTIVE_GRANTABLE_SCOPES: readonly string[] = ['tokenscope.read', 'tokenscope.tag']
 
-export function computeGrantedScopes(scopeParam: string | undefined): OAuthScope[] {
+export const ADMIN_SCOPE = 'tokenscope.admin'
+
+// why(security): tokenscope.admin is granted only when asked for AND the consenting teammate is an admin; anyone else gets the rest without it.
+export function computeGrantedScopes(scopeParam: string | undefined, role?: string | null): OAuthScope[] {
   if (!scopeParam) return ['tokenscope.read']
-  return scopeParam
-    .split(' ')
-    .filter((s): s is OAuthScope => Boolean(s) && (INTERACTIVE_GRANTABLE_SCOPES as readonly string[]).includes(s))
+  const grantable = (s: string): boolean =>
+    (INTERACTIVE_GRANTABLE_SCOPES as readonly string[]).includes(s) || (s === ADMIN_SCOPE && isAdminRole(role))
+  const seen = new Set<string>()
+  return scopeParam.split(' ').filter((s): s is OAuthScope => {
+    if (!s || !grantable(s) || seen.has(s)) return false
+    seen.add(s)
+    return true
+  })
 }
 
 export const AUTH_CODE_TTL_MS = 5 * 60 * 1000

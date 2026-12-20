@@ -67,6 +67,7 @@ watch(drawerOpen, (open) => {
           <AdminSectionTabs />
         </div>
 
+        <AdminClassificationBanner />
         <UiRateLimitNotice />
         <main id="admin-main" class="flex-1">
           <slot />

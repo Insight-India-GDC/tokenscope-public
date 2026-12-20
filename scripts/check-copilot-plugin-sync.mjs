@@ -12,6 +12,7 @@ const FILES = [
   'copilot-session.mjs',
   'copilot-emit.mjs',
   'copilot-usage.mjs',
+  'copilot-capture-marker.mjs',
   'is-main.mjs',
   'otlp-logs.mjs',
   'copilot-redeem.mjs',
@@ -28,6 +29,12 @@ const FILES = [
   'claude-config-dir.mjs',
   'device-store.mjs',
   'trusted-git.mjs',
+  'work-rules.mjs',
+  'work-detect.mjs',
+  'work-client.mjs',
+  'work-feed.mjs',
+  'work-status.mjs',
+  'repo-fingerprint.mjs',
 ]
 
 const SYNC_NOTE_SIGNATURE =

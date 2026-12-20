@@ -570,3 +570,25 @@ describe('/me/projects/summary — the list-band operands (T20)', () => {
     expect(s.untagged_usd).toBe('0.00')
   })
 })
+
+describe('/me/projects/{code}: the budget of the chosen period (#1208)', () => {
+  const allocationOf = async (url: string) =>
+    Number(((await getProject(url)) as unknown as { budget: { allocation_usd: string } }).budget.allocation_usd)
+
+  it("a past month reads that month's budget, and a range over two months adds both", async () => {
+    const [audit] = await t.db
+      .insert(schema.auditEvent)
+      .values({ eventType: 'allocation-created', actorSystem: 'test', payload: {} })
+      .returning()
+    const pool = (budgetUsd: string, effective: string, allocationKind: 'baseline' | 'top-up') =>
+      ({ scopeType: 'project' as const, scopeId: projectId, teammateId: null, budgetUsd, effective, allocationKind, auditEventId: audit!.id })
+    await t.db.insert(schema.allocation).values([
+      pool('40.00', '[2026-03-01T00:00:00Z,2026-04-01T00:00:00Z)', 'baseline'),
+      pool('60.00', '[2026-04-01T00:00:00Z,2026-05-01T00:00:00Z)', 'baseline'),
+      pool('15.00', '[2026-04-03T00:00:00Z,2026-04-10T00:00:00Z)', 'top-up'),
+    ])
+    expect(await allocationOf('/x?month=2026-03')).toBe(40)
+    expect(await allocationOf('/x?month=2026-04')).toBe(75)
+    expect(await allocationOf('/x?from=2026-03-15&to=2026-04-05')).toBe(115)
+  })
+})

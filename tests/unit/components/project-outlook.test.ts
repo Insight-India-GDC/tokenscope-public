@@ -80,6 +80,17 @@ describe('ProjectOutlook', () => {
     expect(w.find('[data-testid="outlook-tool-claude-code"]').text()).toContain('tagged by session')
   })
 
+  it('shows assigned Codex provider dollars without an estimate label', () => {
+    const o = outlook(null)
+    o.by_tool = [{
+      tool: 'codex',
+      label: 'OpenAI Codex',
+      total_usd: '400.00',
+      bases: [{ basis: 'assignment', label: 'assigned afterwards', cost_usd: '400.00' }],
+    }]
+    expect(mountIt(o).get('[data-testid="outlook-tool-codex"]').text()).toBe('OpenAI Codex$400assigned afterwards $400')
+  })
+
   it('has loading and error states, and the error offers a retry', async () => {
     expect(mountIt(null, 'loading').find('[data-testid="outlook-loading"]').exists()).toBe(true)
     const w = mountIt(null, 'error')
@@ -94,7 +105,7 @@ describe('ProjectOutlook', () => {
     expect(mountIt(outlook([])).find('[data-testid="outlook-requests-none"]').exists()).toBe(true)
     const w = mountIt(outlook([row('r1')]))
     expect(w.find('[data-testid="outlook-requests-card"]').text()).toContain('Priya Nair')
-    expect(w.find('[data-testid="outlook-leaves"]').text()).toBe('Approving the request as asked adds $400 and leaves $1,000 to spend to the end.')
+    expect(w.find('[data-testid="outlook-leaves"]').text()).toBe('Approving the request as asked adds $400 a month and leaves $1,000 to spend to the end.')
   })
 
   it('approves through the existing route and asks the page to reload', async () => {

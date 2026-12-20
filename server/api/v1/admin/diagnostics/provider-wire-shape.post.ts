@@ -1,4 +1,4 @@
-import { defineEventHandler, getHeader } from 'h3'
+import { createError, defineEventHandler, getHeader } from 'h3'
 import { z } from 'zod'
 import { readValidated } from '../../../../utils/validated-body'
 import { requireRole } from '../../../../auth/rbac'
@@ -8,6 +8,7 @@ import { recordAuditEvent } from '../../../../db/audit'
 import { isRealUtcDay } from '#shared/schemas/activity'
 import {
   runWireShapeProbe,
+  runOpenaiWireShapeProbe,
   defaultProbeDay,
   STORED_DEFAULT_WINDOW_DAYS,
   STORED_DEFAULT_ROW_LIMIT,
@@ -27,7 +28,14 @@ const Body = z.object({
     .optional(),
   storedWindowDays: z.number().int().min(1).max(365).default(STORED_DEFAULT_WINDOW_DAYS),
   storedRowLimit: z.number().int().min(1).max(STORED_MAX_ROW_LIMIT).default(STORED_DEFAULT_ROW_LIMIT),
-})
+  openaiEnterpriseId: z.uuid().optional(),
+}).refine(
+  (body) => !body.openaiEnterpriseId || body.mode === 'live',
+  { path: ['mode'], message: 'OpenAI workspace diagnostics require live mode' },
+).refine(
+  (body) => !body.openaiEnterpriseId || !body.day || body.day <= defaultProbeDay(),
+  { path: ['day'], message: 'OpenAI workspace diagnostics require a closed UTC day' },
+)
 
 function auditSurfaces(report: WireShapeReport): Record<string, unknown>[] {
   const rows: Record<string, unknown>[] = []
@@ -65,7 +73,7 @@ export default defineEventHandler(async (event) => {
         eventType,
         actorTeammateId: caller.teammateId,
         subjectKind: 'provider-wire-shape',
-        subjectId: null,
+        subjectId: body.openaiEnterpriseId ?? null,
         payload,
         ipAddress: ip,
         userAgent: ua,
@@ -76,12 +84,15 @@ export default defineEventHandler(async (event) => {
 
   let report
   try {
-    report = await runWireShapeProbe((fn) => withRequestRls(event, fn), {
+    report = body.openaiEnterpriseId
+      ? await runOpenaiWireShapeProbe((fn) => withRequestRls(event, fn), body.openaiEnterpriseId, day)
+      : await runWireShapeProbe((fn) => withRequestRls(event, fn), {
       mode: body.mode,
       day,
       storedWindowDays: body.storedWindowDays,
       storedRowLimit: body.storedRowLimit,
     })
+    if (!report) throw createError({ statusCode: 404, statusMessage: 'OpenAI workspace connection not found' })
   } catch (err) {
     await audit('provider-wire-shape-probed', {
       ...request,

@@ -22,10 +22,10 @@ import { projectAssignedLines } from '../../../../assignments/read'
 import {
   ONE_PROJECT_PAGE,
   completeOneProjectSpend,
-  completeProjectModelMix,
   projectAssignedFreshness,
 } from '../../../../usage/complete-spend'
 import { fetchProjectAllocation } from '../../../../usage/consumption'
+import { archivedThroughOnce, spendModelMix, toModelRows } from '../../../../usage/spend'
 import { providerStatesForWindow } from '../../../../reports/settling'
 import { reportCoverageMeta } from '../../../../reports/coverage-meta'
 import { MONTH_REGEX, monthKeyUtc } from '../../../../utils/period'
@@ -167,8 +167,8 @@ export default defineEventHandler(async (event) => {
         const lastDay = new Date(Date.parse(win.endIso) - 1).toISOString().slice(0, 10)
         const [spend, allocation, modelMix, contribution, coverage, assignedFreshness, agentTotals] = await Promise.all([
           completeOneProjectSpend(tx, admission.project.id, window, ONE_PROJECT_PAGE),
-          fetchProjectAllocation(tx, admission.project.id),
-          completeProjectModelMix(tx, admission.project.id, window, ONE_PROJECT_PAGE),
+          fetchProjectAllocation(tx, admission.project.id, window),
+          spendModelMix(tx, { scope: { projectIds: [admission.project.id], read: ONE_PROJECT_PAGE }, window, clock, archivedThrough: archivedThroughOnce(tx) }).then((m) => toModelRows(m.rows)),
           fetchProjectContribution(tx, admission, win, {
             grants,
             teammateId: session.teammateId,

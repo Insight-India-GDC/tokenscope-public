@@ -1,3 +1,6 @@
+import { CODEX_MIXED_MODELS } from '../usage/openai-surface'
+import { COPILOT_CODE_REVIEW_MODEL_KEY } from '../usage/model-key'
+
 export type ModelFamily = 'fable' | 'opus' | 'sonnet' | 'haiku' | 'gpt' | 'other'
 
 export interface ModelDisplay {
@@ -27,8 +30,11 @@ function versionBefore(segments: string[], familyIdx: number): string {
 }
 
 export function modelDisplay(modelId: string): ModelDisplay {
-  const id = (modelId || '').toLowerCase().trim()
+  // why(provider): Vertex AI names a Claude model with an @date suffix (claude-sonnet-4-6@20250929), which is no part of its version.
+  const id = (modelId || '').toLowerCase().trim().replace(/@.*$/, '')
   if (!id) return { label: '—', family: 'other' }
+  if (id === CODEX_MIXED_MODELS) return { label: 'Codex · mixed models', family: 'other' }
+  if (id === COPILOT_CODE_REVIEW_MODEL_KEY) return { label: 'Copilot code review', family: 'other' }
 
   const claudeIdx = id.indexOf('claude')
   if (claudeIdx >= 0) {
@@ -44,8 +50,13 @@ export function modelDisplay(modelId: string): ModelDisplay {
 
   const gpt = /(?:^|[./:])gpt[-_]?([a-z0-9.-]*)/.exec(id)
   if (gpt) {
-    const v = (gpt[1] ?? '').replace(/-/g, '.').replace(/\.$/, '')
-    return { label: v ? `GPT-${v}` : 'GPT', family: 'gpt' }
+    const parts = (gpt[1] ?? '').split('-').filter(Boolean)
+    let n = 0
+    while (n < parts.length && /^[\d.]+[a-z]?$/.test(parts[n]!) && parts[n]!.length < 4) n++
+    const version = parts.slice(0, n).join('.').replace(/\.$/, '')
+    const names = parts.slice(n).filter((p) => !/^\d+$/.test(p)).map((p) => p[0]!.toUpperCase() + p.slice(1))
+    const head = version ? `GPT-${version}` : 'GPT'
+    return { label: names.length ? `${head} ${names.join(' ')}` : head, family: 'gpt' }
   }
 
   return { label: modelId, family: 'other' }

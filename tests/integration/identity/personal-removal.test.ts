@@ -30,6 +30,9 @@ let projectId = ''
 let previousKey: string | undefined
 
 const OLD = '2024-01-15T00:00:00Z'
+const OPENAI_WORKSPACE = '9a1e0000-0000-4000-8000-000000000091'
+const OTHER_OPENAI_WORKSPACE = '9a1e0000-0000-4000-8000-000000000092'
+const OPENAI_USER = 'personal-removal-fixture'
 const STATUS_OPTS = { enabled: true, retentionMonths: 13 }
 const run = (over: Record<string, unknown> = {}) => runPersonalFieldRemoval(t.db, { enabled: true, retentionMonths: 13, ...over })
 
@@ -87,6 +90,31 @@ async function spend(id: string, day: string) {
     VALUES (${id}::uuid, ${day}::date, 'claude-code', 1, 1, 1, 'anthropic-analytics-api')`
 }
 
+async function openaiUsage(opts: {
+  personId?: string
+  workspace?: string
+  active?: boolean
+  day?: string
+  held?: boolean
+}) {
+  const [connection] = await t.client<{ id: string }[]>`
+    INSERT INTO provider_enterprise (provider, external_id, display_name, openai_billing_plan)
+    VALUES ('openai', ${opts.workspace ?? OPENAI_WORKSPACE}, 'OpenAI test', 'enterprise-usd')
+    RETURNING id::text AS id`
+  if (opts.personId) {
+    await t.client`INSERT INTO openai_workspace_user
+      (connection_id, provider_user_id, teammate_id, active_member, last_seen_at)
+      VALUES (${connection!.id}::uuid, ${OPENAI_USER}, ${opts.personId}::uuid, ${opts.active ?? false}, now())`
+  }
+  if (opts.day) {
+    await t.client`INSERT INTO openai_workspace_usage_day (connection_id, usage_day, billing_plan, pulled_at)
+      VALUES (${connection!.id}::uuid, ${opts.day}::date, 'enterprise-usd', now())`
+    await t.client`INSERT INTO openai_workspace_daily_usage
+      (connection_id, usage_day, provider_user_id, client_id, total_tokens, identity_held)
+      VALUES (${connection!.id}::uuid, ${opts.day}::date, ${OPENAI_USER}, 'CODEX_CLI', 100, ${opts.held ?? false})`
+  }
+}
+
 beforeAll(async () => {
   previousKey = process.env.NUXT_HMAC_SESSION_KEY
   useKey(randomBytes(48).toString('base64'))
@@ -111,10 +139,13 @@ afterAll(async () => {
 
 beforeEach(async () => {
   useKey(process.env.NUXT_HMAC_SESSION_KEY)
+  await t.client`DELETE FROM provider_enterprise
+    WHERE provider = 'openai' AND external_id IN (${OPENAI_WORKSPACE}, ${OTHER_OPENAI_WORKSPACE})`
   await t.client`DELETE FROM actual_spend`
   await t.client`DELETE FROM pending_placement`
   await t.client`DELETE FROM report_access_grant`
   await t.client`DELETE FROM cou_owner`
+  await t.client`DELETE FROM repo_project_map`
   await t.client`DELETE FROM project_assignment`
   await t.client`DELETE FROM person_default_project`
   await t.client`DELETE FROM inbox_item`
@@ -316,6 +347,13 @@ describe('who is kept, and the reason it names', () => {
     await expectKept(p.id, 'person-record')
   })
 
+  it('person-record: bound a repository to a project', async () => {
+    const p = await person()
+    await t.client`INSERT INTO repo_project_map (repo_provider, repo_full_name, project_id, bound_by)
+      VALUES ('github', 'acme/removal-fixture', ${projectId}::uuid, ${p.id}::uuid)`
+    await expectKept(p.id, 'person-record')
+  })
+
   it('waiting-bill: an unplaced bill is waiting for the email', async () => {
     const p = await person()
     await t.client`INSERT INTO pending_placement (provider, identity_email, tool, date, cost_usd, actual_source)
@@ -335,6 +373,29 @@ describe('who is kept, and the reason it names', () => {
     const p = await person()
     await spend(p.id, new Date().toISOString().slice(0, 10))
     await expectKept(p.id, 'recent-usage')
+  })
+
+  it('keeps the fields of an active OpenAI workspace member with no usage', async () => {
+    const p = await person()
+    await openaiUsage({ personId: p.id, active: true })
+    await expectKept(p.id, 'openai-membership')
+  })
+
+  it('keeps a departed OpenAI member with recent provider usage even while attribution is held', async () => {
+    const p = await person()
+    await openaiUsage({ personId: p.id, day: new Date().toISOString().slice(0, 10), held: true })
+    await expectKept(p.id, 'recent-usage')
+  })
+
+  it('removes fields for a departed OpenAI member with only old usage and keeps the historical link', async () => {
+    const p = await person()
+    await openaiUsage({ personId: p.id, day: '2024-02-01' })
+    await openaiUsage({ workspace: OTHER_OPENAI_WORKSPACE, day: new Date().toISOString().slice(0, 10) })
+    expect((await run()).removed).toBe(1)
+    expect((await row(p.id)).removed).toBe(true)
+    const [link] = await t.client`SELECT teammate_id::text FROM openai_workspace_user
+      WHERE provider_user_id = ${OPENAI_USER}`
+    expect(link).toEqual({ teammate_id: p.id })
   })
 
   it('usage from before the window does not hold the person', async () => {
@@ -512,6 +573,12 @@ describe('every column that references a teammate is either checked or on the ig
     'topup_warning_setting', 'usage_assignment_share', 'worker_enablement', 'usage_unit_placement', 'placement_evidence',
     'directory_region_rule', 'reporting_snapshot', 'tagging_guidance', 'agent', 'agent_project_link',
     'project_budget_end_ack', 'financial_year_setting',
+    // why(invariant): FinOps savings rows are a nightly snapshot derived from usage and cascade with the teammate, so they never hold a removal back.
+    'finops_lever_day',
+    // why(invariant): campaign owners, archivers and note authors are FinOps staff named the way the audit log names them, so the reference never holds a removal back.
+    'finops_campaign', 'finops_annotation',
+    // why(invariant): an import's record holds counters and ids only, like the ledger rows it wrote, so it never holds a removal back.
+    'instance_usage_import',
   ])
 
   it('lists no foreign key to teammate that the eligibility check neither reads nor ignores', async () => {

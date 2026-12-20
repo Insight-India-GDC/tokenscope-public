@@ -28,18 +28,24 @@ vi.mock('../../../server/usage/project-outlook-reads', () => ({
   fetchProjectBudgetHistory: async () => [],
   fetchProjectFrameBudget: async (_tx: unknown, _id: string, span: unknown) => {
     seen.budgetSpan.push(span)
-    return 1000
+    return { budgetUsd: 1000, approvalMonths: 1 }
   },
-  completeProjectSpendByDay: async (_tx: unknown, _id: string, w: unknown) => {
-    seen.dailyWindow.push(w)
-    return seen.daily
-  },
-  completeProjectSpendByToolBasis: async () => ({ rows: [], unpricedMonths: [] }),
   fetchProjectOlderSpend: async () => ({ daily: new Map(), tools: [], kinds: [], dollarsIncomplete: null, unpricedMonths: [] }),
 }))
-vi.mock('../../../server/usage/complete-spend', async (importOriginal) => ({
-  ...(await importOriginal<typeof import('../../../server/usage/complete-spend')>()),
-  completeProjectSpendByActivity: async () => [],
+const floor = { archivedThrough: null, windowReachesBelow: false }
+vi.mock('../../../server/usage/spend', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../../server/usage/spend')>()),
+  spendDaily: async (_tx: unknown, q: { window: unknown }) => {
+    seen.dailyWindow.push(q.window)
+    return {
+      rows: [...seen.daily].map(([day, usd]) => ({ key: day, label: day, dims: { day }, usd, tokens: 0, interactions: 0, measured: true, unpricedTokens: 0, gaps: [], sources: [] })),
+      floor,
+    }
+  },
+  spendByToolBasis: async () => ({ rows: [], dollarsIncomplete: null, unpricedMonths: [], floor }),
+  spendByActivity: async () => ({ rows: [], floor }),
+  defaultProjectMoney: async () => new Map(),
+  spendDefaultActivityMove: async () => null,
 }))
 
 const { default: meOutlook } = await import('../../../server/api/v1/me/projects/[code]/outlook.get')
@@ -87,7 +93,7 @@ describe('the budget outlook answers for the page window', () => {
     expect(o.budget_request_prefill).toBeNull()
     expect(o.requests).toBeNull()
     expect(seen.dailyWindow).toEqual([{ startIso: '2026-11-01T00:00:00.000Z', endIso: '2026-12-01T00:00:00.000Z' }])
-    expect(seen.budgetSpan).toEqual([{ at: '2026-11-30T23:59:59.999Z' }])
+    expect(seen.budgetSpan).toEqual([{ fromDay: '2026-11-01', toDay: '2026-11-30' }])
   })
 
   it('the current month, no month at all and a future month keep the live month frame', async () => {
@@ -98,7 +104,7 @@ describe('the budget outlook answers for the page window', () => {
       expect(o.frame.range_note, url).toBeUndefined()
       expect(o.frame.from, url).toBe('2026-12-01')
       expect(o.sentence, url).toContain("this month's AI budget")
-      expect(seen.budgetSpan, url).toEqual([{ at: '2026-12-03T10:00:00.000Z' }])
+      expect(seen.budgetSpan, url).toEqual([{ fromDay: '2026-12-01', toDay: '2026-12-31' }])
     }
   })
 

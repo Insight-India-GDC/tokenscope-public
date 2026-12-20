@@ -270,7 +270,7 @@ moves new rows only; older rows stay in `log-<name>`.
    private-link network sweep, worker failures, worker durations against the
    dispatch budget and the telemetry workspace's daily cap, and pushes **critical**
    conditions to the ntfy topic in `NUXT_OPS_ALERT_NTFY_URL` (empty means no
-   push).
+   push; the conditions are still evaluated and recorded).
 10. It keeps each condition's state in Postgres and writes every severity to
    the Admins' inbox and the audit log.
 
@@ -301,12 +301,17 @@ Degradation pages the operator; it never waits to be looked at.
 - **Channel**: a public ntfy.sh topic — the 64-char random topic name is the
   access control. The URL is the `@secure()` `opsAlertNtfyUrl` parameter → Key
   Vault `ops-alert-ntfy-url` → container `secretRef`
-  `NUXT_OPS_ALERT_NTFY_URL`; empty = alerting disabled (the default). Read it
+  `NUXT_OPS_ALERT_NTFY_URL`; empty = nothing is pushed (the default). Read it
   from an environment variable in your parameter file, like the other secrets. The
   payload is allowlisted to severity, condition key, env tag, UTC timestamp
   and an aggregate count — nothing else, enforced by tests. Logs record
   host + HTTP status + condition key, never the URL. Rotation = new topic,
   update the value, re-apply.
+- **Watching from your own tooling**: every run also logs one line,
+  `[ops-alert] state={"env":…,"active":[{"condition","severity","reason","count"}]}`,
+  listing each announced condition that has not recovered (an empty list when all
+  is well). It reaches the container logs with or without a push channel, so a
+  log alert or a scheduled job can act on it.
 - **Azure-native legs** (`infra/modules/ops-alerts.bicep`, the existing action
   group + `alertNotificationEmail`): Container App `Replicas` < 1, per-replica
   `RestartCount` > 1 in 30 minutes, Postgres `is_db_alive` < 1, a dead-man on

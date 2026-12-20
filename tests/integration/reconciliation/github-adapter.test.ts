@@ -294,3 +294,70 @@ describe('resolveEnterpriseForOrg (org -> enterprise keying)', () => {
     expect(await resolveEnterpriseForOrg(t.db, '   ')).toBeNull()
   })
 })
+
+describe('GithubAdapter.pullWithAssertions (PAT): a login-day is asserted only when fetched whole (copilot-day-correction.md)', () => {
+  it('asserts each fetched login-day, lower-cased, including a day of no usage', async () => {
+    await linkLogin(RESOLVED_LOGIN, 'acme-prod')
+    const getAiCreditUsage = vi.fn(async (_login: string, date: { day: number }) =>
+      date.day === 7 ? { ...usage(100, 1), complete: true } : { usageItems: [], complete: true },
+    )
+    const adapter = createGithubAdapterWithClient(
+      t.db,
+      { externalRef: ENT, credential },
+      { listSeats: async () => [seat('octocat', 'acme-prod')], getAiCreditUsage },
+    )
+    const r = await adapter.pullWithAssertions!({ startDate: '2026-06-07', endDate: '2026-06-08' })
+    expect(r.lines).toHaveLength(1)
+    expect(r.assertions.enterpriseRef).toBe(ENT)
+    expect(r.assertions.failed).toBe(0)
+    expect([...r.assertions.asserted.entries()].map(([d, l]) => [d, [...l]])).toEqual([
+      ['2026-06-07', ['octocat']],
+      ['2026-06-08', ['octocat']],
+    ])
+  })
+
+  it('a seat list cut short counts every day of the window as a gap, so a backfill over it cannot succeed', async () => {
+    await linkLogin(RESOLVED_LOGIN, 'acme-prod')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const getAiCreditUsage = vi.fn(async () => ({ ...usage(100, 1), complete: true }))
+    const listSeatsWithDiagnostics = vi.fn(async () => ({
+      seats: [seat(RESOLVED_LOGIN, 'acme-prod')],
+      pagesCapped: false,
+      shortPageBreak: false,
+      rosterIncomplete: true,
+    }))
+    const adapter = createGithubAdapterWithClient(
+      t.db,
+      { externalRef: ENT, credential },
+      { listSeats: async () => [], listSeatsWithDiagnostics, getAiCreditUsage },
+    )
+    const r = await adapter.pullWithAssertions!({ startDate: '2026-06-07', endDate: '2026-06-08' })
+    expect(listSeatsWithDiagnostics).toHaveBeenCalledTimes(1)
+    expect(r.assertions.failed).toBe(2)
+    expect(r.lines).toHaveLength(2)
+    warn.mockRestore()
+  })
+
+  it('a failed call or an incomplete body is not asserted and is counted; the incomplete day\'s lines still go to the engine', async () => {
+    await linkLogin(RESOLVED_LOGIN, 'acme-prod')
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const getAiCreditUsage = vi.fn(async (_login: string, date: { day: number }) => {
+      if (date.day === 7) throw new Error('boom')
+      return { ...usage(100, 1), complete: false }
+    })
+    const adapter = createGithubAdapterWithClient(
+      t.db,
+      { externalRef: ENT, credential },
+      { listSeats: async () => [seat(RESOLVED_LOGIN, 'acme-prod')], getAiCreditUsage },
+    )
+    const r = await adapter.pullWithAssertions!({ startDate: '2026-06-07', endDate: '2026-06-08' })
+    expect(r.assertions.failed).toBe(2)
+    expect(r.assertions.asserted.size).toBe(0)
+    expect([...(r.assertions.heldTeammates ?? new Map())].map(([d, ids]) => [d, [...ids]])).toEqual([
+      ['2026-06-07', [teammateId]],
+      ['2026-06-08', [teammateId]],
+    ])
+    expect(r.lines.map((l) => l.periodDate)).toEqual(['2026-06-08'])
+    warn.mockRestore()
+  })
+})

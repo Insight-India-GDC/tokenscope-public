@@ -5,6 +5,7 @@ import type { SuggestionsResponse, WorklistResponse } from '../../shared/schemas
 import { WORKLIST_BULK_MAX_ITEMS, WORKLIST_LIST_LIMIT } from '../../shared/schemas/worklist'
 import { groupSuggested, suggestionLookup, type SuggestionGroup } from '../../shared/usage/suggestion-groups'
 import { suggestionReason } from '../../shared/usage/project-suggestion'
+import { COPILOT_SURFACE_LABELS, type CopilotSurface } from '../../shared/usage/copilot-surface'
 import { loadUntaggedWorklist } from '../usage/untagged-worklist'
 import { suggestProjects } from '../usage/project-suggestions'
 import { applyWorklistBulk } from '../utils/worklist-bulk'
@@ -44,6 +45,8 @@ export interface UntaggedSummaryWire {
   no_suggestion: { count: number; cost_usd: string; session_ids: string[]; provider_days: number; microsoft_sessions: number }
   more_waiting: boolean
   amounts_incomplete: boolean
+  provider_day_surfaces?: { surface: CopilotSurface; label: string; provider_days: number; cost_usd: string }[]
+  provider_day_surfaces_used?: { surface: CopilotSurface; label: string; provider_days: number }[]
 }
 
 // why(invariant): a group's approval names exactly the items shown, so accepting after the list moved tags nothing the person did not see.
@@ -113,6 +116,7 @@ export function summarizeUntagged(
     // why(invariant): each list stops at the same limit, so any one of them full means more may be waiting than is shown.
     more_waiting: [worklist.sessions, worklist.unaccounted, m365].some((l) => l.length >= WORKLIST_LIST_LIMIT),
     amounts_incomplete: [...worklist.unaccounted, ...m365].some((x) => !!x.dollars_incomplete),
+    ...surfaceBreakdown(worklist),
   }
 }
 
@@ -297,5 +301,28 @@ export async function askForBudget(
     const detail = errorDetail(err)
     if (detail === null) throw err
     return { kind: 'refused', detail }
+  }
+}
+
+// why(provider): a classic-PAT provider day is one priced row per surface, so the list counts and prices them by surface; an App-mode day prices the person, not the surface, so it is only counted under each surface it used, never given a figure per surface.
+export function surfaceBreakdown(worklist: Pick<WorklistResponse, 'unaccounted'>): Pick<UntaggedSummaryWire, 'provider_day_surfaces' | 'provider_day_surfaces_used'> {
+  const by = new Map<CopilotSurface, { n: number; m: number }>()
+  const used = new Map<CopilotSurface, number>()
+  for (const d of worklist.unaccounted) {
+    if (d.surfaces_used) {
+      for (const s of d.surfaces_used) used.set(s, (used.get(s) ?? 0) + 1)
+      continue
+    }
+    if (!d.surface) continue
+    const cur = by.get(d.surface) ?? { n: 0, m: 0 }
+    by.set(d.surface, { n: cur.n + 1, m: cur.m + micros(d.cost_usd) })
+  }
+  return {
+    ...(by.size > 0
+      ? { provider_day_surfaces: [...by].map(([surface, v]) => ({ surface, label: COPILOT_SURFACE_LABELS[surface], provider_days: v.n, cost_usd: usd(v.m) })) }
+      : {}),
+    ...(used.size > 0
+      ? { provider_day_surfaces_used: [...used].map(([surface, n]) => ({ surface, label: COPILOT_SURFACE_LABELS[surface], provider_days: n })) }
+      : {}),
   }
 }

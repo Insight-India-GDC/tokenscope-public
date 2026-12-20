@@ -85,7 +85,29 @@ const DIAL_META: Record<string, { label: string; explanation: string; suffix: st
       'When on, someone on the Project managers list can create projects only in the region they are placed in now. Admins and approved project requests are not affected.',
     suffix: '',
   },
+  'work.assistant_source': {
+    label: 'Let the assistant say what the work is (opt in)',
+    explanation:
+      "TokenScope's tools ask the person's AI model to record the kind of work and work item as it changes. About 2 US cents per call made on its own turn. Each person can turn it off for their own sessions from /tokenscope:status.",
+    suffix: '',
+  },
+  'work.detection_source': {
+    label: 'Detect the kind of work from git and commands',
+    explanation:
+      'The plugin reads branch names, commit subjects, file paths and command names, never prompts or code, and records the kind of work. No model, no tokens. On by default; when it starts, and your own rules, are on Settings, Classification. Each person can turn it off for their own sessions from /tokenscope:status.',
+    suffix: '',
+  },
+  'finops.named_people': {
+    label: 'FinOps sees named people',
+    explanation:
+      "When on, people with the FinOps role see each person's practice insights by name, every opening is recorded in the audit trail, and My usage tells each person. When off, FinOps sees Business Units, projects and groups of five or more people only.",
+    suffix: '',
+  },
 }
+
+// why(invariant): the date the detection switch turns on from belongs to the Classification page, where the switch and the date change together.
+const DETECTION_ON_FROM_KEY = 'work.detection_on_from'
+const KIND_OF_WORK_KEYS: readonly string[] = ['work.assistant_source', 'work.detection_source']
 
 const COMPANY = 'company default'
 const selectedScope = ref<string>('platform')
@@ -136,6 +158,7 @@ interface DialRow {
   changed: boolean
   inForce: string
   source: string
+  kindOfWork: boolean
   companyNote: string | null
 }
 
@@ -159,7 +182,7 @@ const rows = computed<DialRow[]>(() => {
   const d = props.data
   if (!d) return []
   const scope = scopeKey.value
-  return d.keys.map((key) => {
+  return d.keys.filter((key) => key !== DETECTION_ON_FROM_KEY).map((key) => {
     const meta = DIAL_META[key] ?? { label: key, explanation: '', suffix: '' }
     const m = metaOf(key)
     const unit: GovernanceUnit = m?.unit ?? 'hours'
@@ -185,6 +208,7 @@ const rows = computed<DialRow[]>(() => {
       problem: m && hasEdit ? governanceValueProblem(m, edits.value[k]) : null,
       willClear,
       changed: hasEdit || willClear,
+      kindOfWork: KIND_OF_WORK_KEYS.includes(key),
       inForce: stored(original.effective),
       source: original.override !== null ? regionLabel : COMPANY,
       companyNote: original.override !== null && original.platform !== null
@@ -335,8 +359,9 @@ const scopeLabel = computed(() => {
     <UiEyebrow>Detection thresholds</UiEyebrow>
     <h2 class="text-lg font-bold text-carbon mt-1 mb-1">When TokenScope raises an alert</h2>
     <p class="text-xs text-carbon-3 mb-4 leading-relaxed">
-      Spending fast and the catch-all unit warning can be set for one region; a region value is used
-      instead of the company default. The other settings apply company-wide. You are changing
+      Spending fast, the catch-all unit warning and the two kind-of-work switches can be set for one
+      region; a region value is used instead of the company default. The other settings apply
+      company-wide. You are changing
       <span class="font-semibold">{{ scopeLabel }}</span>. Nothing is saved until you press Save.
     </p>
 
@@ -369,11 +394,18 @@ const scopeLabel = computed(() => {
     <p v-if="!data" class="text-sm text-carbon-3 italic">Loading settings…</p>
     <div v-else class="divide-y divide-calm-2">
       <div
-        v-for="row in rows"
+        v-for="(row, i) in rows"
         :key="row.key"
         class="py-4 first:pt-0 last:pb-0"
         :data-testid="`governance-dial-${row.key}`"
       >
+        <template v-if="row.kindOfWork && !rows[i - 1]?.kindOfWork">
+          <h3 class="text-sm font-bold text-carbon mb-1" data-testid="governance-kind-of-work-heading">Kind of work</h3>
+          <p class="text-xs text-carbon-3 mb-3 leading-relaxed">
+            Both are off until you turn them on, and a region can turn either on for itself. What a person says
+            themselves always wins over both.
+          </p>
+        </template>
         <div class="grid gap-x-8 gap-y-2 md:grid-cols-[minmax(0,1fr)_minmax(0,240px)_minmax(0,300px)] items-start">
           <div class="min-w-0">
             <label v-if="!row.original.locked" class="block text-sm font-semibold text-carbon" :for="`governance-input-${row.key}`">{{ row.label }}</label>

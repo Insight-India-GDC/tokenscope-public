@@ -13,6 +13,8 @@ export interface SessionEconomics {
   medianUsd: number | null
   p90Usd: number | null
   topShare: { n: number; pct: number | null }
+  // why(invariant): a per-tool card reads its counts from the same rows and quarantine rule as the headline, in the same statement, never the all-tool figure.
+  byTool: ToolSessionCount[]
   arm: 'otel'
 }
 
@@ -26,12 +28,19 @@ export function notQuarantinedSql(teammateId: string, conv = sql`sr.conv`) {
        AND sq.resolved_at IS NULL AND sq.reason = 'api-uncorroborated')`
 }
 
+export interface ToolSessionCount {
+  tool: string
+  sessions: number
+  activeDays: number
+}
+
 interface EconRow extends Record<string, unknown> {
   sessions: string
   median_usd: string | null
   p90_usd: string | null
   total_usd: string | null
   top_usd: string | null
+  by_tool: { tool: string; sessions: number; days: number }[] | null
 }
 
 export async function sessionEconomics(
@@ -39,14 +48,18 @@ export async function sessionEconomics(
   teammateId: string,
   window: SpendWindow,
   gate: RollupGate | null = null,
+  tool?: string,
 ): Promise<SessionEconomics> {
   const rows = await tx.execute<EconRow>(sql`
-    WITH conv AS (
-      SELECT sr.conv AS conversation_id,
-             SUM(sr.cost_usd) AS cost_usd
+    WITH kept AS MATERIALIZED (
+      SELECT sr.conv, sr.day, sr.tool, sr.cost_usd
         FROM (${sessionRowsSql({ teammateId, window, gate })}) sr
-       WHERE ${notQuarantinedSql(teammateId)}
-       GROUP BY sr.conv
+       WHERE ${notQuarantinedSql(teammateId)}${tool === undefined ? sql`` : sql` AND sr.tool = ${tool}`}
+    ),
+    conv AS (
+      SELECT k.conv AS conversation_id, SUM(k.cost_usd) AS cost_usd
+        FROM kept k
+       GROUP BY k.conv
     )
     SELECT
       COUNT(*)::text                                                        AS sessions,
@@ -55,13 +68,16 @@ export async function sessionEconomics(
       SUM(cost_usd)::text                                                   AS total_usd,
       (SELECT SUM(top.cost_usd)
          FROM (SELECT c2.cost_usd FROM conv c2
-               ORDER BY c2.cost_usd DESC LIMIT ${TOP_SHARE_N}) top)::text   AS top_usd
+               ORDER BY c2.cost_usd DESC LIMIT ${TOP_SHARE_N}) top)::text   AS top_usd,
+      (SELECT json_agg(json_build_object('tool', t.tool, 'sessions', t.sessions, 'days', t.days))
+         FROM (SELECT k.tool, COUNT(DISTINCT k.conv)::int AS sessions, COUNT(DISTINCT k.day)::int AS days
+                 FROM kept k WHERE k.tool IS NOT NULL GROUP BY k.tool) t)        AS by_tool
       FROM conv
   `)
   const row = [...rows][0]
   const sessions = row ? Number(row.sessions) : 0
   if (!row || sessions === 0) {
-    return { sessions: 0, medianUsd: null, p90Usd: null, topShare: { n: TOP_SHARE_N, pct: null }, arm: 'otel' }
+    return { sessions: 0, medianUsd: null, p90Usd: null, topShare: { n: TOP_SHARE_N, pct: null }, byTool: [], arm: 'otel' }
   }
   const total = row.total_usd === null ? 0 : Number(row.total_usd)
   const top = row.top_usd === null ? 0 : Number(row.top_usd)
@@ -73,11 +89,12 @@ export async function sessionEconomics(
       n: TOP_SHARE_N,
       pct: total > 0 ? Number(((top / total) * 100).toFixed(1)) : null,
     },
+    byTool: (row.by_tool ?? []).map((t) => ({ tool: t.tool, sessions: Number(t.sessions), activeDays: Number(t.days) })),
     arm: 'otel',
   }
 }
 
-// why(invariant): the comparison is the person's own sessions of the session's own UTC month, from the same rows the Usage page counts, so the two never disagree; a Copilot session is compared on cost only because its lanes are not priced per token type.
+// why(invariant): the comparison is the person's own sessions of the session's own tool and UTC month, from the same rows the Usage page counts, so the two never disagree; a Copilot session is compared on cost only because its lanes are not priced per token type.
 export async function sessionTypical(
   tx: Tx,
   teammateId: string,
@@ -93,7 +110,7 @@ export async function sessionTypical(
     cacheWriteUsd: number | null
   },
 ): Promise<SessionTypical> {
-  const econ = await sessionEconomics(tx, teammateId, a.window, a.gate)
+  const econ = await sessionEconomics(tx, teammateId, a.window, a.gate, a.tool)
   const enough = econ.sessions >= ECON_MIN_SESSIONS && econ.medianUsd !== null && econ.p90Usd !== null
   const wholeCost = a.lifetimeCostUsd ?? a.costUsd
   const dominates =

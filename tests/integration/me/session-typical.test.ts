@@ -14,10 +14,12 @@ let devId = ''
 let otherId = ''
 const INSTANCE = '9a1e0000-0000-4000-8000-0000000000d1'
 
-// why(invariant): five Claude sessions in August 2026 costing 1 to 5 dollars (the 5 dollar one mostly cache writes), one Copilot session of 9 dollars, two sessions in July (too few), and a 400 dollar session of another person that must never count.
+// why(invariant): five Claude sessions in August 2026 costing 1 to 5 dollars (the 5 dollar one mostly cache writes), five Copilot sessions (1 to 4 and 9 dollars), two Codex sessions, two sessions in July (too few), and a 400 dollar session of another person that must never count.
 const AUG = ['a1', 'a2', 'a3', 'a4', 'a5'].map((k, i) => ({ conv: `conv-typ-${k}`, usd: i + 1 }))
 const JUL = ['j1', 'j2'].map((k, i) => ({ conv: `conv-typ-${k}`, usd: i + 1 }))
 const COPILOT = 'conv-typ-copilot'
+const COPILOT_OTHERS = [1, 2, 3, 4].map((n) => ({ conv: `conv-typ-copilot-${n}`, usd: n }))
+const CODEX = ['conv-typ-codex-1', 'conv-typ-codex-2']
 const OTHER_PERSON = 'conv-typ-other'
 
 beforeAll(async () => {
@@ -80,6 +82,9 @@ beforeAll(async () => {
     }),
     ...JUL.map((s, i) => row(s.conv, `2026-07-0${i + 1}`, 'input', s.usd)),
     row(COPILOT, '2026-08-20', 'input', 9, 'copilot-cli'),
+    ...COPILOT_OTHERS.map((c, i) => row(c.conv, `2026-08-1${i}`, 'input', c.usd, 'copilot-cli')),
+    ...CODEX.map((c, i) => row(c, `2026-08-2${i + 1}`, 'input', 7 + i, 'codex')),
+    { ...row('legacy', '2026-04-10', 'input', 2), claudeSessionId: null, sourceRunId: 'req_legacy' },
     row('conv-typ-span', '2026-05-31', 'input', 1),
     row('conv-typ-span', '2026-06-01', 'input', 50),
     row(OTHER_PERSON, '2026-08-21', 'input', 400, 'claude-code', otherId),
@@ -117,13 +122,13 @@ function ev(sid: string) {
 describe('session detail: typical block', () => {
   it("compares with the median and p90 of the person's own sessions of the session's UTC month", async () => {
     const d = (await sessionDetail(ev('conv-typ-a5'))) as SessionDetail
-    expect(d.typical).toMatchObject({ month: '2026-08', sessions: 6, enough: true, median_usd: '3.50', position: 'above-median' })
-    expect(Number(d.typical!.p90_usd)).toBeGreaterThan(5)
+    expect(d.typical).toMatchObject({ month: '2026-08', sessions: 5, enough: true, median_usd: '3.00', position: 'above-p90' })
+    expect(Number(d.typical!.p90_usd)).toBeLessThan(5)
   })
 
   it("never counts another person's sessions", async () => {
     const d = (await sessionDetail(ev('conv-typ-a1'))) as SessionDetail
-    expect(d.typical!.sessions).toBe(6)
+    expect(d.typical!.sessions).toBe(5)
     expect(d.typical!.position).toBe('at-or-below-median')
   })
 
@@ -147,6 +152,22 @@ describe('session detail: typical block', () => {
     const d = (await sessionDetail(ev('conv-typ-a5'))) as SessionDetail
     expect(d.typical!.spans_months).toBe(false)
     expect(d.typical!.month_cost_usd).toBe(d.cost_usd)
+  })
+
+  it("compares a session only with the same tool's sessions of the month", async () => {
+    const codex = (await sessionDetail(ev(CODEX[0]!))) as SessionDetail
+    expect(codex.tool).toBe('codex')
+    expect(codex.typical).toMatchObject({ month: '2026-08', sessions: 2, enough: false, median_usd: null })
+    const copilot = (await sessionDetail(ev(COPILOT))) as SessionDetail
+    expect(copilot.typical).toMatchObject({ sessions: 5, median_usd: '3.00' })
+    const claude = (await sessionDetail(ev('conv-typ-a2'))) as SessionDetail
+    expect(claude.typical!.sessions).toBe(5)
+  })
+
+  it('finds a legacy session by its instance id, and nothing under a different one', async () => {
+    const d = (await sessionDetail(ev(INSTANCE))) as SessionDetail
+    expect(d).toMatchObject({ session_id: INSTANCE, record_count: 1, cost_usd: '2.00', tool: 'claude-code' })
+    await expect(sessionDetail(ev('9a1e0000-0000-4000-8000-0000000000d2'))).rejects.toMatchObject({ statusCode: 404 })
   })
 
   it('compares a Copilot session on cost only', async () => {

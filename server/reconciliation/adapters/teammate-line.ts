@@ -6,6 +6,7 @@ import type {
   IndicativeReason,
   UnitType,
 } from '../types'
+import type { CopilotSurface } from '../../../shared/usage/copilot-surface'
 
 export interface TeammateLineInput {
   provider: ReconcileProvider
@@ -21,6 +22,7 @@ export interface TeammateLineInput {
   indicativeReason?: IndicativeReason
   licenseOrg?: string | null
   facets?: { gross: number; discount: number; net: number }
+  surfaces?: CopilotSurface[]
   raw: unknown
 }
 
@@ -46,5 +48,6 @@ export function reconciledTeammateLine(input: TeammateLineInput): ReconciledLine
   }
   if (input.facets) line.facets = input.facets
   if (input.indicativeReason) line.indicativeReason = input.indicativeReason
+  if (input.surfaces) line.surfaces = input.surfaces
   return line
 }

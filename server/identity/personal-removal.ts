@@ -83,6 +83,12 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
            WHERE r.oid = t.entra_oid AND r.assigned_sku_ids IS NOT NULL AND cardinality(r.assigned_sku_ids) > 0))`,
     },
     {
+      key: 'openai-membership',
+      label: 'Has an active OpenAI workspace membership',
+      keeps: sql`EXISTS (
+        SELECT 1 FROM openai_workspace_user x WHERE x.teammate_id = t.id AND x.active_member)`,
+    },
+    {
       key: 'unit-owner',
       label: 'Owns a Business Unit',
       keeps: sql`EXISTS (SELECT 1 FROM cou_owner x WHERE x.teammate_id = t.id AND x.revoked_at IS NULL)`,
@@ -117,6 +123,7 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
       keeps: sql`(
         EXISTS (SELECT 1 FROM session_assignment x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM person_default_project x WHERE x.teammate_id = t.id)
+        OR EXISTS (SELECT 1 FROM copilot_default_project x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM usage_assignment_target x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM usage_assignment_member x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM usage_assignment_leave x WHERE x.teammate_id = t.id)
@@ -158,7 +165,7 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
     },
     {
       key: 'person-record',
-      label: 'Has a declared subscription, a mail setting, a quarantine or a queued job',
+      label: 'Has a declared subscription, a mail or work-source setting, a delivery mark, a quarantine or a queued job',
       keeps: sql`(
         EXISTS (SELECT 1 FROM personal_subscription_declaration x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM insight_ack x WHERE x.teammate_id = t.id)
@@ -167,9 +174,14 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
         OR EXISTS (SELECT 1 FROM unaccounted_recompute_request x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM usage_rollup_refresh x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM alert_mail_preference x WHERE x.teammate_id = t.id)
+        OR EXISTS (SELECT 1 FROM work_source_preference x WHERE x.teammate_id = t.id)
+        OR EXISTS (SELECT 1 FROM work_item_delivery x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM alert_mail_outbox x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM alert_mail_summary x WHERE x.teammate_id = t.id)
         OR EXISTS (SELECT 1 FROM billed_unit_placement x WHERE x.teammate_id = t.id)
+        -- why(invariant): a teammate who bound or removed a repository binding is its recorded author (a plain FK), so they stay until the binding is gone rather than the removal failing on it.
+        OR EXISTS (SELECT 1 FROM repo_project_map x WHERE x.bound_by = t.id OR x.unbound_by = t.id)
+        OR EXISTS (SELECT 1 FROM classification_rule x WHERE x.created_by = t.id)
         OR EXISTS (
           SELECT 1 FROM teammate_identity_map x
            WHERE x.teammate_id = t.id AND (x.subscription_type IS NOT NULL OR x.monthly_cost_usd IS NOT NULL)))`,
@@ -196,8 +208,13 @@ export function removalConditions(w: RemovalWindow): RemovalCondition[] {
         OR EXISTS (SELECT 1 FROM m365_person_day x WHERE x.teammate_id = t.id AND x.day >= ${cutoff})
         OR EXISTS (SELECT 1 FROM m365_session x WHERE x.teammate_id = t.id AND x.day >= ${cutoff})
         OR EXISTS (SELECT 1 FROM m365_detail_fetch x WHERE x.teammate_id = t.id AND x.day >= ${cutoff})
+        OR EXISTS (
+          SELECT 1 FROM openai_workspace_user x
+          JOIN openai_workspace_daily_usage d USING (connection_id, provider_user_id)
+          WHERE x.teammate_id = t.id AND d.usage_day >= ${cutoff})
         OR EXISTS (SELECT 1 FROM provider_usage_fact x WHERE x.teammate_id = t.id AND x.date >= ${cutoff})
         OR EXISTS (SELECT 1 FROM reconciliation_record x WHERE x.teammate_id = t.id AND x.period_date >= ${cutoff})
+        OR EXISTS (SELECT 1 FROM work_stretch x WHERE x.teammate_id = t.id AND x.ts_from >= ${cutoffTs})
         OR EXISTS (SELECT 1 FROM usage_signal_record x WHERE x.teammate_id = t.id AND x.ts_event >= ${cutoffTs}))`,
     },
   ]

@@ -9,6 +9,7 @@ export interface PreviewRateLine {
 
 export interface PreviewCard {
   regionId: string | null
+  couId?: string | null
   version: number
   fromTs: string | null
   toTs: string | null
@@ -18,6 +19,7 @@ export interface PreviewCard {
 export interface PreviewUsageRow {
   day: string
   regionId: string | null
+  couId?: string | null
   model: string
   tokenType: string
   tokens: number
@@ -25,6 +27,7 @@ export interface PreviewUsageRow {
 
 export interface PreviewDraft {
   regionId: string | null
+  couId?: string | null
   lines: readonly PreviewRateLine[]
 }
 
@@ -109,11 +112,49 @@ function covers(card: PreviewCard, day: string): boolean {
   return (card.fromTs === null || card.fromTs <= at) && (card.toTs === null || at < card.toTs)
 }
 
-export function cardInForce(cards: readonly PreviewCard[], day: string, regionId: string | null): PreviewCard | null {
+function tier(card: PreviewCard): number {
+  if (card.couId) return 2
+  return card.regionId !== null ? 1 : 0
+}
+
+// why(invariant): the costing worker's precedence: the usage's Business Unit card, then its region's card, then the organisation card; a higher version wins inside a tier
+export function cardsInForce(
+  cards: readonly PreviewCard[],
+  day: string,
+  regionId: string | null,
+  couId: string | null = null,
+): PreviewCard[] {
   const fits = cards
-    .filter((c) => (c.regionId === null || c.regionId === regionId) && covers(c, day))
-    .sort((a, b) => Number(b.regionId !== null) - Number(a.regionId !== null) || b.version - a.version)
-  return fits[0] ?? null
+    .filter((c) => {
+      if (!covers(c, day)) return false
+      if (c.couId) return couId !== null && c.couId === couId
+      return c.regionId === null || c.regionId === regionId
+    })
+    .sort((a, b) => tier(b) - tier(a) || b.version - a.version)
+  return fits.filter((c, i) => i === 0 || tier(fits[i - 1]!) !== tier(c))
+}
+
+export function cardInForce(
+  cards: readonly PreviewCard[],
+  day: string,
+  regionId: string | null,
+  couId: string | null = null,
+): PreviewCard | null {
+  return cardsInForce(cards, day, regionId, couId)[0] ?? null
+}
+
+// why(invariant): the costing worker's fallback: a card with no rate for the token type leaves it to the next card down, so the preview totals what the worker will charge.
+export function priceFromCards(
+  chain: readonly PreviewCard[],
+  tokenType: string,
+  model: string,
+  tokens: number,
+): number | null {
+  for (const card of chain) {
+    const usd = priceTokens(card.lines, tokenType, model, tokens)
+    if (usd !== null) return usd
+  }
+  return null
 }
 
 interface Cell {
@@ -133,14 +174,31 @@ export function buildPreview(input: {
   const cells = new Map<string, Cell>()
   let unpricedNow = false
   let unpricedNew = false
+  // why(invariant): the draft is a new version in its own tier, so it prices a day exactly where it would outrank the card in force
+  const draftCard: PreviewCard = {
+    regionId: input.draft.regionId,
+    couId: input.draft.couId ?? null,
+    version: Number.POSITIVE_INFINITY,
+    fromTs: null,
+    toTs: null,
+    lines: input.draft.lines,
+  }
+  const withDraft = [...input.cards, draftCard]
+  const winners = new Map<string, { inForce: PreviewCard[]; withDraft: PreviewCard[] }>()
   for (const row of input.usage) {
     if (!(row.tokens > 0)) continue
-    const inForce = cardInForce(input.cards, row.day, row.regionId)
-    const nowUsd = inForce ? priceTokens(inForce.lines, row.tokenType, row.model, row.tokens) : null
-    const draftApplies =
-      input.draft.regionId === null ? inForce === null || inForce.regionId === null : input.draft.regionId === row.regionId
-    const newCard = draftApplies ? input.draft.lines : (inForce?.lines ?? [])
-    const newUsd = priceTokens(newCard, row.tokenType, row.model, row.tokens)
+    const rowCou = row.couId ?? null
+    const scope = `${row.day}|${row.regionId ?? ''}|${rowCou ?? ''}`
+    let won = winners.get(scope)
+    if (!won) {
+      won = {
+        inForce: cardsInForce(input.cards, row.day, row.regionId, rowCou),
+        withDraft: cardsInForce(withDraft, row.day, row.regionId, rowCou),
+      }
+      winners.set(scope, won)
+    }
+    const nowUsd = priceFromCards(won.inForce, row.tokenType, row.model, row.tokens)
+    const newUsd = priceFromCards(won.withDraft, row.tokenType, row.model, row.tokens)
     if (nowUsd === null) unpricedNow = true
     if (newUsd === null) unpricedNew = true
     const key = `${row.model}\u0000${row.tokenType}`

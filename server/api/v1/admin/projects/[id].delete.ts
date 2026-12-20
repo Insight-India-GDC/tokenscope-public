@@ -77,12 +77,12 @@ export default defineEventHandler(async (event) => {
     const r = [...refs][0]!
     const blockers: string[] = []
     if (Number(r.attribution_refs) > 0) blockers.push('attributed spend')
-    if (Number(r.repo_refs) > 0) blockers.push('tagged repos')
+    if (Number(r.repo_refs) > 0) blockers.push('repository binding history')
 
     if (blockers.length > 0) {
       throw createError({
         statusCode: 409,
-        statusMessage: 'Project has spend or tagged repos',
+        statusMessage: 'Project has spend or repository binding history',
         data: {
           type: 'https://tokenscope.example.com/errors/conflict',
           title: 'Cannot delete',

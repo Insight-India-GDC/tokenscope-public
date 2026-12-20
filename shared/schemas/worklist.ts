@@ -1,5 +1,6 @@
 import { ACTIVITY_LABEL_MAX, displayText } from './display-text'
 import { z } from 'zod'
+import type { CopilotSurface } from '../usage/copilot-surface'
 
 export const WORKLIST_BULK_MAX_ITEMS = 200
 
@@ -73,8 +74,11 @@ export interface WorklistDay {
   day: string
   tool: string
   cost_usd: string
+  openai_credits?: string
   tokens: number
   dollars_incomplete?: string
+  surface?: CopilotSurface
+  surfaces_used?: CopilotSurface[]
 }
 
 export interface WorklistM365Session {
@@ -89,9 +93,17 @@ export interface WorklistM365Session {
   assign_url: string
 }
 
+export interface WorklistRepoGroup {
+  repo_fingerprint: string
+  sessions: number
+  session_ids: string[]
+  suggested_project: { id: string; code: string; name: string } | null
+}
+
 export interface WorklistResponse {
   sessions: WorklistSession[]
   unaccounted: WorklistDay[]
+  repo_groups?: WorklistRepoGroup[]
   m365_sessions?: WorklistM365Session[]
   dismissed: { sessions: WorklistSession[]; unaccounted: WorklistDay[]; m365_sessions?: WorklistM365Session[] }
 }

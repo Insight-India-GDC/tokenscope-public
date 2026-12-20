@@ -333,7 +333,7 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(cleaned).toContain("alias ll='ls -l'")
     expect(statSync(without).mtimeMs).toBe(before)
     expect(existsSync(join(home, '.zshrc'))).toBe(false)
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'load_only' } })
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({ enabledFeatureFlags: { EXTENSIONS: true } })
     expect(statSync(settingsPath).mode & 0o777).toBe(0o600)
   })
 
@@ -355,23 +355,42 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({
       theme: 'dark',
       enabledFeatureFlags: { AUTO_APPROVAL: true, EXTENSIONS: true },
-      extensions: { mode: 'load_only' },
     })
     expect(enableExtensionsFeature(settingsPath)).toBe('already')
   })
 
-  it("sets load_only (the agent cannot create or load extensions) unless the user chose a mode, and never overrides 'disabled'", () => {
+  it("writes no extension mode, and never rewrites a load_only or disabled it cannot tell from the user's own", () => {
     const settingsPath = join(home, 'settings.json')
     writeFileSync(settingsPath, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
+    expect(enableExtensionsFeature(settingsPath)).toBe('already')
+    writeFileSync(settingsPath, JSON.stringify({ theme: 'dark' }))
     expect(enableExtensionsFeature(settingsPath)).toBe('enabled')
-    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).extensions).toEqual({ mode: 'load_only' })
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual({ theme: 'dark', enabledFeatureFlags: { EXTENSIONS: true } })
     writeFileSync(settingsPath, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'load_and_augment' } }))
     expect(enableExtensionsFeature(settingsPath)).toBe('already')
     expect(JSON.parse(readFileSync(settingsPath, 'utf8')).extensions.mode).toBe('load_and_augment')
-    const off = JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'disabled' } })
-    writeFileSync(settingsPath, off)
-    expect(enableExtensionsFeature(settingsPath)).toBe('manual')
-    expect(readFileSync(settingsPath, 'utf8')).toBe(off)
+    for (const ext of [{ mode: 'load_only' }, { mode: 'disabled' }, { enabled: false }, { enabled: false, mode: 'disabled' }]) {
+      const off = JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: ext })
+      writeFileSync(settingsPath, off)
+      expect(enableExtensionsFeature(settingsPath), JSON.stringify(ext)).toBe('manual')
+      expect(readFileSync(settingsPath, 'utf8')).toBe(off)
+    }
+  })
+
+  it('the state Copilot 1.0.129 rewrites load_only to: setup leaves it and prints the exact edit', () => {
+    const settingsPath = join(home, 'settings.json')
+    writeFileSync(settingsPath, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { enabled: false, mode: 'disabled' } }))
+    const logs: string[] = []
+    expect(enableExtensionsFeature(settingsPath, { log: (m: string) => logs.push(m) })).toBe('manual')
+    const said = logs.join(' ')
+    expect(said).toContain('"extensions": { "enabled": true }')
+    expect(said).toContain('"EXTENSIONS": true')
+    expect(said).toMatch(/delete any "mode": "load_only" or "mode": "disabled"/)
+    expect(said).toMatch(/extensions are off in it/)
+    const fixed = { enabledFeatureFlags: { EXTENSIONS: true }, extensions: { enabled: true } }
+    writeFileSync(settingsPath, JSON.stringify(fixed))
+    expect(enableExtensionsFeature(settingsPath)).toBe('already')
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8'))).toEqual(fixed)
   })
 
   it("Copilot's legacy config.json wins over settings.json: a mode or flags there are respected, never silently overridden", () => {
@@ -385,12 +404,12 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     expect(enableExtensionsFeature(settingsPath)).toBe('already')
   })
 
-  it('logs the extension mode actually in effect, never a mode it did not set', () => {
+  it('keeps the mode the user chose, and a symlinked file that is already on is left alone', () => {
     const settingsPath = join(home, 'settings.json')
     writeFileSync(settingsPath, JSON.stringify({ extensions: { mode: 'load_and_augment' } }))
     const logs: string[] = []
     expect(enableExtensionsFeature(settingsPath, { log: (m: string) => logs.push(m) })).toBe('enabled')
-    expect(logs.join(' ')).toMatch(/extension mode: load_and_augment/)
+    expect(JSON.parse(readFileSync(settingsPath, 'utf8')).extensions).toEqual({ mode: 'load_and_augment' })
     expect(logs.join(' ')).not.toMatch(/load_only/)
     const target = join(home, 'linked.json')
     writeFileSync(target, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true } }))
@@ -398,7 +417,10 @@ describe.skipIf(POSIX_ONLY)('cutover to the usage extension (armUsageExtension)'
     symlinkSync(target, linked)
     const l2: string[] = []
     expect(enableExtensionsFeature(linked, { log: (m: string) => l2.push(m) })).toBe('already')
-    expect(l2.join(' ')).toMatch(/mode is the default/)
+    expect(l2.join(' ')).toMatch(/already enabled/)
+    writeFileSync(target, JSON.stringify({ enabledFeatureFlags: { EXTENSIONS: true }, extensions: { mode: 'load_only' } }))
+    expect(enableExtensionsFeature(linked)).toBe('manual')
+    expect(JSON.parse(readFileSync(target, 'utf8')).extensions.mode).toBe('load_only')
   })
 
   it('a hand-written JSONC settings file is read (so a flag enabled by hand counts) but never rewritten', () => {

@@ -30,6 +30,7 @@ let couB = ''
 let adminId = ''
 let ownerId = ''
 let plainDevId = ''
+let finopsRoleId = ''
 let finopsId = ''
 let platformId = ''
 let finopsOwnerId = ''
@@ -130,6 +131,7 @@ beforeAll(async () => {
   adminId = await mkTeammate(regionA, couA, 'admin@a.test', 'admin')
   ownerId = await mkTeammate(regionA, couA, 'owner@a.test', 'developer')
   plainDevId = await mkTeammate(regionA, couA, 'plaindev@a.test', 'developer')
+  finopsRoleId = await mkTeammate(regionA, couA, 'finopsrole@a.test', 'finops')
   finopsId = await mkTeammate(regionA, couA, 'finops@a.test', 'platform-admin')
   platformId = await mkTeammate(regionA, couA, 'platform@a.test', 'platform-admin')
   finopsOwnerId = await mkTeammate(regionA, couA, 'finopsowner@a.test', 'platform-admin')
@@ -179,6 +181,19 @@ describe('the endpoint matrix — persona × grant state', () => {
     await forbidden(teammateDrill(ev(plainDevSess(), `src=cc:${couA}&month=2026-07`, { id: subjectId })))
     await forbidden(teammateDrillExport(ev(plainDevSess(), `src=cc:${couA}&month=2026-07`, { id: subjectId })))
     await forbidden(projectDepth(ev(plainDevSess(), 'month=2026-07', { code: 'RV-PROJ' })))
+  })
+
+  it('the FinOps role keeps a developer\'s own-region report and its export', async () => {
+    await clearGrants()
+    const s = { teammateId: finopsRoleId, email: 'finopsrole@a.test', displayName: 'FR', role: 'finops', regionId: regionA, orgPath: 'a', issuedAt: new Date().toISOString() } as unknown as Session
+    await ok(regionIndex(ev(s, 'month=2026-07')))
+    await ok(acrossDrivers(ev(s, 'month=2026-07')))
+    await ok(reportsExport(ev(s, 'scope=region&report=drivers&month=2026-07')))
+    await expectAll(regionCallsAll(s), false)
+    await expectAll(financeCalls(s), false)
+    await forbidden(regionIndex(ev(s, `month=2026-07&ou=${couB}`)))
+    await forbidden(reportsExport(ev(s, `scope=region&report=drivers&month=2026-07&ou=${couB}`)))
+    await forbidden(reportsExport(evAll(s, 'scope=region&report=drivers&month=2026-07')))
   })
 
   it('owner (developer + active cou_owner), no grants: old "standard" owner expectations', async () => {

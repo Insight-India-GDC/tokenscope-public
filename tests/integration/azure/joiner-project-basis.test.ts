@@ -34,7 +34,7 @@ function span(o: { conv: string; runId: string; hash?: string }): UsageRecord {
     tokens: 1000,
     tokenType: 'output',
     model: 'claude-fable-5',
-    tsEvent: `2026-07-02T09:${String(minute).padStart(2, '0')}:00Z`,
+    tsEvent: new Date(Date.UTC(2026, 6, 2, 9, minute)).toISOString(),
     sourceRunId: o.runId,
     claudeSessionId: o.conv,
     lawCostUsd: 1.5,
@@ -115,7 +115,7 @@ describe('the device reader writes the basis where it writes the project', () =>
       span({ conv: 'conv-tagged', runId: 'fallback' }),
     ])
     expect(await written('claim')).toEqual({ project: 'B-MINE', basis: 'repo-claim' })
-    expect(await written('fallback')).toEqual({ project: 'B-MINE', basis: 'session-fallback' })
+    expect(await written('fallback')).toEqual({ project: 'B-MINE', basis: 'person-tag' })
   })
 
   it('the gate is unchanged, and a row it refused says so', async () => {
@@ -141,9 +141,96 @@ describe('the device reader writes the basis where it writes the project', () =>
     expect(Number(audits[0]!.n)).toBe(0)
   })
 
-  it("the repository's own claim still comes first, as it does over a project tag", async () => {
-    await join([span({ conv: 'conv-none', runId: 'none-with-claim', hash: 'h-b-mine' })])
-    expect(await written('none-with-claim')).toEqual({ project: 'B-MINE', basis: 'repo-claim' })
+  it("the person's answer comes before the repository's .tokenscope", async () => {
+    await join([
+      span({ conv: 'conv-none', runId: 'none-with-claim', hash: 'h-b-mine' }),
+      span({ conv: 'conv-tagged', runId: 'tag-with-claim', hash: 'h-b-theirs' }),
+    ])
+    expect(await written('none-with-claim')).toEqual({ project: null, basis: 'person-none' })
+    expect(await written('tag-with-claim')).toEqual({ project: 'B-MINE', basis: 'person-tag' })
+  })
+
+  it("a tag that agrees with .tokenscope still counts the repository's claim", async () => {
+    await join([span({ conv: 'conv-tagged', runId: 'tag-agrees', hash: 'h-b-mine' })])
+    expect(await written('tag-agrees')).toEqual({ project: 'B-MINE', basis: 'repo-claim' })
+  })
+
+  it('a record whose write failed is read again, though a later one was stored', async () => {
+    await t.client.unsafe(`
+      CREATE FUNCTION refuse_boom() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.source_run_id = 'boom' THEN RAISE EXCEPTION 'refused'; END IF;
+        IF NEW.source_run_id = 'stored-later' THEN
+          UPDATE instance_attestation SET joiner_reread_from = NULL WHERE instance_id = NEW.instance_id;
+        END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER refuse_boom BEFORE INSERT ON attribution_record FOR EACH ROW EXECUTE FUNCTION refuse_boom();
+    `)
+    const missed = span({ conv: 'conv-untagged', runId: 'boom', hash: 'h-b-mine' })
+    minute += 20
+    const later = span({ conv: 'conv-untagged', runId: 'stored-later' })
+
+    expect((await join([later, missed])).errors).toBe(1)
+    const [marked] = await t.client<{ joiner_reread_from: string | null }[]>`
+      SELECT joiner_reread_from::text AS joiner_reread_from FROM instance_attestation WHERE instance_id = ${INST}::uuid`
+    const unheldByAnyRunningRead = new Date(missed.tsEvent).getTime()
+    expect(new Date(marked!.joiner_reread_from!).getTime()).toBeLessThan(unheldByAnyRunningRead)
+    await t.client.unsafe('DROP TRIGGER refuse_boom ON attribution_record; DROP FUNCTION refuse_boom()')
+    expect((await join([later, missed])).errors).toBe(0)
+
+    expect(await written('boom')).toEqual({ project: 'B-MINE', basis: 'repo-claim' })
+    const [device] = await t.client<{ joiner_reread_from: string | null }[]>`
+      SELECT joiner_reread_from::text AS joiner_reread_from FROM instance_attestation WHERE instance_id = ${INST}::uuid`
+    expect(device!.joiner_reread_from).toBeNull()
+  })
+
+  it('a failed write of late events alone still marks the device', async () => {
+    await t.client.unsafe(`
+      CREATE FUNCTION refuse_late() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN
+        IF NEW.source_run_id = 'late' THEN RAISE EXCEPTION 'refused'; END IF;
+        RETURN NEW;
+      END $$;
+      CREATE TRIGGER refuse_late BEFORE INSERT ON attribution_record FOR EACH ROW EXECUTE FUNCTION refuse_late();
+    `)
+    const newest = span({ conv: 'conv-untagged', runId: 'newest' })
+    await join([newest])
+    const insideTheLookback = new Date(Date.parse(newest.tsEvent) - 120_000).toISOString()
+    const late = { ...span({ conv: 'conv-untagged', runId: 'late' }), tsEvent: insideTheLookback }
+
+    expect((await join([late])).errors).toBe(1)
+    const [marked] = await t.client<{ joiner_reread_from: string | null }[]>`
+      SELECT joiner_reread_from::text AS joiner_reread_from FROM instance_attestation WHERE instance_id = ${INST}::uuid`
+    expect(marked!.joiner_reread_from).not.toBeNull()
+    await t.client.unsafe('DROP TRIGGER refuse_late ON attribution_record; DROP FUNCTION refuse_late()')
+    expect((await join([late])).errors).toBe(0)
+
+    expect(await written('late')).toBeDefined()
+  })
+
+  it('a mark another read set while this one was fetching is left for the next read', async () => {
+    minute += 20
+    const reader = new StubReader(new Map([[INST, [span({ conv: 'conv-untagged', runId: 'fetched-early' })]]]))
+    const fetch = reader.getSessionUsage.bind(reader)
+    reader.getSessionUsage = async (...args: Parameters<typeof fetch>) => {
+      const usage = await fetch(...args)
+      await t.client`UPDATE instance_attestation SET joiner_reread_from = '2026-07-02T09:00:00Z' WHERE instance_id = ${INST}::uuid`
+      return usage
+    }
+    await runReadJoiner(t.db, reader as unknown as TelemetryReader, { sessionIds: [INST] })
+
+    const markedDevices = async () =>
+      (await t.client`SELECT 1 FROM instance_attestation WHERE instance_id = ${INST}::uuid AND joiner_reread_from IS NOT NULL`).length
+    expect(await markedDevices()).toBe(1)
+    await join([])
+    await join([span({ conv: 'conv-untagged', runId: 'next-read' })])
+    expect(await markedDevices()).toBe(0)
+  })
+
+  it("a dismissal does not outrank the repository's .tokenscope", async () => {
+    await join([span({ conv: 'conv-dismissed', runId: 'dismissed-with-claim', hash: 'h-b-mine' })])
+    expect(await written('dismissed-with-claim')).toEqual({ project: 'B-MINE', basis: 'repo-claim' })
   })
 
   it('writes no basis where nothing decided the row: the ladder does', async () => {
@@ -170,6 +257,24 @@ describe('the device reader writes the basis where it writes the project', () =>
     expect(await written('follow-first')).toEqual({ project: 'B-MINE', basis: 'person-tag' })
     expect(await written('follow-later')).toEqual({ project: 'B-MINE', basis: 'person-tag' })
     await join([span({ conv: 'conv-follow', runId: 'follow-last' })])
-    expect(await written('follow-last')).toEqual({ project: 'B-MINE', basis: 'session-fallback' })
+    expect(await written('follow-last')).toEqual({ project: 'B-MINE', basis: 'person-tag' })
+  })
+
+  it('a tag to a budget an assignment covers places later records without membership', async () => {
+    await t.client.begin(async (tx) => {
+      await tx`INSERT INTO preview_feature_setting (key, m365_copilot, ai_budget) VALUES ('policy', false, true)
+               ON CONFLICT (key) DO UPDATE SET ai_budget = true`
+      const [a] = await tx<{ id: string }[]>`
+        INSERT INTO usage_assignment (status, created_by, from_day, to_day)
+        VALUES ('active', ${DEV}::uuid, '2026-07-01', '2026-07-31') RETURNING id::text AS id`
+      await tx`INSERT INTO usage_assignment_share (assignment_id, project_id, pct) VALUES (${a!.id}::uuid, ${THEIRS}::uuid, 100)`
+      await tx`INSERT INTO usage_assignment_target (assignment_id, teammate_id) VALUES (${a!.id}::uuid, ${DEV}::uuid)`
+      await tx`SELECT usage_assignment_sync_claims(${a!.id}::uuid)`
+      await tx`SELECT usage_assignment_sync_members(${a!.id}::uuid)`
+    })
+
+    await join([span({ conv: 'conv-tagged-theirs', runId: 'covered' })])
+
+    expect(await written('covered')).toEqual({ project: 'B-THEIRS', basis: 'person-tag' })
   })
 })

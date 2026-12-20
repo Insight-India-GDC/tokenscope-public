@@ -7,6 +7,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import type { SessionDetail } from '../../../shared/schemas/usage'
+import { PROVIDER_CAPABILITIES } from '../../../shared/usage/provider-capabilities'
 import sessionDetail from '../../../server/api/v1/me/sessions/[sid]/index.get'
 
 let t: TestDb
@@ -18,6 +19,7 @@ const CLAUDE_PRICED = 'conv-801-claude-priced'
 const CLAUDE_NO_RATES = 'conv-801-claude-no-rates'
 const CLAUDE_BEFORE_CARD = 'conv-801-claude-before-card'
 const COPILOT = 'conv-801-copilot'
+const COPILOT_NO_CREDITS = 'conv-spend-copilot-no-credits'
 const REGION_CARD = 'conv-801-region-card'
 const SPANS_CARD_END = 'conv-801-spans-card-end'
 const RETIRED_CARD = 'conv-801-retired-card'
@@ -26,6 +28,10 @@ const SPLIT_REGIONS = 'conv-855-split-regions'
 const REGION_B = '9a1e0000-0000-4000-8000-0000000000b2'
 const INSTANCE_B = '9a1e0000-0000-4000-8000-0000000000b3'
 let movedRegionId = ''
+const SAME_BU_TEAMS = 'conv-806-same-bu-teams'
+const TWO_BUS = 'conv-806-two-bus'
+let teamUnitId = ''
+let otherBuId = ''
 
 beforeAll(async () => {
   t = await startTestDb()
@@ -40,6 +46,16 @@ beforeAll(async () => {
     .values({ regionId, path: 'lr.svc', code: 'lr-svc', displayName: 'Svc', unitType: 'bu', isCostOwningUnit: true })
     .returning()
   orgUnitId = o!.id
+  const [team] = await t.db
+    .insert(schema.orgUnit)
+    .values({ regionId, path: 'lr.svc.team', code: 'lr-svc-team', displayName: 'Svc team', unitType: 'team', isCostOwningUnit: false })
+    .returning()
+  teamUnitId = team!.id
+  const [other] = await t.db
+    .insert(schema.orgUnit)
+    .values({ regionId, path: 'lr.other', code: 'lr-other', displayName: 'Other', unitType: 'bu', isCostOwningUnit: true })
+    .returning()
+  otherBuId = other!.id
   const [d] = await t.db
     .insert(schema.teammate)
     .values({ entraOid: 'oid-lr-dev', email: 'lr-dev@example.com', displayName: 'Dev', role: 'developer', regionId, orgUnitId })
@@ -98,6 +114,13 @@ beforeAll(async () => {
   for (const [unit, usd] of [['input', 7], ['output', 15], ['cache-read', 0.3], ['cache-write', 3.75]] as const) {
     await t.client`INSERT INTO rate_line (rate_card_id, unit, unit_qty, unit_cost_usd, model) VALUES (${ca!.id}::uuid, ${unit}, 1000000, ${usd}, 'claude-sonnet-4-6')`
   }
+  const [cbu] = await t.client<{ id: string }[]>`
+    INSERT INTO rate_card (scope_key, effective, basis, provenance, version, region_id, cou_id)
+    VALUES ('anthropic:claude-code', '[2026-11-07,2026-11-08)'::tstzrange, 'list', '{}'::jsonb, 1, ${regionId}::uuid, ${orgUnitId}::uuid)
+    RETURNING id::text AS id`
+  for (const [unit, usd] of [['input', 13], ['output', 15], ['cache-read', 0.3], ['cache-write', 3.75]] as const) {
+    await t.client`INSERT INTO rate_line (rate_card_id, unit, unit_qty, unit_cost_usd, model) VALUES (${cbu!.id}::uuid, ${unit}, 1000000, ${usd}, 'claude-sonnet-4-6')`
+  }
   await t.db.update(schema.teammate).set({ regionId: movedRegionId, orgUnitId: ob!.id }).where(eq(schema.teammate.id, devId))
 
   const base = {
@@ -146,6 +169,19 @@ beforeAll(async () => {
       regionId: movedRegionId,
       tsEvent: new Date('2026-11-06T09:20:00Z'),
     })),
+    ...claude(SAME_BU_TEAMS, 'claude-sonnet-4-6', [['input', 1_000_000n, '0.000000', 'repl_main_thread']]).map((r) => ({ ...r, tsEvent: new Date('2026-11-07T09:10:00Z') })),
+    ...claude(SAME_BU_TEAMS, 'claude-sonnet-4-6', [['input', 1_000n, '0.000000', 'repl_main_thread']]).map((r) => ({
+      ...r,
+      orgUnitId: teamUnitId,
+      tsEvent: new Date('2026-11-07T09:20:00Z'),
+    })),
+    ...claude(TWO_BUS, 'claude-sonnet-4-6', [['input', 1_000_000n, '0.000000', 'repl_main_thread']]).map((r) => ({ ...r, tsEvent: new Date('2026-11-08T09:10:00Z') })),
+    ...claude(TWO_BUS, 'claude-sonnet-4-6', [['input', 1_000n, '0.000000', 'repl_main_thread']]).map((r) => ({
+      ...r,
+      orgUnitId: otherBuId,
+      costOwningUnitId: otherBuId,
+      tsEvent: new Date('2026-11-08T09:20:00Z'),
+    })),
     ...claude(CLAUDE_NO_RATES, 'claude-unlisted-model', [
       ['input', 1_000n, '0.000000', 'repl_main_thread'],
       ['output', 500n, '1.250000', 'repl_main_thread'],
@@ -165,6 +201,22 @@ beforeAll(async () => {
       fidelityTier: 'tier-2',
       costBasis: 'telemetry-only',
       sourceRunId: 'req_copilot_801',
+    })),
+    ...[
+      ['input', 40_000n],
+      ['output', 2_000n],
+    ].map(([tokenType, tokens]) => ({
+      ...base,
+      claudeSessionId: COPILOT_NO_CREDITS,
+      tool: 'copilot-cli',
+      model: 'gpt-5-codex',
+      tokenType: tokenType as string,
+      tokens: tokens as bigint,
+      costUsd: '0.000000',
+      creditQty: '0.000000',
+      fidelityTier: 'tier-2',
+      costBasis: 'telemetry-only',
+      sourceRunId: 'req_copilot_no_credits',
     })),
   ])
 }, 90_000)
@@ -252,11 +304,34 @@ describe('GET /api/v1/me/sessions/:sid lane pricing reason (issue 801)', () => {
     expect((await get(SPLIT_REGIONS)).lane_pricing).toBe('whole-session')
   })
 
+  it("a session that moves between two teams of one Business Unit keeps its rate-card lines, at that unit's own card", async () => {
+    const d = await get(SAME_BU_TEAMS)
+    expect(d.lane_pricing).toBe('rate-card')
+    expect(Number(d.by_token_type.find((x) => x.token_type === 'input')!.cost_usd)).toBeCloseTo(13.013, 2)
+  })
+
+  it('a session whose records span two Business Units is left as a whole session', async () => {
+    expect((await get(TWO_BUS)).lane_pricing).toBe('whole-session')
+  })
+
   it('a Copilot session keeps the credits reason, sent by the server', async () => {
     const d = await get(COPILOT)
     expect(d.lane_pricing).toBe('credits')
     expect(d.lane_pricing_note).toContain('bills in credits per request')
     expect(d.by_token_type.every((x) => x.cost_usd === null)).toBe(true)
+  })
+
+  it('a Copilot session whose requests carried no credits says it is priced at the day, from the capability, not $0.00', async () => {
+    const d = await get(COPILOT_NO_CREDITS)
+    expect(d.cost_usd).toBe('0.00')
+    expect(d.cost_note).toBe(PROVIDER_CAPABILITIES['copilot-interactive'].copy.sessionCostNote)
+    expect(d.cost_note).toContain('priced at the day')
+    expect(d.lane_pricing).toBe('credits')
+  })
+
+  it('a session with credits, and a Claude session, carry no cost note', async () => {
+    expect((await get(COPILOT)).cost_note).toBeNull()
+    expect((await get(CLAUDE_PRICED)).cost_note).toBeNull()
   })
 
   it('ships the raw harness sources for the client to label in words', async () => {

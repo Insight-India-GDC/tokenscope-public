@@ -4,7 +4,7 @@ import { randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { fetchInsightCellsFromWindow } from '../../../server/usage/consumption'
-import { detectFindings, fetchCatalog, fetchOutputCohort, fetchRateLines, fetchSignalCells } from '../../../server/usage/insights'
+import { detectFindings, fetchCatalog, fetchOutputCohort, fetchRateLines, fetchSignalCells, resolveTier } from '../../../server/usage/insights'
 import { insightWindow, loadMyInsights } from '../../../server/usage/my-insights'
 import { resolveServerClock } from '../../../shared/reports/clock'
 
@@ -134,6 +134,24 @@ describe('the R5 cohort is read in aggregate from people on the same tier', () =
   })
 })
 
+describe('the R5 cohort puts each model on the tier resolveTier gives it', () => {
+  it('keeps Flash, mini and nano builds out of the frontier cohort when a broader frontier pattern also matches them', async () => {
+    const MARCH = { startIso: '2025-03-01T00:00:00.000Z', endIso: '2025-03-29T00:00:00.000Z' }
+    const models = [
+      'gemini-2.5-flash', 'gemini-2.5-pro', 'gpt-6', 'gpt-6-mini', 'gpt-6-nano', 'o3', 'o3-mini',
+      'claude-opus-4-1', 'claude-sonnet-4', 'claude-haiku-4',
+    ]
+    for (const m of models) await cell(randomUUID(), '2025-03-10', m, 'output', '100.00')
+    const catalog = await fetchCatalog(tx())
+    const frontier = models.filter((m) => resolveTier(m, catalog) === 'frontier')
+    expect(frontier).toEqual(['gemini-2.5-pro', 'gpt-6', 'o3', 'claude-opus-4-1'])
+    for (const tier of ['frontier', 'workhorse', 'lightweight'] as const) {
+      const cohort = await fetchOutputCohort(tx(), tier, catalog, MARCH)
+      expect({ tier, people: cohort.people }).toEqual({ tier, people: models.filter((m) => resolveTier(m, catalog) === tier).length })
+    }
+  })
+})
+
 describe('a tried insight moves from insights to trials', () => {
   it('My usage and my_usage leave it out of insights and return it as a trial', async () => {
     const clock = resolveServerClock(new Date('2026-11-30T10:00:00Z'))
@@ -143,7 +161,7 @@ describe('a tried insight moves from insights to trials', () => {
     }
     const window = insightWindow(clock)
     const [cells, signals, catalog, lines] = await Promise.all([
-      fetchInsightCellsFromWindow(tx(), ME, window), fetchSignalCells(tx(), ME, window), fetchCatalog(tx()), fetchRateLines(tx()),
+      fetchInsightCellsFromWindow(tx(), ME, window), fetchSignalCells(tx(), ME, window), fetchCatalog(tx()), fetchRateLines(tx(), { teammateId: ME }),
     ])
     const fired = detectFindings(cells, catalog, lines, signals)[0]
     expect(fired).toBeDefined()

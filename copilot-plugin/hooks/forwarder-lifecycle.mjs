@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url'
 import { isMainModule } from '../scripts/is-main.mjs'
 import * as fs from 'node:fs'
 import { enrollIfNeeded, stateDir } from '../scripts/enroll.mjs'
+import { refreshSettingsCache, resolveCredential } from '../scripts/work-client.mjs'
 
 const __dir = dirname(fileURLToPath(import.meta.url))
 const action = process.argv[2] ?? 'start'
@@ -31,6 +32,22 @@ function spawnForwarder() {
   fs.closeSync(logFd)
 }
 
+// why(invariant): the legacy forwarder sends placement hashes only while the cached organisation switch is fresh, and nothing else refreshes that cache in a session the extension does not join; one capped read at session start keeps it fresh. A failed read keeps the last answer for as long as the cache is valid, as in every other client.
+export async function refreshPlacementSettings({ dir = stateDir(), refresh = refreshSettingsCache, credential = resolveCredential, capMs = 3000 } = {}) {
+  try {
+    const cred = credential({ tool: 'copilot-cli', dir })
+    if (!cred.ok) return false
+    let timer
+    const capped = new Promise((r) => { timer = setTimeout(() => r(null), capMs) })
+    const r = await Promise.race([refresh({ tool: 'copilot-cli', dir, cred }), capped])
+    clearTimeout(timer)
+    return !!r?.ok
+  } catch {
+    // absent-ok: a failed read leaves the last answer in force until it expires; the session still starts and its usage still goes.
+    return false
+  }
+}
+
 const isDirectRun = isMainModule(import.meta.url)
 
 if (isDirectRun && (action === 'start' || action === '--start')) {
@@ -38,6 +55,7 @@ if (isDirectRun && (action === 'start' || action === '--start')) {
     .catch(() => {
       /* fail-open: never break session start over enrolment */
     })
+    .then(() => refreshPlacementSettings())
     .finally(() => {
       try {
         spawnForwarder()

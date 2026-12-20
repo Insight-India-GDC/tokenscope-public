@@ -5,7 +5,9 @@ import { AnthropicEnterpriseClient, oneBucketAfter } from '../anthropic/enterpri
 import { AnthropicAnalyticsClient } from '../anthropic/client'
 import { GithubCopilotClient, type RawUserDailyCreditsPage } from '../reconciliation/adapters/github-client'
 import { GithubAppAuth } from '../reconciliation/adapters/github-app-auth'
-import { resolveOrgCredential, resolveEnterpriseCredential } from '../reconciliation/credentials'
+import { readOpenaiAdminKey, resolveOrgCredential, resolveEnterpriseCredential } from '../reconciliation/credentials'
+import { createOpenAiWorkspaceClient, OpenAiWorkspaceApiError } from '../reconciliation/openai/client'
+import { shiftUtcDay } from '../../shared/reports/clock'
 import type { ResilientFetchOptions } from '../utils/resilient-fetch'
 import type { RawPage } from '../utils/raw-page'
 import {
@@ -22,6 +24,8 @@ import anthropicEnterpriseCostBaseline from './baselines/anthropic-enterprise-us
 import anthropicAdminBaseline from './baselines/anthropic-admin-claude-code.json'
 import githubAiCreditBaseline from './baselines/github-ai-credit-usage.json'
 import githubUserDailyCreditsBaseline from './baselines/github-user-daily-credits.json'
+import openaiUsageBaseline from './baselines/openai-workspace-usage.json'
+import openaiMembersBaseline from './baselines/openai-workspace-members.json'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -34,6 +38,8 @@ export type SurfaceId =
   | 'anthropic-admin-claude-code'
   | 'github-ai-credit-usage'
   | 'github-user-daily-credits'
+  | 'openai-workspace-usage'
+  | 'openai-workspace-members'
 
 export const SURFACE_ORDER: SurfaceId[] = [
   'anthropic-enterprise-user-usage',
@@ -51,6 +57,7 @@ interface SurfaceMeta {
   itemsPath: string
   baseline: WireShapeBaseline
   strippingSubtrees: string[]
+  shapeOnly?: boolean
 }
 
 const SURFACES: Record<SurfaceId, SurfaceMeta> = {
@@ -92,6 +99,22 @@ const SURFACES: Record<SurfaceId, SurfaceMeta> = {
     itemsPath: `${NDJSON_RECORDS_KEY}[]`,
     baseline: githubUserDailyCreditsBaseline as WireShapeBaseline,
     strippingSubtrees: [],
+  },
+  'openai-workspace-usage': {
+    label: 'OpenAI workspace usage',
+    endpoint: '/v1/analytics/workspaces/{workspace}/usage',
+    itemsPath: 'data[]',
+    baseline: openaiUsageBaseline as WireShapeBaseline,
+    strippingSubtrees: [],
+    shapeOnly: true,
+  },
+  'openai-workspace-members': {
+    label: 'OpenAI workspace members',
+    endpoint: '/v1/manage/workspaces/{workspace}/users',
+    itemsPath: 'data[]',
+    baseline: openaiMembersBaseline as WireShapeBaseline,
+    strippingSubtrees: [],
+    shapeOnly: true,
   },
 }
 
@@ -421,7 +444,10 @@ function liveFromPage(
       durationMs,
     }
   }
-  const summary = summariseShape(raw.page.body, { itemsPath: meta.itemsPath })
+  const summary = summariseShape(raw.page.body, {
+    itemsPath: meta.itemsPath,
+    publicPaths: meta.shapeOnly ? new Set(meta.baseline.paths.map((path) => path.path)) : undefined,
+  })
   const drift = compareToBaseline(meta.baseline, summary)
   return {
     id,
@@ -923,7 +949,7 @@ async function readAnthropicPayloads(
   return bounded(rows.map((r) => r.payload), rowLimit)
 }
 
-const GITHUB_COPILOT_CATEGORIES = ['copilot_interactive', 'copilot_coding_agent'] as const
+const GITHUB_COPILOT_CATEGORIES = ['copilot_interactive', 'copilot_code_review', 'copilot_coding_agent'] as const
 
 const githubLaneFilter = sql`r.category IN (${sql.join(GITHUB_COPILOT_CATEGORIES.map((c) => sql`${c}`), sql`, `)})`
 
@@ -991,6 +1017,64 @@ export interface RunWireShapeOptions {
   day: string
   storedWindowDays: number
   storedRowLimit: number
+}
+
+export async function runOpenaiWireShapeProbe(
+  runDb: DbRunner,
+  connectionId: string,
+  day: string,
+): Promise<WireShapeReport | null> {
+  const rows = await runDb((tx) => tx.execute<{
+    external_id: string
+    credential_secret_name: string | null
+  }>(sql`
+    SELECT external_id, credential_secret_name
+    FROM provider_enterprise
+    WHERE id = ${connectionId}::uuid AND provider = 'openai'
+  `))
+  const [target] = rows
+  if (!target) return null
+  const { external_id: workspaceId, credential_secret_name: credentialSecretName } = target
+
+  const start = new Date(`${day}T00:00:00.000Z`)
+  const end = new Date(`${shiftUtcDay(day, 1)}T00:00:00.000Z`)
+  const adminKey = readOpenaiAdminKey(credentialSecretName)
+  async function probe(id: 'openai-workspace-usage' | 'openai-workspace-members') {
+    if (!adminKey) return notConfigured(id, 'No OpenAI Admin key is configured for this connection.', 'live')
+    const started = Date.now()
+    const params: ParamPairs = [['limit', '1']]
+    if (id === 'openai-workspace-usage') {
+      params.push(['start_time', String(start.getTime() / 1_000)], ['end_time', String(end.getTime() / 1_000)])
+    }
+    let page: RawPage
+    try {
+      const client = createOpenAiWorkspaceClient({ workspaceId, adminKey })
+      const body = id === 'openai-workspace-usage'
+        ? await client.inspectUsageWire(start, end)
+        : await client.inspectMembersWire()
+      page = { ok: true, status: 200, body }
+    } catch (error) {
+      const status = error instanceof OpenAiWorkspaceApiError ? error.status : 502
+      page = {
+        ok: false,
+        status,
+        bodyText: `OpenAI workspace request failed (HTTP ${status}).`,
+        truncated: false,
+      }
+    }
+    return liveFromPage(id, null, { path: SURFACES[id].endpoint, params, page }, Date.now() - started, {
+      withFreshness: false,
+      windowEndingAt: day,
+    })
+  }
+  return {
+    generatedAt: new Date().toISOString(),
+    day,
+    mode: 'live',
+    note: 'One page per OpenAI endpoint. The report keeps declared paths, types and counts. Unrecognised key names are redacted, and response values and error bodies are omitted.',
+    live: await Promise.all([probe('openai-workspace-usage'), probe('openai-workspace-members')]),
+    stored: [],
+  }
 }
 
 export async function runWireShapeProbe(runDb: DbRunner, opts: RunWireShapeOptions): Promise<WireShapeReport> {

@@ -59,7 +59,7 @@ export async function suggestMonthlyBudget(
   scope: { type: string; regionId: string },
   settledThrough: string,
 ): Promise<BudgetSuggestion | null> {
-  // why(invariant): only a project whose end day has settled counts, so a day still filling is never counted as a whole day of its span.
+  // why(invariant): only a project whose last day has settled counts, so a day still filling is never counted as a whole day of its span; end_date is exclusive (the project has ended from that instant), so its last day is the day before, as the outlook frame and budget-end.ts read it.
   // why(invariant): the minimum life is measured on the same inclusive UTC-day life the average divides by (from the earliest of creation, first spend and first agent cost), and before the sample is limited.
   const ended = [
     ...(await tx.execute<EndedProject>(sql`
@@ -68,7 +68,7 @@ export async function suggestMonthlyBudget(
       SELECT p.id::text AS id,
              p.end_date AS end_ts,
              (p.created_at AT TIME ZONE 'UTC')::date::text AS created_day,
-             (p.end_date AT TIME ZONE 'UTC')::date::text AS end_day,
+             ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text AS end_day,
              (SELECT MIN(r.day)::text FROM usage_rollup_daily r WHERE r.project_id = p.id) AS first_spend_day,
              ${
                agentCostOn()
@@ -83,7 +83,7 @@ export async function suggestMonthlyBudget(
        WHERE p.region_id = ${scope.regionId}::uuid
          AND p.type = ${scope.type}
          AND p.end_date IS NOT NULL
-         AND (p.end_date AT TIME ZONE 'UTC')::date <= ${settledThrough}::date
+         AND ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date <= ${settledThrough}::date
         ) x
        WHERE x.end_day::date
              - LEAST(x.created_day::date,

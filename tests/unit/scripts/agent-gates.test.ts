@@ -4,7 +4,21 @@ import { mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'n
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { commitShape, eslintEntry, isCommit } from '../../../scripts/check-commit-lint.mjs'
-import { CODE_PATHS, codeFingerprint, decide, isPush, newCodeFiles, pushSkipsReview, reviewedFingerprints } from '../../../scripts/check-external-review.mjs'
+import {
+  CODE_PATHS,
+  RISK_PATHS,
+  codeFingerprint,
+  decide,
+  earlierReviewCovers,
+  formatReport,
+  isPush,
+  isRiskPath,
+  newCodeFiles,
+  parseLedger,
+  parseReviewOutput,
+  pushSkipsReview,
+  reviewedFingerprints,
+} from '../../../scripts/check-external-review.mjs'
 
 describe('lint gate: which commands are commits', () => {
   it('matches commits, including chained and env-prefixed ones', () => {
@@ -143,7 +157,7 @@ describe('external-review gate', () => {
       g('init', '-q', '-b', 'main')
       g('config', 'user.email', 't@x.test')
       g('config', 'user.name', 't')
-      write('server/a.ts', 'a1\n')
+      write('server/usage/a.ts', 'a1\n')
       write('app/b.vue', 'b1\n')
       g('add', '.')
       g('commit', '-q', '-m', 'base')
@@ -152,7 +166,7 @@ describe('external-review gate', () => {
       g('commit', '-q', '-am', 'feat change')
       g('update-ref', 'refs/remotes/origin/feat', 'HEAD')
       g('checkout', '-q', 'main')
-      write('server/a.ts', 'a-main\n')
+      write('server/usage/a.ts', 'a-main\n')
       g('commit', '-q', '-am', 'another PR merged')
       g('update-ref', 'refs/remotes/origin/main', 'HEAD')
       g('checkout', '-q', 'feat')
@@ -181,15 +195,15 @@ describe('external-review gate', () => {
         if (r.status !== 0) throw new Error(r.stderr)
         return r.stdout.trim()
       }
-      write('server/a.ts', 'a-main plus an edit\n')
+      write('server/usage/a.ts', 'a-main plus an edit\n')
       g('commit', '-q', '-am', 'edit after the merge')
-      expect(newCodeFiles('origin/feat', inRepo)).toEqual(['server/a.ts'])
-      expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/a.ts'])
+      expect(newCodeFiles('origin/feat', inRepo)).toEqual(['server/usage/a.ts'])
+      expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/usage/a.ts'])
       g('config', 'diff.relative', 'true')
-      expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/a.ts'])
+      expect(newCodeFiles('origin/feat', fromApp)).toEqual(['server/usage/a.ts'])
       g('config', '--unset', 'diff.relative')
       expect(hook()).toContain('"permissionDecision":"deny"')
-      expect(hook()).toContain('new here, not on origin/main: server/a.ts')
+      expect(hook()).toContain('server/usage/a.ts')
       g('update-ref', 'refs/remotes/origin/feat', 'HEAD')
       write('app/b.vue', 'b1\n')
       g('commit', '-q', '-am', 'revert the feat change')
@@ -201,6 +215,121 @@ describe('external-review gate', () => {
 
   it('reads the ledger’s first column', () => {
     expect(reviewedFingerprints('fp1\tsha\tts\t/path\nfp2\tsha\n\n')).toEqual(new Set(['fp1', 'fp2']))
+  })
+
+  describe('risk paths: a review is required only where a change is risky', () => {
+    const base = { command: 'git push', head: 'new', base: 'old', reviewed: new Set<string>() }
+
+    it('RISK_PATHS covers money, schema, auth and deploy, all inside CODE_PATHS', () => {
+      for (const f of ['server/usage/x.ts', 'server/mcp/reclassify.ts', 'server/utils/tag-session.ts', 'drizzle/migrations/0001.sql', 'server/auth/a.ts', 'server/db/rls.ts', 'server/db/request-rls.ts', 'shared/auth/b.ts', 'infra/main.bicep', '.github/workflows/ci.yml', 'tools/publish/p.sh', 'scripts/build.sh']) {
+        expect(isRiskPath(f), f).toBe(true)
+        expect(CODE_PATHS.some((c) => f === c || f.startsWith(`${c}/`)), f).toBe(true)
+      }
+      for (const f of ['app/pages/index.vue', 'server/api/me.get.ts', 'server/mcp/tools.ts', 'docs/x.md', 'scripts/check-x.mjs']) expect(isRiskPath(f), f).toBe(false)
+      expect(RISK_PATHS.length).toBeGreaterThan(10)
+    })
+
+    it('a push touching only non-risk code is allowed without a review', () => {
+      expect(decide({ ...base, newCode: ['app/a.vue', 'server/api/me.get.ts'], newRisk: [] })).toEqual({ allow: true, reason: 'no risk path touched' })
+    })
+
+    it('a risk-path push without a review is refused; unknown change set stays refused', () => {
+      expect(decide({ ...base, newCode: ['server/usage/a.ts'], newRisk: ['server/usage/a.ts'] }).allow).toBe(false)
+      expect(decide({ ...base, newCode: null, newRisk: null }).allow).toBe(false)
+      expect(decide({ ...base, newCode: ['server/usage/a.ts'], newRisk: ['server/usage/a.ts'], command: 'git push origin x:main', branch: 'x' }).unmodelled).toBeTruthy()
+      expect(decide({ ...base, newCode: ['server/usage/a.ts'], newRisk: ['server/usage/a.ts'], command: 'SKIP_EXTERNAL_REVIEW=1 git push' }).allow).toBe(true)
+    })
+
+    it('an earlier review covers the head only when no risk file changed since it', () => {
+      const git = (changed: string[], ancestor = true) => (args: string[]) => {
+        if (args[0] === 'merge-base') {
+          if (!ancestor) throw new Error('not an ancestor')
+          return ''
+        }
+        return changed.map((f) => `${f}\0`).join('')
+      }
+      const risk = ['server/usage/a.ts']
+      expect(earlierReviewCovers(['R'], risk, git(['app/b.vue']))).toBe(true)
+      expect(earlierReviewCovers(['R'], risk, git(['app/b.vue', 'server/usage/a.ts']))).toBe(false)
+      expect(earlierReviewCovers(['R'], risk, git(['app/b.vue'], false))).toBe(false)
+      expect(earlierReviewCovers([], risk, git([]))).toBe(false)
+      expect(earlierReviewCovers(['R'], null, git([]))).toBe(false)
+      expect(decide({ ...base, newCode: risk, newRisk: risk, coveredEarlier: true }).allow).toBe(true)
+      expect(decide({ ...base, newCode: risk, newRisk: risk, coveredEarlier: false }).allow).toBe(false)
+    })
+
+    it('parses credits, tokens and the findings count from both captured reviews', () => {
+      const read = (n: string) => readFileSync(join(process.cwd(), 'tests/fixtures/external-review', n), 'utf8')
+      expect(parseReviewOutput(read('choice-review.out'))).toEqual({ credits: 12.21, tokens: '↑374.5k ↓4.0k', findings: 5 })
+      expect(parseReviewOutput(read('form-review.out'))).toEqual({ credits: 23.68, tokens: '↑1.6m ↓6.7k', findings: 6 })
+      expect(parseReviewOutput('No findings')).toEqual({ credits: null, tokens: null, findings: 0 })
+    })
+
+    it('an old four-column ledger line still parses; the report totals old and new lines', () => {
+      const entries = parseLedger('fp1\tsha1\t2026-11-01T00:00:00Z\t/f\nfp2\tsha2\t2026-12-01T00:00:00Z\t/g\t23.68\t↑1.6m ↓6.7k\t6\n')
+      expect(entries[0]).toMatchObject({ fp: 'fp1', credits: null, tokens: null, findings: null })
+      expect(entries[1]).toMatchObject({ fp: 'fp2', credits: 23.68, tokens: '↑1.6m ↓6.7k', findings: 6 })
+      expect(reviewedFingerprints('fp1\tsha1\tts\t/f\nfp2\tsha2\tts\t/g\t1\t-\t0\n')).toEqual(new Set(['fp1', 'fp2']))
+      const report = formatReport(entries)
+      expect(report).toContain('2026-12-01  credits 23.68  tokens ↑1.6m ↓6.7k  findings 6')
+      expect(report).toContain('total: 2 reviews, credits 23.68, tokens ↑1600000 ↓6700, findings 6')
+    })
+
+    it('in a real repository: a review at an earlier head counts until a risk path changes again', () => {
+      const dir = mkdtempSync(join(tmpdir(), 'gate-risk-'))
+      const g = (...args: string[]) => {
+        const r = spawnSync('git', args, { cwd: dir, encoding: 'utf8' })
+        if (r.status !== 0) throw new Error(`git ${args.join(' ')}: ${r.stderr}`)
+        return r.stdout.trim()
+      }
+      const write = (p: string, t: string) => {
+        spawnSync('mkdir', ['-p', join(dir, p, '..')])
+        writeFileSync(join(dir, p), t)
+      }
+      const script = join(process.cwd(), 'scripts/check-external-review.mjs')
+      const run = (...a: string[]) => spawnSync('node', [script, ...a], { cwd: dir, encoding: 'utf8' })
+      const status = () => run('--status').stdout
+      const hook = () =>
+        spawnSync('node', [script, '--hook'], { cwd: dir, encoding: 'utf8', input: JSON.stringify({ tool_input: { command: 'git push' } }) }).stdout
+      try {
+        g('init', '-q', '-b', 'main')
+        g('config', 'user.email', 't@x.test')
+        g('config', 'user.name', 't')
+        write('server/usage/a.ts', 'a1\n')
+        write('app/b.vue', 'b1\n')
+        g('add', '.')
+        g('commit', '-q', '-m', 'base')
+        g('update-ref', 'refs/remotes/origin/main', 'HEAD')
+        g('checkout', '-q', '-b', 'feat')
+        write('app/b.vue', 'b2\n')
+        g('commit', '-q', '-am', 'non-risk only')
+        expect(status()).toContain('push allowed (no risk path touched')
+        expect(hook()).toBe('')
+        write('server/usage/a.ts', 'a2\n')
+        g('commit', '-q', '-am', 'risk change')
+        expect(status()).toContain('push needs an external review (risk path changed against origin/main: server/usage/a.ts)')
+        const deny = hook()
+        expect(deny).toContain('"permissionDecision":"deny"')
+        expect(deny).toContain('scripts/external-review-prompt.md')
+        expect(deny).toContain('server/usage/a.ts')
+        const rec = run('--record', join(process.cwd(), 'tests/fixtures/external-review/form-review.out'))
+        expect(rec.stdout).toContain('credits 23.68')
+        expect(status()).toContain('push allowed (reviewed')
+        const ledger = readFileSync(join(dir, '.git/tokenscope-reviewed-code'), 'utf8').trim().split('\t')
+        expect(ledger.slice(4)).toEqual(['23.68', '↑1.6m ↓6.7k', '6'])
+        write('app/b.vue', 'b3\n')
+        g('commit', '-q', '-am', 'non-risk after the review')
+        expect(status()).toContain('push allowed (reviewed at an earlier head; no risk path touched since')
+        expect(hook()).toBe('')
+        write('server/usage/a.ts', 'a3\n')
+        g('commit', '-q', '-am', 'risk again')
+        expect(status()).toContain('push needs an external review')
+        expect(hook()).toContain('"permissionDecision":"deny"')
+        expect(run('--report').stdout).toContain('total: 1 reviews, credits 23.68')
+      } finally {
+        rmSync(dir, { recursive: true, force: true })
+      }
+    })
   })
 })
 

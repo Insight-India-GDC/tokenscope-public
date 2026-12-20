@@ -27,6 +27,7 @@ import type { ServerClock } from '../../shared/reports/clock'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import { providerPredicate } from '../billed/billed-classes'
 import { rollupLive } from '../usage/m365-lane'
+import { frontierSaving } from '../usage/insights'
 import { loadUnitForecast } from './unit-forecast'
 import { addMonths } from './forecast-loader'
 import { placedInUnit } from './usage-lane'
@@ -52,7 +53,7 @@ export interface EndingProject {
   name: string
   endDate: string
   monthlyUsd: number
-  frontierMonthlyUsd: number
+  frontierSavingMonthlyUsd: number
 }
 
 export interface LimitCap {
@@ -68,10 +69,10 @@ export interface UnitChangeFacts {
   limit: { month: string; caps: LimitCap[]; people: number } | 'unpriced' | null
 }
 
-interface FactsRow {
+export interface FactsRow {
   unit_name: string | null
   frontier: { name: string; managers: string[] }[] | null
-  ending: { id: string; name: string; end_date: string; usd: string; frontier_usd: string }[] | null
+  ending: { id: string; name: string; end_date: string; usd: string; frontier_cells: { tool: string; model: string; usd: string }[] }[] | null
   limit: { total: number; unpriced: boolean; caps: { cap: string; people: number; worth: string }[] } | null
 }
 
@@ -112,13 +113,15 @@ async function readFacts(
              FROM caps k)`
     : sql`NULL::jsonb`
   const rows = await tx.execute<FactsRow & Record<string, unknown>>(sql`
-    WITH frontier_all AS (
-      SELECT r.project_id, SUM(r.cost_usd) AS usd
+    WITH frontier_cells AS (
+      SELECT r.project_id, r.tool, r.model, SUM(r.cost_usd) AS usd
         FROM ${rollupLive} r ${placedInUnit(unitId)}
        WHERE r.day >= ${window.from}::date AND r.day < ${window.to}::date
          AND ${providerPredicate('anthropic', sql`r.tool`)} AND r.project_id IS NOT NULL
          AND r.model = ANY(${sql.param(a.frontierModels)}::text[])
-       GROUP BY r.project_id
+       GROUP BY r.project_id, r.tool, r.model
+    ), frontier_all AS (
+      SELECT project_id, SUM(usd) AS usd FROM frontier_cells GROUP BY project_id
     ), frontier AS (
       SELECT project_id, usd FROM frontier_all ORDER BY usd DESC, project_id LIMIT 2
     ), spend AS (
@@ -129,7 +132,8 @@ async function readFacts(
        GROUP BY r.project_id
     ), ending AS (
       SELECT p.id::text AS id, p.display_name AS name, (p.end_date AT TIME ZONE 'UTC')::date::text AS end_date, s.usd,
-             COALESCE((SELECT fa.usd FROM frontier_all fa WHERE fa.project_id = s.project_id), 0) AS frontier_usd
+             COALESCE((SELECT jsonb_agg(jsonb_build_object('tool', fc.tool, 'model', fc.model, 'usd', fc.usd::text))
+                         FROM frontier_cells fc WHERE fc.project_id = s.project_id), '[]'::jsonb) AS frontier_cells
         FROM spend s JOIN project p ON p.id = s.project_id
        WHERE (p.end_date AT TIME ZONE 'UTC')::date >= ${clock.today}::date
          AND (p.end_date AT TIME ZONE 'UTC')::date < ${a.endBefore}::date AND s.usd > 0
@@ -142,9 +146,19 @@ async function readFacts(
                       WHERE pa.project_id = f.project_id AND pa.role = 'manager' AND pa.effective @> ${clock.now}::timestamptz ORDER BY 1)
                   ) ORDER BY f.usd DESC, f.project_id), '[]'::jsonb)
               FROM frontier f JOIN project p ON p.id = f.project_id) AS frontier,
-           (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'end_date', e.end_date, 'usd', e.usd::text, 'frontier_usd', e.frontier_usd::text) ORDER BY e.usd DESC, e.id), '[]'::jsonb) FROM ending e) AS ending,
+           (SELECT COALESCE(jsonb_agg(jsonb_build_object('id', e.id, 'name', e.name, 'end_date', e.end_date, 'usd', e.usd::text, 'frontier_cells', e.frontier_cells) ORDER BY e.usd DESC, e.id), '[]'::jsonb) FROM ending e) AS ending,
            ${limitCol} AS "limit"`)
   return [...rows][0] ?? null
+}
+
+export function endingProjects(rows: NonNullable<FactsRow['ending']>, gaps: Readonly<Record<string, number>>): EndingProject[] {
+  return rows.map((e) => ({
+    projectId: e.id,
+    name: e.name,
+    endDate: e.end_date,
+    monthlyUsd: round2(Number(e.usd) / MIX_MONTHS),
+    frontierSavingMonthlyUsd: round2(frontierSaving(e.frontier_cells.map((c) => ({ tool: c.tool, model: c.model, cost_usd: Number(c.usd) })), gaps) / MIX_MONTHS),
+  }))
 }
 
 function limitOf(row: FactsRow['limit'], month: string): UnitChangeFacts['limit'] {
@@ -157,8 +171,8 @@ interface Effect {
   key: string
   from: string
   monthlyUsd: number
-  // why(invariant): a project ending removes its frontier spend too, so a model share is worked out on the frontier spend that is left, never on spend already gone.
-  frontierGoneUsd?: number
+  // why(invariant): a project ending removes its frontier spend too, each model with its own gap, so a model share is worked out on the priced saving that is left, never on spend already gone nor on the mix before it went.
+  savingGoneUsd?: number
   modelShare?: number
 }
 
@@ -199,21 +213,26 @@ export function composeChanges(args: {
 
   const mix = forecast.modelMix
   const frontier = mix?.frontierMonthlyUsd ?? 0
-  const ratio = mix?.cheaperModelPriceRatio ?? 1
+  const ratio = mix?.cheaperModelPriceRatio ?? null
+  const pricedShare = mix && mix.frontierUsd > 0 ? Math.min(1, mix.pricedFrontierUsd / mix.frontierUsd) : 0
+  // why(invariant): work moves pro rata across the frontier models, and spend on a model the rate card does not price saves nothing, so the cut per frontier dollar is the priced share times the priced gap.
+  const cut = ratio === null ? 0 : pricedShare * (1 - ratio)
+  const savingMonthly = frontier * cut
   const modelNote = 'Claude only: GitHub Copilot spend carries no model, so it is not in this figure.'
-  if (mix && frontier > 0 && ratio < 1) {
+  if (mix && frontier > 0 && ratio !== null && cut > 0) {
     const choices = MODEL_SHARES.map((s) => ({
       value: `model:${s}`,
       label: `${s}% of frontier-model work`,
-      monthlyUsd: -round2(frontier * (s / 100) * (1 - ratio)),
+      monthlyUsd: -round2(frontier * (s / 100) * cut),
       people: null,
     }))
     choices.forEach((c) => known.add(c.value))
+    const unpriced = pricedShare < 1 ? ` ${whole(frontier * (1 - pricedShare))} a month of it is on models with no rate line, not counted.` : ''
     offers.push({
       key: 'model-share',
       kind: 'model-share',
       title: `Move work from ${mix.topFrontierModel ?? 'the frontier model'} to a cheaper model`,
-      detail: `${whole(frontier)} a month of Claude work ran on frontier models over the last ${MIX_MONTHS} complete months. A cheaper model costs about ${Math.round(ratio * 100)}% as much per token. ${modelNote}`,
+      detail: `${whole(frontier)} a month of Claude work ran on frontier models over the last ${MIX_MONTHS} complete months.${unpriced} A cheaper model costs about ${Math.round(ratio * 100)}% as much per token. ${modelNote}`,
       who: whoOfFrontier(facts.frontierProjects),
       fromMonth: nextMonths[0] ?? null,
       inBars: true,
@@ -230,7 +249,11 @@ export function composeChanges(args: {
       fromMonth: null,
       inBars: true,
       choices: [],
-      unavailable: mix ? 'No frontier-model Claude work in the last 3 complete months.' : 'No Claude work in the last 3 complete months.',
+      unavailable: !mix
+        ? 'No Claude work in the last 3 complete months.'
+        : frontier <= 0
+          ? 'No frontier-model Claude work in the last 3 complete months.'
+          : (mix.notPriced ?? 'The rate card prices no cheaper model below the frontier models.'),
     })
   }
 
@@ -305,7 +328,7 @@ export function composeChanges(args: {
       if (!c.on) continue
       const from = o.fromMonth ?? nextMonths[0] ?? ''
       if (o.kind === 'model-share') effects.push({ key: c.value, from, monthlyUsd: c.monthlyUsd, modelShare: Number(c.value.slice('model:'.length)) / 100 })
-      else if (o.kind === 'project-end') effects.push({ key: c.value, from, monthlyUsd: c.monthlyUsd, frontierGoneUsd: facts.ending.find((e) => `end:${e.projectId}` === c.value)?.frontierMonthlyUsd ?? 0 })
+      else if (o.kind === 'project-end') effects.push({ key: c.value, from, monthlyUsd: c.monthlyUsd, savingGoneUsd: facts.ending.find((e) => `end:${e.projectId}` === c.value)?.frontierSavingMonthlyUsd ?? 0 })
       else effects.push({ key: c.value, from, monthlyUsd: c.monthlyUsd })
     }
   }
@@ -314,8 +337,8 @@ export function composeChanges(args: {
     ...forecast.months.past.map((p) => ({ month: p.month, kind: 'actual' as const, actualUsd: p.actualUsd, baseUsd: null, withChangesUsd: null, budgetUsd: p.budgetUsd })),
     ...next.map((n) => {
       const live = effects.filter((e) => e.from !== '' && n.month >= e.from)
-      const frontierLeft = Math.max(0, frontier - live.reduce((a, e) => a + (e.frontierGoneUsd ?? 0), 0))
-      const delta = live.reduce((a, e) => a + (e.modelShare !== undefined ? -round2(frontierLeft * e.modelShare * (1 - ratio)) : e.monthlyUsd), 0)
+      const savingLeft = Math.max(0, savingMonthly - live.reduce((a, e) => a + (e.savingGoneUsd ?? 0), 0))
+      const delta = live.reduce((a, e) => a + (e.modelShare !== undefined ? -round2(savingLeft * e.modelShare) : e.monthlyUsd), 0)
       return {
         month: n.month,
         kind: 'forecast' as const,
@@ -401,7 +424,7 @@ export async function loadUnitChanges(tx: Tx, a: { unitId: string; clock: Server
   const facts: UnitChangeFacts = {
     unitName: row.unit_name,
     frontierProjects: (row.frontier ?? []).map((f) => ({ name: f.name, managers: f.managers })),
-    ending: (row.ending ?? []).map((e) => ({ projectId: e.id, name: e.name, endDate: e.end_date, monthlyUsd: round2(Number(e.usd) / MIX_MONTHS), frontierMonthlyUsd: round2(Number(e.frontier_usd) / MIX_MONTHS) })),
+    ending: endingProjects(row.ending ?? [], forecast.modelMix?.frontierGaps ?? {}),
     limit,
   }
   return composeChanges({ forecast, facts, chosen: a.chosen, unitId })

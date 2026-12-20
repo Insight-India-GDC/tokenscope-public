@@ -70,7 +70,7 @@ state, or department) to a region, curated in the admin **Region rules**
 surface — so directories where region tracks an attribute rather than the
 manager chain still place correctly.
 
-**Placement check** (admin, platform admins only) compares every teammate's
+**Placement check** (Admins only) compares every teammate's
 current region and Business Unit with what the directory derives now. "Start
 check" begins a new read of everyone's directory record and manager chain;
 each "Run another pass" reads the next batch while some remain, and "Retry failed"
@@ -88,6 +88,7 @@ check.
 | ------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------- |
 | `NUXT_ANTHROPIC_API_ENDPOINT`                                | `https://api.anthropic.com` on reconciled envs; empty = poller no-op.                                                                   |
 | `NUXT_ANTHROPIC_KEY_<SUFFIX>`                                | Admin API key for the Anthropic analytics poller (per-org).                                                                             |
+| `NUXT_OPENAI_ADMIN_KEY_<SUFFIX>`                             | OpenAI workspace Admin key with Daily Usage and workspace user read access. The credential name `openai-1` maps to `NUXT_OPENAI_ADMIN_KEY_OPENAI_1`. See [Codex provider setup](wiki/Codex-Client.md#connect-an-enterprise-workspace). |
 | `NUXT_GITHUB_PAT_<SUFFIX>`                                   | Classic GitHub PAT for Copilot reconciliation: `manage_billing:enterprise`, plus `read:org` (and SSO-authorised for each SAML org) so GitHub logins can be joined to directory emails. Name derived from the provider's `credential_secret_name`. |
 | `NUXT_GITHUB_APP_KEY_<SUFFIX>`                               | GitHub App private key (base64 PEM) for App-mode reconciliation.                                                                        |
 | `NUXT_GITHUB_CHARGEBACK_EXEMPT_ENTERPRISES` / `_EXEMPT_ORGS` | Pooled-chargeback exemptions.                                                                                                           |
@@ -100,7 +101,7 @@ email is an extra a person opts into (a summary, or "at once" for a few kinds). 
 set, no email setting is shown and nothing is sent. Setup:
 [DEPLOY-AZURE.md, Alert email](DEPLOY-AZURE.md#optional-alert-email).
 
-**Admin, System is where it is set.** A platform admin saves the route, relay host, port
+**Admin, System is where it is set.** An Admin saves the route, relay host, port
 (587 STARTTLS or 465 TLS), user name, sender address and name, the most emails a day, and the
 summary hour and weekday on the Email card; they are stored in the database and used by the
 next email, with no restart. "Send a test email to me" sends only to the signed-in admin.
@@ -193,14 +194,14 @@ default until they choose "Back to the default".
 `NUXT_TOPUP_WARN_USD` is the install default for "Warn when a top-up is more than"
 (whole US dollars, 1 to 1,000,000; default `50000`; Bicep parameter
 `topupWarnUsd`). A top-up above it is still allowed: the person sees a red warning
-first and the choice is written to the audit log. A platform admin can change the
+first and the choice is written to the audit log. An Admin can change the
 amount in Admin, Settings, Thresholds & lifecycle (the project lifecycle page); that saved value wins over the
 install default. The 1,000,000 maximum for one top-up is not configurable.
 
 `NUXT_FY_START_MONTH` is the install default for the month the financial year starts in
 (a number from 1 to 12; default `1`, January; Bicep parameter `fyStartMonth`). "This quarter"
 and "Year to date" on every screen follow it, and the quarters are counted from it: a July start
-makes October to December "Q2 FY27". Days stay UTC. A platform admin can change the month in
+makes October to December "Q2 FY27". Days stay UTC. An Admin can change the month in
 Admin, Settings, Thresholds & lifecycle; that saved value wins over the install default. A value
 outside 1 to 12 is logged once and January is used.
 

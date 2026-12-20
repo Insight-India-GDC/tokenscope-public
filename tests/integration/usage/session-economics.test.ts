@@ -167,6 +167,7 @@ describe('sessionEconomics — T8', () => {
     expect(out.sessions).toBe(1)
     expect(out.medianUsd).toBeCloseTo(7, 6)
     expect(out.topShare.pct).toBe(100)
+    expect(out.byTool).toEqual([{ tool: out.byTool[0]!.tool, sessions: 1, activeDays: 1 }])
   })
 
   it('is teammate-scoped and returns the empty shape (not zeros-as-data) when there are no conversations', async () => {
@@ -177,6 +178,7 @@ describe('sessionEconomics — T8', () => {
       medianUsd: null,
       p90Usd: null,
       topShare: { n: 3, pct: null },
+      byTool: [],
       arm: 'otel',
     })
   })
@@ -184,7 +186,7 @@ describe('sessionEconomics — T8', () => {
   it('T9 (module half): the Claude vocabulary carries NO LOC figures — no fake symmetry', async () => {
     await otelEvent(teammateId, 'conv-v', '1.00')
     const out = await sessionEconomics(t.db, teammateId, WINDOW)
-    expect(Object.keys(out)).toEqual(['sessions', 'medianUsd', 'p90Usd', 'topShare', 'arm'])
+    expect(Object.keys(out)).toEqual(['sessions', 'medianUsd', 'p90Usd', 'topShare', 'byTool', 'arm'])
     for (const k of Object.keys(out)) {
       expect(k.toLowerCase()).not.toContain('loc')
     }

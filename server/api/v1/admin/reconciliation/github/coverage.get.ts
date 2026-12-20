@@ -4,6 +4,8 @@ import { z } from 'zod'
 import { requireRole } from '../../../../../auth/rbac'
 import { withRequestRls } from '../../../../../db/request-rls'
 import { getValidated } from '../../../../../utils/validated-body'
+import { requestClock } from '../../../../../utils/request-clock'
+import { loadCopilotRepoNaming } from '../../../../../reconciliation/copilot-repo-naming'
 import {
   loadPersistedEnterpriseCoverage,
   loadAllPersistedCoverage,
@@ -34,10 +36,10 @@ export default defineEventHandler(async (event) => {
         })
       }
       const coverage = await loadPersistedEnterpriseCoverage(db, query.enterpriseId)
-      return { coverage }
+      return { coverage, copilot_repository_naming: await loadCopilotRepoNaming(db, requestClock(event).today, query.enterpriseId) }
     }
 
     const coverage = await loadAllPersistedCoverage(db)
-    return { coverage }
+    return { coverage, copilot_repository_naming: await loadCopilotRepoNaming(db, requestClock(event).today) }
   })
 })

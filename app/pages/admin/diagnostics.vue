@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { toolLabel } from '#shared/usage/surface'
 import M365DiagnosticsRow from '../../components/m365/DiagnosticsRow.vue'
 import { statsWindowLabel, analyzeLabel } from '~/utils/db-stats-labels'
 
@@ -834,6 +835,7 @@ interface InstanceTelemetryResp {
   windowHours: number
   known: boolean
   instance: {
+    tool: string | null
     teammateEmail: string | null
     lastBearerAt: string | null
     endedAt: string | null
@@ -847,7 +849,12 @@ interface InstanceTelemetryResp {
   ingest:
     | { reachable: true; records: number; usageRecords: number; firstSeen: string | null; lastSeen: string | null }
     | { reachable: false; error: string | null }
-  attribution: { records: number; firstTsEvent: string | null; lastTsEvent: string | null }
+  attribution: {
+    records: number
+    firstTsEvent: string | null
+    lastTsEvent: string | null
+    codexCoverage?: { sameDay: number; uncertain: number }
+  }
   verdict: string
   side: 'client' | 'server' | 'none' | null
   interpretation: string
@@ -1056,21 +1063,38 @@ interface WireShapeResp {
 }
 
 const canProbeWireShape = computed(() => session.value?.role === 'platform-admin')
+const {
+  data: wireEnterpriseData,
+  error: wireEnterpriseError,
+  pending: wireEnterprisePending,
+  refresh: refreshWireEnterprises,
+} = useLazyFetch<{ enterprises: Array<{ id: string; provider: string; displayName: string }> }>(
+  '/api/v1/admin/reconciliation/enterprises',
+  { server: false, immediate: false },
+)
+const wireOpenaiEnts = computed(() => wireEnterpriseData.value?.enterprises.filter((row) => row.provider === 'openai') ?? [])
+const wireOpenaiEntId = ref('')
+const hasSelectedWireOpenai = computed(() =>
+  wireOpenaiEnts.value.some((workspace) => workspace.id === wireOpenaiEntId.value),
+)
+function loadWireEnterprises() {
+  if (canProbeWireShape.value) loadOnce('wire-enterprises', refreshWireEnterprises)
+}
 
 const wireData = ref<WireShapeResp | null>(null)
-const wireRunning = ref<'stored' | 'both' | null>(null)
+const wireRunning = ref<'stored' | 'both' | 'live' | null>(null)
 const wireError = ref<string | null>(null)
 const wireCopied = ref(false)
 const wireExpanded = ref<Record<string, boolean>>({})
 
-async function runWireShape(mode: 'stored' | 'both') {
-  if (wireRunning.value) return
+async function runWireShape(mode: 'stored' | 'both' | 'live', openaiEnterpriseId?: string) {
+  if (wireRunning.value || (mode === 'live' && !hasSelectedWireOpenai.value)) return
   wireRunning.value = mode
   wireError.value = null
   try {
     wireData.value = await $fetch<WireShapeResp>('/api/v1/admin/diagnostics/provider-wire-shape', {
       method: 'POST',
-      body: { mode },
+      body: openaiEnterpriseId ? { mode, openaiEnterpriseId } : { mode },
     })
   } catch (err) {
     wireError.value = err instanceof Error ? err.message : String(err)
@@ -1785,6 +1809,21 @@ const anyAreaProblem = computed(() =>
                             unreadable ({{ ((diagnosis[i.instanceId] as InstanceTelemetryResp).ingest as { error: string | null }).error }})
                           </template>
                           &nbsp;·&nbsp; ledger: {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.records }} record(s)
+                        </p>
+                        <p class="text-[11px] text-carbon-3 mt-1">
+                          Tool
+                          <strong data-testid="attested-tool">{{ toolLabel((diagnosis[i.instanceId] as InstanceTelemetryResp).instance?.tool ?? 'Unknown') }}</strong>
+                          · Last attributed event
+                          <strong data-testid="last-attributed-event">{{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.lastTsEvent ?? 'none in this window' }}</strong>
+                        </p>
+                        <p
+                          v-if="(diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.codexCoverage"
+                          class="text-[11px] text-carbon-3 mt-1"
+                          data-testid="codex-interval-coverage"
+                        >
+                          Codex intervals ·
+                          {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.codexCoverage?.sameDay }} within one UTC day ·
+                          {{ (diagnosis[i.instanceId] as InstanceTelemetryResp).attribution.codexCoverage?.uncertain }} with uncertain day coverage
                         </p>
                         <p class="text-[11px] text-carbon-3 mt-1">
                           client claims — plugin
@@ -2857,7 +2896,7 @@ const anyAreaProblem = computed(() =>
       </UiCard>
           </div>
         </AdminHealthFold>
-        <AdminHealthFold :title="'Provider wire shape'" :status="'unknown'"  testid="admin-support-wire">
+        <AdminHealthFold :title="'Provider wire shape'" :status="'unknown'" testid="admin-support-wire" lazy @open="loadWireEnterprises">
           <div class="grid grid-cols-1 lg:grid-cols-2 gap-5">
       <UiCard accent="vision" class="lg:col-span-2" data-testid="admin-diag-wire-shape">
         <div class="flex items-center justify-between mb-3">
@@ -2912,6 +2951,32 @@ const anyAreaProblem = computed(() =>
         </p>
 
         <template v-else>
+          <UiFetchErrorBanner
+            :error="wireEnterpriseError"
+            label="OpenAI workspaces"
+            @retry="refreshWireEnterprises()"
+          />
+          <div v-if="wireOpenaiEnts.length" class="mb-4 flex flex-wrap items-end gap-2">
+            <div>
+              <label for="admin-diag-wire-openai-workspace" class="block text-xs font-semibold text-carbon">OpenAI workspace</label>
+              <select
+                id="admin-diag-wire-openai-workspace"
+                v-model="wireOpenaiEntId"
+                class="mt-1 rounded-md border border-calm-2 bg-white px-3 py-2 text-sm"
+                :disabled="wireRunning !== null"
+              >
+                <option value="" disabled>Select a workspace</option>
+                <option v-for="workspace in wireOpenaiEnts" :key="workspace.id" :value="workspace.id">{{ workspace.displayName }}</option>
+              </select>
+            </div>
+            <UiButton
+              kind="secondary"
+              size="sm"
+              :disabled="!hasSelectedWireOpenai || wireEnterprisePending || wireRunning !== null"
+              data-testid="admin-diag-wire-openai-run"
+              @click="runWireShape('live', wireOpenaiEntId)"
+            >{{ wireRunning === 'live' ? 'Probing…' : 'Probe OpenAI workspace' }}</UiButton>
+          </div>
           <p v-if="wireError" class="text-sm text-brand-hunger font-mono" data-testid="admin-diag-wire-error">
             {{ wireError }}
           </p>

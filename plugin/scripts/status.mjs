@@ -15,6 +15,7 @@ import { readFileSync } from 'node:fs'
 import { findTokenscopeFile, parseTokenscope, isSafeProjectCode, readFolderActivity } from './tokenscope-project.mjs'
 import { resolveRepoRoot } from './tag-repo.mjs'
 import { readSessionActivity } from './session-activity.mjs'
+import { parseSourceFlags, workSourcesStatus } from './work-status.mjs'
 
 export function workReport({ set = null, tokenscopeCode = null, settingsHash = null, folderActivity = null }) {
   let project = { code: null, source: null }
@@ -225,6 +226,11 @@ export function deviceBlock(installEnv) {
 async function main() {
   const env = safeProcessEnv()
   const storeDir = claudeInstallStateDir()
+  const sourceArgs = { tool: 'claude-code', dir: storeDir, env: trustedGlobalSettingsEnv(), argv: process.argv.slice(2) }
+  if (parseSourceFlags(sourceArgs.argv)) {
+    console.log(JSON.stringify({ work_sources: await workSourcesStatus(sourceArgs) }, null, 2))
+    return
+  }
   const probe = probeEmissionAuth(env, storeDir)
   const sentinel = readEmitSentinel(env, storeDir)
   const otherLaneFailure = readEmitSentinel(env, trustedStateDir(), 'copilot-cli')
@@ -256,6 +262,7 @@ async function main() {
         device: deviceBlock(installEnv),
         project,
         work: folderWork(process.cwd(), sessionArg(), storeDir),
+        work_sources: await workSourcesStatus({ ...sourceArgs, argv: [] }).catch(() => null),
         last_landed: lastLanded,
         last_failure: sentinel,
         ...(otherLaneFailure

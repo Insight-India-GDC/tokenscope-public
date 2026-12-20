@@ -110,7 +110,7 @@ const STATUS_WORD: Record<string, string> = {
       </p>
       <div class="flex items-end gap-2 flex-wrap">
         <label class="text-[11px] text-carbon-3">
-          Amount (USD)
+          Amount a month (USD)
           <input v-model="amount" inputmode="decimal" class="block w-28 px-2 py-1.5 text-sm border border-calm-2 rounded-md" data-testid="budget-request-amount" @input="touched = true">
         </label>
         <label class="text-[11px] text-carbon-3 grow">
@@ -127,9 +127,9 @@ const STATUS_WORD: Record<string, string> = {
     <ul v-if="mine.length" class="space-y-1" data-testid="budget-request-mine">
       <li v-for="r in mine" :key="r.id" class="text-[12px] text-carbon-2 flex items-center gap-2 flex-wrap">
         <span>
-          {{ fmtUsd(r.amount_usd) }} · {{ STATUS_WORD[r.status] ?? r.status }}<template
+          {{ fmtUsd(r.amount_usd) }} a month · {{ STATUS_WORD[r.status] ?? r.status }}<template
             v-if="r.status === 'approved' && r.approved_amount_usd && r.approved_amount_usd !== r.amount_usd"
-          > ({{ fmtUsd(r.approved_amount_usd) }} added)</template>
+          > ({{ fmtUsd(r.approved_amount_usd) }} a month added)</template>
           <template v-if="r.decision_note"> · “{{ r.decision_note }}”</template>
           <span class="text-carbon-3"> · asked {{ fmtInstant(r.created_at, viewerZone) }}</span>
         </span>

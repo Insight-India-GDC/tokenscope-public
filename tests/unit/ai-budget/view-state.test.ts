@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect } from 'vitest'
-import { resolveSelection, viewsFor, noForecastText } from '../../../app/components/ai-budget/view-state'
+import { resolveSelection, viewsFor, noForecastText, noBillCell } from '../../../app/components/ai-budget/view-state'
 import { buildStacked, dayOfYear, daysInYear } from '../../../app/components/ai-budget/chart-geometry'
 import { aiBudgetScopeGrant, effectiveReportGrants } from '../../../shared/auth/report-visibility'
 import { aiBudgetHref } from '../../../shared/alerts/budget-links'
@@ -39,6 +39,15 @@ describe('the alert deep links land on the right view, tool and unit', () => {
     expect(noForecastText('year-not-started', 0)).toBe('No forecast: this year has not started.')
     expect(noForecastText('no-settled-days-in-window', 0)).toContain('no settled days')
     expect(noForecastText('no-bill', 0)).toBe('No forecast yet: no bill received for this year.')
+  })
+
+  it('says there is nothing to bill, not that a bill is awaited, when no organisation is chargeable', () => {
+    const note = 'No chargeable Copilot organisation is connected, so there is no billed Copilot amount.'
+    expect(noForecastText('no-bill', 0, note)).toBe(`No forecast. ${note}`)
+    expect(noForecastText('no-bill', 0, null)).toBe('No forecast yet: no bill received for this year.')
+    expect(noForecastText('fewer-than-14-settled-days', 9, note)).toBe('No forecast yet: needs 14 settled days (9 so far).')
+    expect(noBillCell(note)).toBe('Not billed')
+    expect(noBillCell(null)).toBe('No bill yet')
   })
 })
 

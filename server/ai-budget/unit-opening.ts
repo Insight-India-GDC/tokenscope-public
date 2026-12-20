@@ -1,3 +1,4 @@
+import { CODEX_LABEL, OPENAI_LANE } from '../../shared/usage/openai-surface'
 // why(rbac): every read takes one unit id the caller has already clamped to the viewer's units, and writes it into the SQL; no company figure is read.
 // why(perf): the head is three statements (the unit's usage by day, its allocation, and its billable share by month); the detail is at most 4 more, all aggregated in the database.
 import { sql } from 'drizzle-orm'
@@ -36,6 +37,7 @@ import { m365UnpricedMonthSql, rollupLive } from '../usage/m365-lane'
 import { loadUnitUsageMonth, usageToolCase } from './unit-usage-forecast'
 import { placedInUnit, unitPeopleNoProject } from './usage-lane'
 import { addMonths } from './forecast-loader'
+import { poolRowsOfMonth, utcMonthStartOf } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -201,7 +203,7 @@ async function readMovers(tx: Tx, unitId: string, w: ChangeWindow, nowIso: strin
   return [...rows]
 }
 
-const TOOL_LABEL = (key: string): string => (key === 'other' ? 'other tools' : (BUDGET_TOOLS.find((b) => b.key === key)?.label ?? key))
+const TOOL_LABEL = (key: string): string => (key === OPENAI_LANE ? CODEX_LABEL : key === 'other' ? 'other tools' : (BUDGET_TOOLS.find((b) => b.key === key)?.label ?? key))
 
 export interface ToolMoveRow {
   tool: UsageToolKey
@@ -352,7 +354,7 @@ interface NoProjectRow {
   people: number
 }
 
-// why(invariant): a project is over its budget when its spend this month, by anyone on any tool, passes the allocations active now (the budget the project page and the alert use). The spend is the live total the budget alert reads (completeProjectSpend over the calendar month, plus the agents' run cost with its gaps), and the line names that basis: the project page's figure can differ while assigned usage is still being worked out.
+// why(invariant): a project is over its budget when its spend this month, by anyone on any tool, passes its budget for this UTC month (poolRowsOfMonth, the budget the project page and the alert use). The spend is the live total the budget alert reads (completeProjectSpend over the calendar month, plus the agents' run cost with its gaps), and the line names that basis: the project page's figure can differ while assigned usage is still being worked out.
 async function readOverBudget(tx: Tx, unitId: string, clock: ServerClock): Promise<OverRow[]> {
   const nowIso = clock.now
   const rows = await tx.execute<BudgetedRow & Record<string, unknown>>(sql`
@@ -360,11 +362,10 @@ async function readOverBudget(tx: Tx, unitId: string, clock: ServerClock): Promi
       SELECT p.id, p.code, p.display_name FROM project p
        WHERE p.cost_owning_unit_id = ${unitId}::uuid AND (p.end_date IS NULL OR p.end_date > ${nowIso}::timestamptz)
     ), bud AS (
-      SELECT a.scope_id AS project_id, SUM(a.budget_usd) AS budget
-        FROM allocation a
-       WHERE a.scope_type = 'project' AND a.allocation_kind IN ('baseline', 'top-up') AND a.teammate_id IS NULL
-         AND a.effective @> ${nowIso}::timestamptz AND a.scope_id IN (SELECT id FROM mine)
-       GROUP BY a.scope_id HAVING SUM(a.budget_usd) > 0
+      SELECT mi.id AS project_id, SUM(c.budget_usd) AS budget
+        FROM mine mi
+        CROSS JOIN LATERAL (${poolRowsOfMonth(sql`mi.id`, utcMonthStartOf(sql`${nowIso}::timestamptz`))}) c
+       GROUP BY mi.id HAVING SUM(c.budget_usd) > 0
     )
     SELECT m.id::text AS project_id, m.code, m.display_name AS name, b.budget::text AS budget,
            (SELECT array_agg(COALESCE(NULLIF(mt.display_name, ''), mt.email) ORDER BY lower(pa.effective), mt.id)

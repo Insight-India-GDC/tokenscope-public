@@ -250,3 +250,58 @@ describe('AdminGovernanceDialsSection', () => {
     expect(orgWide.find('[data-testid="governance-effective-reconciliation.epsilon_usd"]').text()).toBe('$1')
   })
 })
+
+describe('the kind-of-work switches', () => {
+  const ASSISTANT = 'work.assistant_source'
+  const DETECTION = 'work.detection_source'
+
+  function withWorkSwitches(): GovernanceDialsData {
+    const base = fixture()
+    const at = '2026-06-10 00:00:00+00'
+    return {
+      ...base,
+      keys: [...base.keys, ASSISTANT, DETECTION],
+      switch_keys: [ASSISTANT, DETECTION],
+      platform: [...base.platform, { key: ASSISTANT, value: 0, updated_at: at }, { key: DETECTION, value: 0, updated_at: at }],
+    }
+  }
+
+  it('sit under one "Kind of work" heading, named in plain words, and say what is read and what it costs', () => {
+    const w = mountRegionAdmin(withWorkSwitches())
+    expect(w.findAll('[data-testid="governance-kind-of-work-heading"]')).toHaveLength(1)
+    expect(w.find(`label[for="governance-input-${ASSISTANT}"]`).text()).toBe('Let the assistant say what the work is (opt in)')
+    expect(w.find(`label[for="governance-input-${DETECTION}"]`).text()).toBe('Detect the kind of work from git and commands')
+    expect(w.text()).toContain('About 2 US cents per call')
+    expect(w.text()).toContain('never prompts or code')
+    expect(w.text()).toContain('/tokenscope:status')
+    expect(w.text()).not.toContain('—')
+  })
+
+  it('leaves the date the detection switch turns on from to the Classification page', () => {
+    const data = withWorkSwitches()
+    const ON_FROM = 'work.detection_on_from'
+    const w = mountRegionAdmin({
+      ...data,
+      keys: [...data.keys, ON_FROM],
+      platform: [...data.platform, { key: ON_FROM, value: 1_800_000_000, updated_at: '2026-06-10 00:00:00+00' }],
+    })
+    expect(w.find(`label[for="governance-input-${DETECTION}"]`).exists()).toBe(true)
+    expect(w.find(`[data-testid="governance-input-${ON_FROM}"]`).exists()).toBe(false)
+    expect(w.text()).not.toContain(ON_FROM)
+  })
+
+  it('a region admin turns one on for their region: a region value is sent, not the company default', async () => {
+    const put = vi.fn().mockResolvedValue({})
+    vi.stubGlobal('$fetch', put)
+    const w = mountRegionAdmin(withWorkSwitches())
+    expect(q(w, `governance-locked-${ASSISTANT}`).exists()).toBe(false)
+    await q(w, `governance-input-${ASSISTANT}`).setValue(true)
+    await q(w, 'governance-save').trigger('click')
+    await flushPromises()
+    expect(put).toHaveBeenCalledTimes(1)
+    expect(put).toHaveBeenCalledWith('/api/v1/admin/governance-settings', {
+      method: 'PUT',
+      body: { key: ASSISTANT, scope_type: 'region', region_id: REGION_APAC, value: 1 },
+    })
+  })
+})

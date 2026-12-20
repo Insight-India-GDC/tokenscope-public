@@ -6,6 +6,7 @@ import { withRequestRls } from '../../../db/request-rls'
 interface UnitRow extends Record<string, unknown> {
   id: string
   display_name: string
+  code: string
   path: string
   region_id: string
   region_code: string
@@ -16,7 +17,7 @@ export default defineEventHandler(async (event) => {
   const session = await requireAuth(event)
   return await withRequestRls(event, async (tx) => {
     const units = await tx.execute<UnitRow>(sql`
-      SELECT ou.id::text AS id, ou.display_name, ou.path::text AS path,
+      SELECT ou.id::text AS id, ou.display_name, ou.code, ou.path::text AS path,
              r.id::text AS region_id, r.code AS region_code, r.display_name AS region_name
       FROM org_unit ou
       JOIN region r ON r.id = ou.region_id

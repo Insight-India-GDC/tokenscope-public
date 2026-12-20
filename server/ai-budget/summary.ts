@@ -1,10 +1,12 @@
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { utcDayOfMonth, utcDaysInMonth } from '../../shared/reports/clock'
 import { BUDGET_TOOLS, type BudgetToolKey } from '../../shared/schemas/ai-budget'
+import { codexLowerBoundUsd } from '../../shared/usage/openai-surface'
 import type {
   AiBudgetClock,
   AiBudgetSummary,
   BudgetStatus,
+  CodexIndicative,
   ForecastNoneReason,
   ToolStatus,
 } from '../../shared/ai-budget/types'
@@ -40,10 +42,56 @@ export function statusOf(a: {
     : { status: 'on-track', over_by_usd: null }
 }
 
+export const CODEX_NOTE =
+  'No OpenAI bill is connected. This is the Codex usage TokenScope attributed to people, priced at its own rates: indicative, not a bill, and left out of the billed total and the forecast. Usage TokenScope could not price is not in it.'
+
+export const CODEX_UNPRICED_NOTE = 'Some Codex usage has no price yet, so the amount is a lower bound: the rest is unknown, not $0.'
+
+const lowerBoundOrUnknown = (usd: number): number | null => {
+  const floor = codexLowerBoundUsd(usd)
+  return floor === 0 ? null : floor
+}
+
+export function codexOf(ctx: ForecastContext): CodexIndicative {
+  const unpriced = ctx.codex.unpricedMonths.filter((m) => m.startsWith(`${ctx.year}-`))
+  const priced = [...ctx.codex.monthUsd].filter(([m]) => m.startsWith(`${ctx.year}-`)).reduce((a, [, v]) => a + v, 0)
+  return {
+    indicative_usd: unpriced.length > 0 ? lowerBoundOrUnknown(priced) : ctx.codex.yearUsd,
+    unpriced_months: unpriced,
+    note: unpriced.length > 0 ? `${CODEX_NOTE} ${CODEX_UNPRICED_NOTE}` : CODEX_NOTE,
+  }
+}
+
+// why(invariant): a month with only unpriced Codex usage is unknown (null), never $0, and so is a month not started; one with some priced usage shows that part rounded down to the cent (a lower bound, flagged by codex.unpriced_months).
+export function codexMonth(ctx: ForecastContext, month: string): number | null {
+  if (month > ctx.today.slice(0, 7)) return null
+  const usd = ctx.codex.monthUsd.get(month) ?? 0
+  return ctx.codex.unpricedMonths.includes(month) ? lowerBoundOrUnknown(usd) : round2(usd)
+}
+
 const noMonths = (): (number | null)[] => Array.from({ length: 12 }, () => null)
 
+// why(invariant): Codex has no forecast, so its budget is judged on indicative usage so far: over once that passes the budget, otherwise the usual no-forecast state.
+export function codexStatus(budget: number | null, spentUsd: number): { status: BudgetStatus; over_by_usd: number | null } {
+  if (budget !== null && spentUsd > budget) return { status: 'over', over_by_usd: round2(spentUsd - budget) }
+  return { status: statusOf({ budget, forecast: null, incomplete: false }).status, over_by_usd: null }
+}
+
 export function toolStatuses(ctx: ForecastContext, toolBudgets: Record<string, (number | null)[]>): ToolStatus[] {
-  return ctx.runs.map((r) => {
+  const codexBudget = sumBudget(toolBudgets.openai ?? noMonths())
+  const codex: ToolStatus = {
+    tool: 'openai',
+    label: toolLabelOf('openai'),
+    estimated: true,
+    indicative: true,
+    budget_year_usd: codexBudget,
+    spent_usd: ctx.codex.yearUsd,
+    no_bill: false,
+    forecast_year_usd: null,
+    ...codexStatus(codexBudget, ctx.codex.yearUsd),
+    settled_through: null,
+  }
+  return [...ctx.runs.map((r) => {
     const budget = sumBudget(toolBudgets[r.tool] ?? noMonths())
     const st = statusOf({ budget, forecast: r.forecast.year_usd, incomplete: r.incomplete.length > 0 })
     return {
@@ -53,12 +101,13 @@ export function toolStatuses(ctx: ForecastContext, toolBudgets: Record<string, (
       budget_year_usd: budget,
       spent_usd: r.spentUsd,
       no_bill: r.noBill,
+      not_chargeable_note: r.notChargeable,
       forecast_year_usd: r.forecast.year_usd,
       status: st.status,
       over_by_usd: st.over_by_usd,
       settled_through: r.forecast.settled_through,
     }
-  })
+  }), codex]
 }
 
 export function monthTotal(run: ToolRun, month: string): number {
@@ -111,7 +160,11 @@ export async function buildSummary(
       microsoft_estimated_usd: ms ? ms.spentUsd : null,
       total_usd: round2(billed + (ms?.spentUsd ?? 0)),
       includes_estimate: ms !== undefined,
-      by_tool: ctx.runs.map((r) => ({ tool: r.tool, label: r.label, usd: r.spentUsd, estimated: r.estimated })),
+      codex_indicative_usd: codexOf(ctx).indicative_usd,
+      by_tool: [
+        ...ctx.runs.map((r) => ({ tool: r.tool, label: r.label, usd: r.spentUsd, estimated: r.estimated })),
+        { tool: 'openai' as const, label: toolLabelOf('openai'), usd: round2(ctx.codex.yearUsd), estimated: true },
+      ],
     },
     month: {
       month: kindMonth,
@@ -134,6 +187,7 @@ export async function buildSummary(
         anthropic_usd: of('anthropic'),
         github_usd: of('github'),
         microsoft_usd: of('microsoft'),
+        openai_usd: codexMonth(ctx, m),
         spent_usd: spent,
         forecast_usd: m < cur ? spent : (ctx.company.months[i]?.total_usd ?? null),
       }
@@ -141,6 +195,7 @@ export async function buildSummary(
     chart: { ...buildChart(ctx, budgets.company), notes: [...new Set(ctx.runs.flatMap((r) => r.shapeNotes))] },
     forecast: ctx.company,
     tools,
+    codex: codexOf(ctx),
     company_status: companyStatus,
     drivers: ctx.drivers,
     drivers_unchecked: ctx.driversUnchecked,
@@ -156,6 +211,7 @@ export const NO_FORECAST_WORDS: Record<ForecastNoneReason, string> = {
   'no-settled-days-in-window': 'No settled, complete days yet.',
   'year-not-started': 'This year has not started: there is nothing to forecast from.',
   'no-bill': 'No bill received yet for this year.',
+  'indicative-only': 'Indicative usage is not forecast: it is not a bill.',
 }
 
 export const toolLabelOf = (k: BudgetToolKey): string => BUDGET_TOOLS.find((t) => t.key === k)!.label

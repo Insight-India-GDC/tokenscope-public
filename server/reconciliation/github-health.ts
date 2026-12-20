@@ -35,6 +35,7 @@ export type GithubVerdict =
   | 'healthy'
   | 'no-teammate-match'
   | 'metrics-empty'
+  | 'billing-refused'
   | 'upstream-transient'
   | 'probe-error'
   | 'no-license-orgs'
@@ -73,6 +74,7 @@ export interface GithubEnterpriseHealth {
     appAuth?: StageResult
     licenses: LicensesStage
     metrics: MetricsStage
+    billing?: StageResult
   }
   verdict: GithubVerdict
   color: HealthColor
@@ -182,6 +184,7 @@ export interface HealthProbeClient {
     login: string,
     date: { year: number; month: number; day: number },
   ) => Promise<{ usageItems?: unknown[] }>
+  getEnterpriseBillingUsage?: (year: number, month: number) => Promise<unknown>
 }
 
 export type ProbeClientFactory = (args: {
@@ -381,6 +384,16 @@ export async function computeGithubEnterpriseHealthStages(
     }
   }
 
+  const unreachable = ['egress-blocked', 'rate-limited', 'probe-internal-error']
+  if (client.getEnterpriseBillingUsage && !unreachable.includes(stages.licenses.reason ?? '')) {
+    try {
+      await withDeadline(client.getEnterpriseBillingUsage(date.year, date.month), deadlineMs, 'billing/usage')
+      stages.billing = { ok: true }
+    } catch (err) {
+      stages.billing = { ok: false, reason: classify(err) }
+    }
+  }
+
   const verdict = synthesiseVerdict(stages)
   return { ...base, keyPresent: true, stages, verdict, color: colorFor(verdict) }
 }
@@ -461,6 +474,8 @@ export function synthesiseVerdict(stages: GithubEnterpriseHealth['stages']): Git
   }
   const m = stages.metrics
   if (!m.ok) return verdictForReason(m.reason)
+  const billing = stages.billing
+  if (billing?.reason === 'auth-failed' || billing?.reason === 'not-installed') return 'billing-refused'
   if (m.skipped) {
     const lic = stages.licenses
     if ((lic.count ?? 0) > 0 && (lic.rosterMatched ?? 0) === 0) return 'no-teammate-match'
@@ -468,6 +483,7 @@ export function synthesiseVerdict(stages: GithubEnterpriseHealth['stages']): Git
   }
   if ((m.recordCount ?? 0) === 0) return 'metrics-empty'
   if ((m.matchedRecords ?? 0) === 0) return 'no-teammate-match'
+  if (billing && !billing.ok) return verdictForReason(billing.reason)
   return 'healthy'
 }
 
@@ -476,6 +492,7 @@ export function colorFor(verdict: GithubVerdict): HealthColor {
   if (
     verdict === 'metrics-empty' ||
     verdict === 'no-teammate-match' ||
+    verdict === 'billing-refused' ||
     verdict === 'no-license-orgs' ||
     verdict === 'upstream-transient' ||
     verdict === 'probe-error'

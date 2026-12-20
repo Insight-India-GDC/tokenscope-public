@@ -7,6 +7,8 @@ import type { CacheStats, ModelSpend, TokenTypeSpend } from '../../shared/schema
 import { classifyQuerySource } from '../../shared/usage/query-source'
 import type { InsightCell } from './insights'
 import { shiftUtcDay } from '../../shared/reports/clock'
+import { poolRowsOfWindow } from '../projects/pool-month'
+import type { IsoWindow } from '../utils/period'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -180,10 +182,11 @@ export async function fetchInsightCellsFromWindow(
   window: { startIso: string; endIso: string },
 ): Promise<InsightCell[]> {
   // why(invariant): a session the person disowned (open api-uncorroborated quarantine) is out of their totals, so it is taken out of the habit cells too; the aggregate has no session dimension, so its ledger rows are subtracted.
-  const rows = await tx.execute<WindowRow & { day: string }>(sql`
+  // why(invariant): each cell keeps the tool that produced it, so Copilot and Codex spend is never read as Claude Code, and a disowned session is taken out of the cells of its own tool.
+  const rows = await tx.execute<WindowRow & { day: string; tool: string }>(sql`
     WITH agg AS (
       SELECT (period_start AT TIME ZONE 'UTC')::date::text AS day,
-             model, token_type, query_source,
+             COALESCE(tool, 'claude-code') AS tool, model, token_type, query_source,
              SUM(total_tokens) AS tokens,
              SUM(total_cost_usd) AS cost_usd
       FROM attribution_aggregate
@@ -191,21 +194,22 @@ export async function fetchInsightCellsFromWindow(
         AND period_kind = 'day'
         AND period_start >= ${window.startIso}::timestamptz
         AND period_start <  ${window.endIso}::timestamptz
-      GROUP BY 1, model, token_type, query_source
+      GROUP BY 1, 2, model, token_type, query_source
     ), disowned AS (
       ${disownedLedgerCellsSql(teammateId, window)}
     )
-    SELECT a.day, a.model, a.token_type, a.query_source,
+    SELECT a.day, a.tool, a.model, a.token_type, a.query_source,
            GREATEST(a.tokens - COALESCE(d.tokens, 0), 0)::text AS tokens,
            GREATEST(a.cost_usd - COALESCE(d.cost_usd, 0), 0)::text AS cost_usd
     FROM agg a
     LEFT JOIN disowned d
-      ON d.day = a.day AND d.model = a.model AND d.token_type = a.token_type
+      ON d.tool = a.tool
+     AND d.day = a.day AND d.model = a.model AND d.token_type = a.token_type
      AND d.query_source IS NOT DISTINCT FROM a.query_source
   `)
   return [...rows].map((r) => ({
     day: r.day,
-    tool: 'claude-code',
+    tool: r.tool,
     model: r.model,
     token_type: r.token_type,
     query_source: r.query_source,
@@ -402,29 +406,25 @@ export async function findProjectForAdmin(tx: Tx, code: string): Promise<MemberP
   return [...rows][0] ?? null
 }
 
-export async function fetchProjectAllocation(tx: Tx, projectId: string): Promise<number> {
-  const byProject = await fetchProjectAllocations(tx, [projectId])
+export async function fetchProjectAllocation(tx: Tx, projectId: string, window: IsoWindow): Promise<number> {
+  const byProject = await fetchProjectAllocations(tx, [projectId], window)
   return byProject.get(projectId) ?? 0
 }
 
+// why(invariant): every caller sets the result against the spend of a window, so it is the project's budget for that window: the budgets of the UTC months the window touches added up (poolRowsOfWindow), a one-month window that month's and a two-month one both; a project nothing touches in those months has no entry.
+// why(invariant): the window comes from the caller's server clock or chosen period, never SQL now(), so the budget and the spend beside it are read for the same months.
 export async function fetchProjectAllocations(
   tx: Tx,
   projectIds: readonly string[],
-  at?: string,
+  window: IsoWindow,
 ): Promise<Map<string, number>> {
   if (projectIds.length === 0) return new Map()
   const rows = await tx.execute<{ project_id: string; total: string }>(sql`
-    SELECT scope_id::text AS project_id, COALESCE(SUM(budget_usd), 0)::text AS total
-    FROM allocation
-    WHERE scope_type = 'project'
-      AND scope_id = ANY(ARRAY[${sql.join(
-        projectIds.map((id) => sql`${id}::uuid`),
-        sql`, `,
-      )}])
-      AND allocation_kind IN ('baseline', 'top-up')
-      AND teammate_id IS NULL
-      AND effective @> ${at === undefined ? sql`now()` : sql`${at}::timestamptz`}
-    GROUP BY scope_id
+    SELECT p.id::text AS project_id, COALESCE(SUM(c.budget_usd), 0)::text AS total
+    FROM project p
+    CROSS JOIN LATERAL (${poolRowsOfWindow(sql`p.id`, window)}) c
+    WHERE p.id = ANY(${sql.param([...projectIds])}::uuid[])
+    GROUP BY p.id
   `)
   return new Map([...rows].map((r) => [r.project_id, Number(r.total)]))
 }

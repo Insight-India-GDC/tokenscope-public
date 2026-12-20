@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { conversationKeyExpr } from '../db/conversation-key'
+import { capabilityOf, sourcesOfTool, type ProviderCapability } from '../../shared/usage/provider-capabilities'
 import type {
   CacheStats,
   FidelitySplit,
@@ -23,6 +24,8 @@ export interface BreakdownCell {
   tier2_cost_usd: number
   // why(provider): rate_card_id IS NOT NULL marks per-token-lane pricing; credit-priced Copilot rows never have one
   lane_priced: boolean | null
+  // why(perf): an imported session's mark rides on the cells' one ledger read, so the activity page sends no statement for it
+  backfilled?: boolean
 }
 
 interface CellRow extends Record<string, unknown> {
@@ -33,6 +36,7 @@ interface CellRow extends Record<string, unknown> {
   cost_usd: string
   tier2_cost_usd: string
   lane_priced: boolean
+  backfilled: boolean
 }
 
 export async function fetchBreakdownCells(
@@ -62,7 +66,8 @@ export async function fetchBreakdownCells(
       SUM(ar.tokens)::text AS tokens,
       SUM(ar.cost_usd)::text AS cost_usd,
       COALESCE(SUM(ar.cost_usd) FILTER (WHERE ar.fidelity_tier = 'tier-2'), 0)::text AS tier2_cost_usd,
-      bool_and(ar.rate_card_id IS NOT NULL) AS lane_priced
+      bool_and(ar.rate_card_id IS NOT NULL) AS lane_priced,
+      COALESCE(bool_or(ar.metadata->>'backfill' = 'true'), FALSE) AS backfilled
     FROM attribution_record ar
     WHERE ar.teammate_id = ${teammateId}::uuid
       AND (ar.claude_session_id IN (${inList})
@@ -78,6 +83,7 @@ export async function fetchBreakdownCells(
     cost_usd: Number(r.cost_usd),
     tier2_cost_usd: Number(r.tier2_cost_usd),
     lane_priced: r.lane_priced === true,
+    backfilled: r.backfilled === true,
   }))
 }
 
@@ -233,6 +239,22 @@ export interface SessionLaneView {
   cache: CacheStats
 }
 
+const capsOfTool = (tool: string | null | undefined): ProviderCapability[] => sourcesOfTool(tool ?? null).map(capabilityOf)
+
+// why(provider): what a session's cost means is the source's own capability: `credits-per-request` is priced by the provider per request and at the person-day, `measured` is the cost recorded per request.
+export const billsCreditsPerRequest = (tool: string | null | undefined): boolean =>
+  capsOfTool(tool).some((c) => c.sessionCost === 'credits-per-request')
+
+// why(provider): only a measured Claude session has Anthropic token lanes the rate card can price.
+export const repricesFromRateCard = (tool: string | null | undefined): boolean =>
+  capsOfTool(tool).some((c) => c.sessionCost === 'measured' && c.family === 'claude')
+
+// why(invariant): a session of a credit-billed source that carried no credits costs nothing on its own; the money sits on the person-day, so the cost cell says so instead of $0.00.
+export function sessionCostNote(tool: string | null | undefined, costUsd: number): string | null {
+  if (costUsd !== 0) return null
+  return capsOfTool(tool).find((c) => c.sessionCost === 'credits-per-request')?.copy.sessionCostNote ?? null
+}
+
 // why(provider): a lane is priced only from a line for that exact model; the wildcard line is a placeholder for unknown models.
 function repriceFromRateCard(cells: BreakdownCell[], lines: readonly LaneRateLine[]): BreakdownCell[] | null {
   if (cells.length === 0) return null
@@ -260,7 +282,7 @@ export function sessionLaneView(
     }
   }
   const tool = opts.tool ?? ''
-  if (tool === 'claude-code' && opts.rateLines) {
+  if (repricesFromRateCard(tool) && opts.rateLines) {
     const repriced = repriceFromRateCard(cells, opts.rateLines)
     if (repriced) {
       return {
@@ -273,7 +295,7 @@ export function sessionLaneView(
       }
     }
   }
-  const credits = tool.startsWith('copilot')
+  const credits = billsCreditsPerRequest(tool)
   return {
     priced_per_lane: false,
     lane_pricing: credits ? 'credits' : 'whole-session',

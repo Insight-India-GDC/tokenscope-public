@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { CODEX_LABEL, CODEX_PRICING_LABEL, CODEX_TOOL } from '#shared/usage/openai-surface'
 import { computed, onMounted, ref, watch } from 'vue'
 import { ACTIVITY_PAGE_SIZE, useActivityFirstPage } from '../../composables/useActivityFirstPage'
 import {
@@ -12,9 +13,10 @@ import {
 } from '#shared/schemas/activity'
 import { deviceLabel } from '#shared/schemas/device-name'
 import { countsTowardsFrozenReason, isOwnNoProject } from '#shared/usage/counts-towards'
+import { daySurfaceParts } from '#shared/usage/copilot-surface'
 import CountsTowardsParts from '../usage/CountsTowards.vue'
 import { formatCredits } from '../m365/types'
-import { fmtSessionSpan, fmtUtcDay } from '../../composables/useFormat'
+import { fmtProviderDayAmount, fmtSessionSpan, fmtUtcDay } from '../../composables/useFormat'
 import { useViewerZone } from '../../composables/useViewerZone'
 import { useM365 } from '../../composables/useM365'
 import { useMyProjects } from '../../composables/useMyProjects'
@@ -38,6 +40,7 @@ export interface ActivityRetagTarget {
   subject_kind?: 'session' | 'day'
   subject_label?: string
   credits?: string
+  openai_credits?: string
 }
 
 const props = defineProps<{
@@ -250,8 +253,10 @@ function rowDevice(r: ActivityRow): string | null {
   return deviceLabel({ instance_id: r.instance_id, tool: r.tool, display_name: r.device_name })
 }
 
-function toolPillProp(t: string): 'CC' | 'Cop' | 'Mixed' {
+function toolPillProp(t: string): 'CC' | 'Cop' | 'CopAgent' | 'Codex' | 'Mixed' {
+  if (t === CODEX_TOOL) return 'Codex'
   if (t === 'copilot-cli') return 'Cop'
+  if (t === 'copilot-agent') return 'CopAgent'
   if (t === 'mixed') return 'Mixed'
   return 'CC'
 }
@@ -318,6 +323,7 @@ function retag(r: ActivityRow) {
       activity: r.activity,
       assign_url: `/api/v1/me/unaccounted/${r.id}/assign`,
       subject_kind: 'day',
+      openai_credits: r.openai_credits,
       subject_label: r.day,
     })
   }
@@ -382,6 +388,7 @@ function retag(r: ActivityRow) {
           <option value="">Every client</option>
           <option value="claude-code">Claude Code</option>
           <option value="copilot-cli">Copilot CLI</option>
+          <option :value="CODEX_TOOL">{{ CODEX_LABEL }}</option>
         </select>
         <span class="inline-flex flex-col">
           <select
@@ -545,6 +552,12 @@ function retag(r: ActivityRow) {
                 data-testid="partly-ended-badge"
               >partly on ended {{ r.ended_project_code ?? 'project' }}</span>
               <span
+                v-if="r.kind === 'session' && r.backfilled"
+                class="ml-2 text-[10px] font-bold uppercase tracking-wide px-1.5 py-0.5 rounded bg-calm-2 text-carbon-2"
+                title="Imported from this device's earlier history, not reported live. Its cost is advisory."
+                data-testid="backfilled-badge"
+              >backfilled</span>
+              <span
                 v-if="r.activity"
                 class="ml-2 text-[10px] font-medium px-1.5 py-0.5 rounded bg-brand-zeal-lite/60 text-carbon-2"
                 :title="`Activity: ${r.activity}`"
@@ -560,6 +573,8 @@ function retag(r: ActivityRow) {
               <span class="inline-flex items-center gap-1.5">
                 <span v-if="r.kind === 'm365-session'" class="text-[11px] font-semibold text-carbon-2" :data-testid="`activity-tool-${r.id}`">Microsoft 365 Copilot</span>
                 <UiToolPill v-else :tool="toolPillProp(r.tool)" />
+                <span v-if="r.kind === 'provider-day' && daySurfaceParts(r).title" class="text-[11px] text-carbon-2" :data-testid="`activity-surface-${r.id}`">{{ daySurfaceParts(r).title }}</span>
+                <span v-if="r.kind === 'provider-day' && daySurfaceParts(r).used" class="text-[11px] text-carbon-3" :data-testid="`activity-surfaces-used-${r.id}`">{{ daySurfaceParts(r).used }}</span>
                 <UsageModelBadge v-if="r.kind === 'session'" :by-model="r.by_model" />
               </span>
             </td>
@@ -578,13 +593,20 @@ function retag(r: ActivityRow) {
               {{ tokensMissing(r) ? 'not reported' : fmtTokens(r.tokens) }}
             </td>
             <td class="px-6 py-3 text-right font-bold text-carbon" style="font-variant-numeric: tabular-nums">
+              <span v-if="r.kind === 'provider-day' && r.openai_credits !== undefined" :data-testid="`activity-openai-credits-${r.id}`">
+                {{ fmtProviderDayAmount(r.cost_usd, r.openai_credits) }}
+              </span>
               <span
-                v-if="'dollars_incomplete' in r && r.dollars_incomplete"
+                v-else-if="('dollars_incomplete' in r && r.dollars_incomplete) || (r.kind === 'session' && r.codex_pricing === 'rate-unavailable')"
                 class="font-normal text-carbon-3"
-                :title="r.dollars_incomplete"
+                :title="'dollars_incomplete' in r ? r.dollars_incomplete : 'Cost unavailable'"
                 :data-testid="`activity-unpriced-${r.id}`"
               >not priced yet</span>
               <template v-else>{{ fmtUsd(r.cost_usd) }}</template>
+              <span
+                v-if="r.kind === 'session' && r.codex_pricing && r.codex_pricing !== 'rate-unavailable'"
+                class="block text-[11px] font-normal text-carbon-3"
+              >{{ CODEX_PRICING_LABEL[r.codex_pricing] }}</span>
               <span
                 v-if="r.kind === 'm365-session'"
                 class="block text-[11px] font-normal text-carbon-3"

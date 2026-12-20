@@ -7,6 +7,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import usageHandler from '../../../server/api/v1/me/usage.get'
+import { getMyUsage } from '../../../server/utils/me-queries'
 
 let t: TestDb
 let regionId = ''
@@ -456,5 +457,104 @@ describe('/me/usage — the new card legs + the D23 retirement (T24 server half)
     expect(p.mix.by_model).toBeDefined()
     expect(p.providerStates).toBeDefined()
     expect(p.headline).toBeDefined()
+  })
+})
+
+describe('Codex provider-recorded remainder', () => {
+  it('keeps native units, excludes other callers and days outside the window, and reuses the MCP summary', async () => {
+    const row = { teammateId: devId, regionId, orgUnitId, tool: 'codex', source: 'api-reconciled' }
+    await t.db.insert(schema.unaccountedUsage).values([
+      { ...row, day: '2026-07-21', costUsd: '0', credits: '12.3456', projectId: p1Id, tokens: 200n },
+      { ...row, day: '2026-07-22', costUsd: '5.25', tokens: 0n },
+      { ...row, day: '2026-07-23', costUsd: '0', credits: '99.00' },
+      { ...row, day: '2026-07-20', costUsd: '90.50' },
+      { ...row, day: '2026-07-22', teammateId: otherId, costUsd: '1234.50', credits: '90.00' },
+    ])
+
+    const combined = (await usageHandler(ev('window=30&from=2026-07-21&to=2026-07-22'))) as Payload
+    expect(combined.codex_provider).toEqual({
+      source: 'api-reconciled',
+      cost_usd: '5.250000',
+      credits: '12.3456',
+      tokens: 200,
+    })
+
+    const creditsOnly = (await usageHandler(ev('window=30&from=2026-07-23&to=2026-07-23'))) as Payload
+    expect(creditsOnly.codex_provider).toEqual({
+      source: 'api-reconciled',
+      cost_usd: null,
+      credits: '99.0000',
+      tokens: null,
+    })
+
+    const empty = (await usageHandler(ev('window=30&from=2026-07-01&to=2026-07-01'))) as Payload
+    expect(empty.codex_provider).toBeUndefined()
+    const mcpSummary = await getMyUsage(t.db, devId, new Date('2026-07-22T23:00:00.000Z'))
+    expect(mcpSummary.codex_provider).toEqual({
+      source: 'api-reconciled',
+      cost_usd: '95.750000',
+      credits: '12.3456',
+      tokens: 200,
+    })
+  })
+})
+
+describe('/me/usage — engagement counts each tool’s own sessions', () => {
+  it('the Claude card counts Claude sessions only; Codex gets its own leg; none without Codex usage', async () => {
+    const tool = async (name: string, rows: Array<{ conv: string | null; ts: string }>) => {
+      const instanceId = randomUUID()
+      await t.db.insert(schema.instanceAttestation).values({
+        instanceId,
+        principalOid: `oid-eng-${name}`,
+        teammateId: devId,
+        projectCodeHash: `h-eng-${name}`,
+        rawProjectCode: 'MUW',
+        tool: name,
+        tsStart: new Date('2026-03-01T00:00:00.000Z'),
+        regionId,
+        orgUnitId,
+      })
+      for (const r of rows) {
+        await t.db.insert(schema.attributionRecord).values({
+          instanceId,
+          claudeSessionId: r.conv,
+          teammateId: devId,
+          projectId: null,
+          regionId,
+          orgUnitId,
+          tool: name,
+          model: 'm',
+          tokenType: 'output',
+          tokens: 10n,
+          costUsd: '1.00',
+          fidelityTier: 'tier-1',
+          costBasis: 'estimated',
+          tsEvent: new Date(r.ts),
+          sourceRunId: randomUUID(),
+        })
+      }
+    }
+    const before = (await usageHandler(ev('window=30&month=2026-03'))) as Payload
+    expect(before.engagement.codex).toBeUndefined()
+
+    await tool('claude-code', [
+      { conv: randomUUID(), ts: '2026-03-03T10:00:00.000Z' },
+      { conv: randomUUID(), ts: '2026-03-04T10:00:00.000Z' },
+    ])
+    await tool('copilot-cli', [
+      { conv: randomUUID(), ts: '2026-03-05T10:00:00.000Z' },
+      { conv: randomUUID(), ts: '2026-03-06T10:00:00.000Z' },
+      { conv: randomUUID(), ts: '2026-03-07T10:00:00.000Z' },
+    ])
+    await tool('codex', [
+      { conv: randomUUID(), ts: '2026-03-08T10:00:00.000Z' },
+      { conv: randomUUID(), ts: '2026-03-08T11:00:00.000Z' },
+      { conv: randomUUID(), ts: '2026-03-09T10:00:00.000Z' },
+    ])
+
+    const p = (await usageHandler(ev('window=30&month=2026-03'))) as Payload
+    expect(p.session_economics.sessions).toBe(8)
+    expect(p.engagement.claude.sessions).toBe(2)
+    expect(p.engagement.codex).toEqual({ sessions: 3, active_days: 2 })
   })
 })

@@ -475,7 +475,7 @@ function humaniseEventType(eventType: string): string {
           <div class="grid grid-cols-3 gap-4">
             <label class="text-xs">
               <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">
-                Total project budget (USD)
+                Project budget a month (USD)
               </span>
               <input
                 v-model="budgetUsd"

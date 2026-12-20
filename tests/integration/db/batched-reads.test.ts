@@ -164,11 +164,38 @@ describe('batchedReads', () => {
         expect(reads.map((r) => r.label)).toEqual(['probe-1', 'probe-2'])
         expect(reads[slowAt]!.ms).toBeGreaterThanOrEqual(280)
         expect(reads[1 - slowAt]!.ms).toBeLessThan(100)
+        const waves = store.waves ?? []
+        expect(waves.map((w) => w.reads)).toEqual([2])
+        expect(waves[0]!.sqlMs).toBeGreaterThanOrEqual(280)
+        expect(waves[0]!.ms).toBeGreaterThanOrEqual(waves[0]!.sqlMs - 5)
       } finally {
         done()
       }
     })
   }
+
+  it('inside a timed request, each read records its result size and the wave its size and parse time', async () => {
+    const store = createRequestTimingStore()
+    const b = batchedReads(t.db)
+    const [big, small] = await requestTimingStorage.run(store, () =>
+      timePhase('size', () =>
+        Promise.all([
+          b.execute<{ n: number; pad: string }>(sql`SELECT g AS n, repeat('x', 100) AS pad FROM generate_series(1, 1000) g`),
+          b.execute<{ a: number }>(sql`SELECT 1 AS a`),
+        ]),
+      ),
+    )
+    expect([...big]).toHaveLength(1000)
+    expect([...big][999]).toEqual({ n: 1000, pad: 'x'.repeat(100) })
+    expect([...small]).toEqual([{ a: 1 }])
+    const reads = store.reads ?? []
+    expect(reads[0]!.bytes).toBeGreaterThan(100_000)
+    expect(reads[1]!.bytes).toBe(Buffer.byteLength('[{"a": 1}]'))
+    const wave = (store.waves ?? [])[0]!
+    expect(wave.bytes).toBe(reads[0]!.bytes! + reads[1]!.bytes!)
+    expect(wave.parseMs).toBeGreaterThanOrEqual(0)
+    expect(wave.ms).toBeGreaterThanOrEqual(wave.parseMs!)
+  })
 
   it('a read returned straight out of a phase keeps that phase in its label', async () => {
     const store = createRequestTimingStore()

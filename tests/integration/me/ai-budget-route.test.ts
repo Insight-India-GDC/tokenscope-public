@@ -7,6 +7,9 @@ import { resolveServerClock } from '../../../shared/reports/clock'
 import type { Session } from '../../../server/utils/auth'
 import aiBudgetGet from '../../../server/api/v1/me/ai-budget.get'
 import type { MyAiBudgetBody } from '../../../shared/usage/me-ai-budget'
+import { buildUsageRollup } from '../helpers/usage-rollup'
+import { resolveRollupGate } from '../../../server/usage/rollup-gate'
+import { REFRESH_DAYS } from '../../../server/workers/usage-rollup'
 
 let t: TestDb
 let regionId = ''
@@ -54,6 +57,18 @@ async function emit(who: 'me' | 'other', tsIso: string, usd: number, tool: strin
     VALUES (${instanceId}::uuid, ${teammateId}::uuid, ${regionId}::uuid, ${orgUnitId}::uuid,
             ${project}::uuid, ${tool}, 'm', 'input', 100, ${usd}, 'tier-1', 'estimated',
             ${tsIso}::timestamptz, ${`s-${who}-${tsIso}-${tool}`})`
+}
+
+async function emitCodex(who: 'me' | 'other', tsIso: string, usd: number, unpriced: boolean) {
+  const teammateId = who === 'me' ? meId : otherId
+  const instanceId = who === 'me' ? meInstance : otherInstance
+  await t.client`INSERT INTO attribution_record
+      (instance_id, teammate_id, region_id, org_unit_id, project_id, tool, model, token_type,
+       tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, metadata)
+    VALUES (${instanceId}::uuid, ${teammateId}::uuid, ${regionId}::uuid, ${orgUnitId}::uuid,
+            NULL, 'codex', 'gpt-5', 'input', 1000, ${usd}, 'tier-1', 'estimated',
+            ${tsIso}::timestamptz, ${`codex-${who}-${tsIso}`},
+            ${unpriced ? JSON.stringify({ cost_availability: 'rate-unavailable' }) : null}::jsonb)`
 }
 
 beforeAll(async () => {
@@ -190,6 +205,69 @@ describe('GET /api/v1/me/ai-budget', () => {
     }
   })
 
+  it('flags the Codex card unpriced when some of the month has no price, and rounds its lower bound down', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.089, false)
+    await emitCodex('me', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await setSwitches(false, true)
+      const body = await call(meId)
+      expect(body.tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: true })
+      const noProject = body.where_it_went.find((r) => r.project_id === null)!
+      expect(noProject.by_tool.find((x) => x.tool === 'codex')).toEqual({ tool: 'codex', usd: '0.08', unpriced: true })
+      expect(noProject.by_tool.find((x) => x.tool === 'claude')).not.toHaveProperty('unpriced')
+      // why(invariant): the row adds the same floored $0.08 its Codex entry shows, not the unfloored $0.089, so the total never exceeds its parts.
+      expect(noProject.total_usd).toBe('10.08')
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
+  it('keeps a Codex card whose usage is all unpriced, flagged, instead of dropping it as $0', async () => {
+    await emitCodex('me', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await setSwitches(false, true)
+      const card = (await call(meId)).tools.find((x) => x.tool === 'codex')
+      expect(card).toMatchObject({ spend_usd: '0.00', unpriced: true })
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
+  it('a fully priced Codex month is not flagged', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.08, false)
+    try {
+      await setSwitches(false, true)
+      const card = (await call(meId)).tools.find((x) => x.tool === 'codex')
+      expect(card).toMatchObject({ spend_usd: '0.08', unpriced: false })
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
+  it('the month total adds the floored Codex lower bound, so it agrees with the card', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.006, false)
+    await emitCodex('me', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await setSwitches(false, true)
+      const body = await call(meId)
+      expect(body.tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.00', unpriced: true })
+      expect(body.total_usd).toBe('55.00')
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
+  it('keeps a Where it went row whose only usage is unpriced Codex, so its split can say so', async () => {
+    await emitCodex('other', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await setSwitches(false, true)
+      const noProject = (await call(otherId)).where_it_went.find((r) => r.project_id === null)
+      expect(noProject).toMatchObject({ total_usd: '0.00', by_tool: [{ tool: 'codex', usd: '0.00', unpriced: true }] })
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    }
+  })
+
   it('the tools stay on the current month while Where it went follows a custom range', async () => {
     await setSwitches(false, true)
     const body = await call(meId, { from: '2026-06-04', to: '2026-06-04' })
@@ -226,5 +304,55 @@ describe('GET /api/v1/me/ai-budget', () => {
     const body = await call(meId)
     expect(body.tools.find((x) => x.tool === 'github-copilot')!.included_usd).toBe('30.00')
     expect(body.tools.find((x) => x.tool === 'claude')).not.toHaveProperty('included_usd')
+  })
+})
+
+describe('GET /api/v1/me/ai-budget: Codex on settled days, read through the rollup', () => {
+  const MONTH = { startIso: '2026-06-01T00:00:00.000Z', endIso: NOW }
+
+  async function openRollup() {
+    await buildUsageRollup(t.db)
+    await t.client`INSERT INTO kv_store (mount, key, value) VALUES ('usage-rollup', 'backfill-complete', now()::text)
+      ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value`
+    await t.client`INSERT INTO kv_store (mount, key, value)
+      VALUES ('usage-rollup', 'wide-through', ${NOW.slice(0, 10)}), ('usage-rollup', 'wide-days', ${String(REFRESH_DAYS)})
+      ON CONFLICT (mount, key) DO UPDATE SET value = EXCLUDED.value`
+    await t.client`INSERT INTO worker_run (worker_name, status, started_at) VALUES ('usage-rollup', 'success', now())`
+    const gate = await resolveRollupGate(t.db, MONTH, NOW, meId)
+    expect(gate, 'the gate must be OPEN, or this reads the live view').not.toBeNull()
+    expect(gate!.settledThrough >= '2026-06-08', 'the Codex day must be settled, so the rollup arm reads it').toBe(true)
+  }
+
+  async function closeRollup() {
+    await t.client`DELETE FROM attribution_record WHERE tool = 'codex'`
+    await t.client`DELETE FROM kv_store WHERE mount = 'usage-rollup'`
+    await t.client`DELETE FROM worker_run WHERE worker_name = 'usage-rollup'`
+    await t.client`DELETE FROM usage_rollup_daily`
+    await t.client`DELETE FROM usage_session_daily`
+  }
+
+  it('flags the card unpriced from the rollup row of a settled day', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.08, false)
+    await emitCodex('me', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await openRollup()
+      await setSwitches(false, true)
+      expect((await call(meId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: true })
+    } finally {
+      await closeRollup()
+    }
+  })
+
+  it('another teammate unpriced Codex leaves my priced card unflagged', async () => {
+    await emitCodex('me', '2026-06-08T10:00:00Z', 0.08, false)
+    await emitCodex('other', '2026-06-08T11:00:00Z', 0, true)
+    try {
+      await openRollup()
+      await setSwitches(false, true)
+      expect((await call(meId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ spend_usd: '0.08', unpriced: false })
+      expect((await call(otherId)).tools.find((x) => x.tool === 'codex')).toMatchObject({ unpriced: true })
+    } finally {
+      await closeRollup()
+    }
   })
 })

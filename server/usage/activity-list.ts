@@ -1,3 +1,5 @@
+import { CODEX_TOOL } from '../../shared/usage/openai-surface'
+import { codexEstimatedUsd, codexMissingRate, codexNativeUsd, codexPricing } from './codex-pricing'
 import { sql, type SQL } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { z } from 'zod'
@@ -20,6 +22,8 @@ import { M365_TOOL, m365RowVisibleSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 import { m365UnpricedMonthSql } from './m365-lane'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
+import type { CopilotSurface } from '../../shared/usage/copilot-surface'
+import { surfaceOf } from './untagged-worklist'
 import { ABOVE_ARCHIVE, type SessionHistoryGate } from './session-rows'
 import { splitBounds } from './rollup-gate'
 import { shiftUtcDay } from '../../shared/reports/clock'
@@ -94,7 +98,10 @@ interface UnionRow extends Record<string, unknown> {
   ended_project_code: string | null
   dismissed: boolean | null
   credits?: string | null
+  openai_credits?: string | null
   unpriced_month?: string | null
+  surface?: CopilotSurface
+  surfaces_used?: CopilotSurface[] | null
 }
 
 interface SessionKeys {
@@ -547,7 +554,11 @@ function providerDaysBranch(
       NULL::boolean                               AS partly_ended,
       NULL::text                                  AS ended_project_code,
       (u.dismissed_at IS NOT NULL)                AS dismissed,
-      ${m365UnpricedMonthSql(sql`u.day`, sql`u.credits`)} AS unpriced_month
+      CASE WHEN u.tool = 'm365-copilot'
+           THEN ${m365UnpricedMonthSql(sql`u.day`, sql`u.credits`)} END AS unpriced_month,
+      CASE WHEN u.tool = 'codex' THEN u.credits::text END AS openai_credits,
+      u.surface                                   AS surface,
+      u.surfaces_used                             AS surfaces_used
     FROM unaccounted_usage u
     LEFT JOIN project p ON p.id = u.project_id
     -- why(provider): Copilot reports no token quantity, but unaccounted_usage.tokens is NOT NULL DEFAULT 0; ask the source rows whether tokens were ever measured
@@ -675,7 +686,9 @@ function toRow(r: UnionRow): ActivityRow {
     ...base,
     kind: 'provider-day',
     dismissed: r.dismissed ?? false,
+    ...(r.openai_credits == null ? {} : { openai_credits: r.openai_credits }),
     ...incompleteOf(r),
+    ...surfaceOf({ tool: r.tool, surface: r.surface ?? 'interactive', surfaces_used: r.surfaces_used ?? null }),
   } satisfies ActivityProviderDayRow
 }
 
@@ -688,6 +701,7 @@ export async function fetchActivityPage(
     cursor?: string | null
     withBreakdowns?: boolean
     withDeviceNames?: boolean
+    withBackfilledMark?: boolean
     withCountsTowards?: boolean
     resolvedFilters?: boolean
     m365?: boolean
@@ -731,6 +745,28 @@ export async function fetchActivityPage(
   const hasMore = all.length > opts.limit
   const page = all.slice(0, opts.limit).map(toRow)
 
+  const codexIds = page.filter((r) => r.kind === 'session' && r.tool === CODEX_TOOL).map((r) => r.id)
+  if (codexIds.length) {
+    const legacy = new Set(legacyIds)
+    const id = conversationKeyExpr('ar')
+    const prices = await tx.execute<{ id: string; estimated: boolean; missing: boolean; native: boolean; source_estimate: boolean }>(sql`
+      SELECT ${id} AS id, bool_or(ar.rate_card_id IS NOT NULL) AS estimated,
+             bool_or(${codexMissingRate}) AS missing, bool_or(${codexNativeUsd}) AS native,
+             bool_or(${codexEstimatedUsd}) AS source_estimate
+      FROM attribution_record ar
+      WHERE ar.teammate_id = ${teammateId}::uuid AND ar.tool = ${CODEX_TOOL}
+        AND ${sessionKeyMatch(codexIds, codexIds.filter((id) => legacy.has(id)))}
+      GROUP BY 1`)
+    const pricing = new Map([...prices].map((r) => [r.id, codexPricing(r.estimated, r.missing, r.native, r.source_estimate)]))
+    for (const r of page) {
+      if (r.kind !== 'session' || r.tool !== CODEX_TOOL) continue
+      const state = pricing.get(r.id)
+      if (state) r.codex_pricing = state
+    }
+  }
+
+  // why(invariant): the mark is read from the breakdown cells, so asking for it alone would silently mark nothing
+  if (opts.withBackfilledMark && !opts.withBreakdowns) throw new Error('withBackfilledMark needs withBreakdowns')
   if (opts.withBreakdowns) {
     const convIds = page.filter((r) => r.kind === 'session').map((r) => r.id)
     if (convIds.length) {
@@ -741,7 +777,10 @@ export async function fetchActivityPage(
         ),
       )
       for (const r of page) {
-        if (r.kind === 'session') Object.assign(r, breakdownFields(cells.get(r.id) ?? []))
+        if (r.kind !== 'session') continue
+        const own = cells.get(r.id) ?? []
+        Object.assign(r, breakdownFields(own))
+        if (opts.withBackfilledMark && own.some((c) => c.backfilled)) r.backfilled = true
       }
     }
   }

@@ -11,6 +11,7 @@ import { buildMeHeadline, buildMeLensDisclosure } from '../../../utils/me-lens'
 import { myClaudeQuotaSpendIfPreview } from '../../../usage/me-tool-spend'
 import { requestClock } from '../../../utils/request-clock'
 import { resolveRollupGate } from '../../../usage/rollup-gate'
+import { withLiveCopy } from '../../../usage/me-live-copy'
 import { monthStartIso } from '../../../utils/period'
 import { timePhase } from '../../../observability/request-timing'
 
@@ -22,9 +23,13 @@ export default defineEventHandler(async (event) => {
     const tx = batchedReads(rtx)
     const now = new Date(requestClock(event).now)
     const nowIso = now.toISOString()
-    const mtdGateP = timePhase('home-gate', () =>
-      resolveRollupGate(tx, { startIso: monthStartIso(now), endIso: nowIso }, nowIso, session.teammateId),
-    )
+    const mtdWindow = { startIso: monthStartIso(now), endIso: nowIso }
+    const mtdGateP = (async () => {
+      const gate = await timePhase('home-gate', () => resolveRollupGate(tx, mtdWindow, nowIso, session.teammateId))
+      // why(perf): Home's gated readers share one copy of the person's live rows, as My usage's do, instead of each re-reading them through the view
+      const [withCopy] = await withLiveCopy(tx, session.teammateId, [gate], [mtdWindow])
+      return withCopy ?? null
+    })()
     const usageP = timePhase('home-usage', () => getMyUsage(tx, session.teammateId, now, mtdGateP))
     const providerReportedP = timePhase('home-provider', () => getMyProviderTruthMtd(tx, session.teammateId, now))
     const lensP = (async () => {

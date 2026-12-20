@@ -48,19 +48,21 @@ const coverage = computed(() => {
   let dayGrainUsd = 0
   let awaitingUsd = 0
   let remainderUsd = 0
-  let dayGrainKey: string | null = null
-  let awaitingKey: string | null = null
-  let remainderKey: string | null = null
+  let dayGrainNote: string | null = null
+  let awaitingNote: string | null = null
+  let remainderNote: string | null = null
+  // why(invariant): the tooltip is the capability copy the server sent for the row's gap, and the generic wording only for a row that carries none.
+  const noteOf = (r: DriverRow) => r.note ?? modelBucketNote(r.key)
   for (const r of split.value.remainder) {
     if (r.gap_reason === 'provider-day-grain') {
       dayGrainUsd += r.usd
-      dayGrainKey ??= r.key
+      dayGrainNote ??= noteOf(r)
     } else if (r.gap_reason === 'awaiting-provider-detail' || r.gap_reason === 'provider-revision-drift') {
       awaitingUsd += r.usd
-      if (awaitingKey === null || r.gap_reason === 'awaiting-provider-detail') awaitingKey = r.key
+      if (awaitingNote === null || r.gap_reason === 'awaiting-provider-detail') awaitingNote = noteOf(r)
     } else {
       remainderUsd += r.usd
-      remainderKey ??= r.key
+      remainderNote ??= noteOf(r)
     }
   }
   const denom = props.denominatorUsd ?? 0
@@ -70,9 +72,9 @@ const coverage = computed(() => {
     dayGrainUsd,
     awaitingUsd,
     remainderUsd,
-    dayGrainNote: dayGrainKey ? modelBucketNote(dayGrainKey) : null,
-    awaitingNote: awaitingKey ? modelBucketNote(awaitingKey) : null,
-    remainderNote: remainderKey ? modelBucketNote(remainderKey) : null,
+    dayGrainNote,
+    awaitingNote,
+    remainderNote,
   }
 })
 
@@ -130,7 +132,7 @@ const emptyCopy = computed(() => {
         data-testid="model-split-footer-day-grain"
         :title="coverage.dayGrainNote ?? undefined"
       >
-        · {{ fmtUsd(coverage.dayGrainUsd) }} Copilot money is day-grain (provider reports no
+        · {{ fmtUsd(coverage.dayGrainUsd) }} is day-grain money (the source for these days has no
         per-model dollars)</span
       ><span
         v-if="coverage.awaitingUsd > 0"

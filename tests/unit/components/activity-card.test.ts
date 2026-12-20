@@ -82,6 +82,16 @@ beforeEach(() => {
 })
 
 describe('ActivityCard — one list, two kinds', () => {
+  it('shows credits as their own measure on a Codex provider day and carries them into tagging', async () => {
+    const codexDay = { ...PROVIDER_DAY, tool: 'codex', cost_usd: '0.00', openai_credits: '12.3456' }
+    const { wrapper } = mountCard([codexDay])
+    await flushPromises()
+
+    expect(wrapper.get(`[data-testid="activity-openai-credits-${codexDay.id}"]`).text()).toBe('12.3456 OpenAI credits')
+    await wrapper.get(`[data-testid="retag-${codexDay.id}"]`).trigger('click')
+    expect(wrapper.emitted('retag')?.[0]?.[0]).toMatchObject({ openai_credits: '12.3456', subject_kind: 'day' })
+  })
+
   it('reads /me/activity and renders both kinds in ONE table', async () => {
     const { fetchMock, wrapper } = mountCard([SESSION, PROVIDER_DAY])
     await flushPromises()

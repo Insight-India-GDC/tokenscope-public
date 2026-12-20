@@ -17,6 +17,7 @@ export const VENDOR_LANE_COLORS: Readonly<Record<Vendor, string>> = {
   'copilot-usage': 'var(--lane-copilot-usage)',
   'copilot-unclassified': 'var(--lane-copilot-unclassified)',
   'microsoft': 'var(--lane-m365)',
+  'openai': 'var(--lane-openai)',
   'other': 'var(--lane-other)',
 }
 

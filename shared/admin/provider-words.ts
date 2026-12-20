@@ -1,7 +1,24 @@
+import type { OpenaiBillingPlan } from './openai-billing-plan'
+
 export function providerName(provider: string): string {
   if (provider === 'github') return 'GitHub'
   if (provider === 'anthropic') return 'Anthropic'
+  if (provider === 'openai') return 'OpenAI'
   return provider
+}
+
+const OPENAI_PLAN_WORDS: Record<OpenaiBillingPlan, string> = {
+  unconfirmed: 'Unconfirmed',
+  'enterprise-usd': 'Enterprise USD',
+  'enterprise-credits': 'Enterprise credits',
+}
+
+export function openaiBillingPlanWords(plan: OpenaiBillingPlan): string {
+  return OPENAI_PLAN_WORDS[plan]
+}
+
+export function openaiModeWords(mode: string): string {
+  return mode === 'reconciled' ? 'Pull provider usage' : 'Local usage only'
 }
 
 const MODE_WORDS: Readonly<Record<string, string>> = Object.freeze({

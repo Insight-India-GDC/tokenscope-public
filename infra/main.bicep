@@ -69,6 +69,9 @@ param topupWarnUsd int = 50000
 @maxValue(12)
 param fyStartMonth int = 1
 
+@description('Switches on the 13-month retention jobs: soft-purge removes the name and email of people who have left and never used the tools (PERSONAL_FIELD_REMOVAL_ENABLED) and archive-provider-lane removes the raw per-person usage rows from the vendors (PROVIDER_LANE_ARCHIVE_ENABLED). See docs/CONFIGURATION.md. Default false.')
+param retentionJobsEnabled bool = false
+
 // ── Database (secrets) ───────────────────────────────────────────────
 
 @description('PostgreSQL administrator login. URL-encoded inside keyvault-secrets when building database-url.')
@@ -231,6 +234,20 @@ param postgresSharedPreloadLibraries string = ''
 // name "github-<N>"); the App key as NUXT_GITHUB_APP_KEY_GITHUB_1 ("github-1").
 // Empty (the default) = NO-OP: no KV secret written, no container-app KV ref/env
 // var emitted. Supply the value at apply time (a redeploy) when onboarding.
+@description('OpenAI workspace admin key for credential name openai-1. Empty leaves the stored secret untouched.')
+@secure()
+param openAiAdminKey1 string = ''
+
+@description('OpenAI workspace admin key for credential name openai-2. Empty leaves the stored secret untouched.')
+@secure()
+param openAiAdminKey2 string = ''
+
+@description('Reference an existing Key Vault credential for openai-1 when it is managed outside this deployment.')
+param hasOpenAiAdminKey1 bool = false
+
+@description('Reference an existing Key Vault credential for openai-2 when it is managed outside this deployment.')
+param hasOpenAiAdminKey2 bool = false
+
 @description('GitHub credential slot 1: a manage_billing PAT, read under the credential name "github-1" (NUXT_GITHUB_PAT_GITHUB_1). Empty = NO-OP.')
 @secure()
 param githubPat1 string = ''
@@ -499,6 +516,12 @@ param tags object = {
   costcenter: 'apac-services'
 }
 
+@description('Optional: the person who owns this deployment, written as the resource group\'s `owner` tag so someone can be reached about an alert or a finding. Usually an email address. Empty = no owner tags are written. Set both or neither: one without the other fails the deployment.')
+param resourceGroupOwner string = ''
+
+@description('Optional: a second named owner, written as the resource group\'s `owner-secondary` tag, so a finding never rests on one person. Set together with resourceGroupOwner.')
+param resourceGroupOwnerSecondary string = ''
+
 // ── Naming Convention ─────────────────────────────────────────────
 // Pattern: {kind}-{projectName}-{env}-{regionShort}
 // e.g. kv-tokenscope-sandbox-aue (Australia East, sandbox),
@@ -516,6 +539,27 @@ var regionShortMap = {
 }
 var regionShort = contains(regionShortMap, location) ? regionShortMap[location] : location
 var nameSuffix = '${projectName}-${env}-${regionShort}'
+
+// ── Resource group owner tags (optional) ───────────────────────────
+// The group is usually created outside this template (by a platform team), so its
+// own tags are kept: the two owner tags are merged into the tags it carries when the
+// apply starts. A tags resource named 'default' replaces the group's whole tag set,
+// hence the union. Azure tag names ignore case, so an existing Owner or
+// Owner-Secondary (any casing) is dropped first rather than sent beside ours.
+var ownerTagNames = ['owner', 'owner-secondary']
+var groupTagsWithoutOwners = toObject(
+  filter(items(resourceGroup().?tags ?? {}), t => !contains(ownerTagNames, toLower(t.key))),
+  t => t.key,
+  t => t.value
+)
+resource resourceGroupOwnerTags 'Microsoft.Resources/tags@2024-03-01' = if (!empty(resourceGroupOwner) || !empty(resourceGroupOwnerSecondary)) {
+  name: 'default'
+  properties: {
+    tags: empty(resourceGroupOwner) || empty(resourceGroupOwnerSecondary)
+      ? fail('Set both resourceGroupOwner and resourceGroupOwnerSecondary, or neither.')
+      : union(groupTagsWithoutOwners, { owner: resourceGroupOwner, 'owner-secondary': resourceGroupOwnerSecondary })
+  }
+}
 
 // ── User-Assigned Managed Identity ────────────────────────────────
 // Created at root scope so its principalId is available BEFORE any
@@ -740,6 +784,22 @@ module agentCostExportAccess 'modules/agent-cost-export-access.bicep' = if (depl
   }
 }
 
+// ── Read identity (optional) ────────────────────────────────────────
+
+@description('Optional. A federated credential subject (e.g. repo:<org>/<repo>:environment:read) for a read-only identity: Log Analytics Reader on this resource group (every resource and its logs, no keys or secrets), for read-only automation such as a GitHub workflow that reads deployed state and recent logs. Empty = no identity. Needs deployRbac.')
+param readIdentityGithubSubject string = ''
+
+module readIdentity 'modules/read-identity.bicep' = if (deployRbac && !empty(readIdentityGithubSubject)) {
+  name: 'read-identity'
+  params: {
+    name: nameSuffix
+    location: location
+    tags: tags
+    githubSubject: readIdentityGithubSubject
+    workspaceName: monitoring.outputs.opsLogAnalyticsName
+  }
+}
+
 // ── Key Vault Secrets ───────────────────────────────────────────────
 // Writes-only module. Implicit dependsOn keyVault (via
 // keyVault.outputs.keyVaultName), postgresql (serverFqdn), and redis
@@ -769,6 +829,8 @@ module kvSecrets 'modules/keyvault-secrets.bicep' = {
     hmacSessionKey: hmacSessionKey
     internalWorkerHmacKey: internalWorkerHmacKey
     anthropicApiKey: anthropicApiKey
+    openAiAdminKey1: openAiAdminKey1
+    openAiAdminKey2: openAiAdminKey2
     // GitHub credential slots (generic; empty = NO-OP).
     githubPat1: githubPat1
     githubPat2: githubPat2
@@ -846,6 +908,8 @@ module containerApp 'modules/container-app.bicep' = {
     // The telemetry workspace's daily cap, for the telemetry-cap ops alert.
     telemetryDailyCapGb: monitoring.outputs.telemetryDailyCapGb
     hasAnthropicKey: hasAnthropicKey || !empty(anthropicApiKey)
+    hasOpenAiAdminKey1: hasOpenAiAdminKey1 || !empty(openAiAdminKey1)
+    hasOpenAiAdminKey2: hasOpenAiAdminKey2 || !empty(openAiAdminKey2)
     // GitHub credential slots (generic; flags false until provided).
     hasGithubPat1: !empty(githubPat1)
     hasGithubPat2: !empty(githubPat2)
@@ -922,6 +986,7 @@ module containerApp 'modules/container-app.bicep' = {
     previewFeatures: previewFeatures
     topupWarnUsd: topupWarnUsd
     fyStartMonth: fyStartMonth
+    retentionJobsEnabled: retentionJobsEnabled
     tags: tags
   }
   dependsOn: [
@@ -1059,6 +1124,12 @@ output frontDoorInstanceId string = enableFrontDoor ? frontDoor!.outputs.frontDo
 
 @description('Premium + Private Link: the message on Front Door\'s private endpoint request to approve. Empty otherwise.')
 output frontDoorPrivateLinkRequestMessage string = enableFrontDoor ? frontDoor!.outputs.privateLinkRequestMessage : ''
+
+@description('Client id of the optional read identity; set it as AZURE_CLIENT_ID on the reading workflow\'s environment. Empty when readIdentityGithubSubject is empty.')
+output readIdentityClientId string = (deployRbac && !empty(readIdentityGithubSubject)) ? readIdentity!.outputs.clientId : ''
+
+@description('Workspace (customer) id the read identity may query. Empty when there is no read identity.')
+output readIdentityWorkspaceId string = (deployRbac && !empty(readIdentityGithubSubject)) ? readIdentity!.outputs.workspaceCustomerId : ''
 
 // ── Deployment graph (consumer ← producer) ──────────────────────────
 //

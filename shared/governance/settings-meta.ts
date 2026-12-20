@@ -1,5 +1,5 @@
 
-export type GovernanceUnit = 'percent' | 'usd' | 'hours' | 'people' | 'switch'
+export type GovernanceUnit = 'percent' | 'usd' | 'hours' | 'people' | 'switch' | 'date'
 
 export interface GovernanceSettingMeta {
   unit: GovernanceUnit
@@ -16,6 +16,10 @@ export const GOVERNANCE_SETTING_META = {
   'reconciliation.lag_buffer_hours': { unit: 'hours', integer: true, min: 0, max: 720, minExclusive: false },
   'placement.default_unit_warn_threshold': { unit: 'people', integer: true, min: 0, max: 10_000, minExclusive: false },
   'projects.pm_own_region_only': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
+  'work.assistant_source': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
+  'work.detection_source': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
+  'work.detection_on_from': { unit: 'date', integer: true, min: 0, max: 4_102_444_800, minExclusive: false },
+  'finops.named_people': { unit: 'switch', integer: true, min: 0, max: 1, minExclusive: false },
 } as const satisfies Record<string, GovernanceSettingMeta>
 
 export type GovernanceMetaKey = keyof typeof GOVERNANCE_SETTING_META
@@ -66,5 +70,6 @@ export function formatGovernanceValue(unit: GovernanceUnit, stored: number): str
     case 'hours': return plural(shown, 'hour', 'hours')
     case 'people': return plural(shown, 'person', 'people')
     case 'switch': return stored === 1 ? 'On' : 'Off'
+    case 'date': return stored === 0 ? 'No date' : new Date(stored * 1000).toISOString().slice(0, 10)
   }
 }

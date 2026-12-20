@@ -4,6 +4,7 @@ import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import type { KindOfWork } from '../../shared/ai-budget/types'
 import { providerPredicate } from '../billed/billed-classes'
 import { rollupLive } from '../usage/m365-lane'
+import { ACTIVITY_ROLLUP_JOIN, activityKey, activityLabel, activityRollupText } from '../usage/activity-key'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -24,10 +25,13 @@ export const monthWindow = (month: string): { from: string; to: string } => ({ f
 export async function kindOfWork(tx: Tx, month: string): Promise<KindOfWork> {
   const w = monthWindow(month)
   const rows = await tx.execute<{ activity: string | null; usd: string }>(sql`
-    SELECT r.activity, SUM(r.cost_usd)::text AS usd
-      FROM ${rollupLive} r
-     WHERE r.day >= ${w.from}::date AND r.day < ${w.to}::date AND r.tool <> ${M365_COPILOT_TOOL}
-     GROUP BY r.activity ORDER BY SUM(r.cost_usd) DESC, r.activity NULLS LAST`)
+    SELECT ${activityLabel(sql`g.k`)} AS activity, g.usd
+      FROM (SELECT ${activityKey(activityRollupText)} AS k, SUM(u.cost_usd)::text AS usd, SUM(u.cost_usd) AS ord
+              FROM ${rollupLive} u
+              ${ACTIVITY_ROLLUP_JOIN}
+             WHERE u.day >= ${w.from}::date AND u.day < ${w.to}::date AND u.tool <> ${M365_COPILOT_TOOL}
+             GROUP BY 1) g
+     ORDER BY g.ord DESC, g.k NULLS LAST`)
   const out = [...rows].map((r) => ({ activity: r.activity, label: r.activity ?? UNTAGGED_LABEL, usd: Number(r.usd) }))
   return { month, lens: 'usage', note: USAGE_NOTE, total_usd: Math.round(out.reduce((a, r) => a + r.usd, 0) * 100) / 100, rows: out }
 }

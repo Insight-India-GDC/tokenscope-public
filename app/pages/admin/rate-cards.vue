@@ -5,12 +5,15 @@ import M365PriceCard from '../../components/m365/PriceCard.vue'
 import { useResultToast } from '../../composables/useResultToast'
 import { computed, onBeforeUnmount, ref, watch, type Ref } from 'vue'
 import RateCardPreview from '../../components/admin/RateCardPreview.vue'
+import RateCardLines from '../../components/admin/RateCardLines.vue'
 import type { RateCardPreviewResponse } from '#shared/admin/rate-card-preview'
+import { RATE_CARD_MAX_LINES } from '#shared/admin/rate-card-lines'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
 import AdminPageSkeleton from '../../components/admin/AdminPageSkeleton.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { rateCardBasis, rateCardDay, rateCardPeriod, rateCardScopeLabel, rateCardStatus } from '../../utils/rate-card-words'
+import { BU_LABEL, BU_LABEL_LOWER } from '#shared/reports/vocabulary'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
 interface CardRow extends Record<string, unknown> {
@@ -19,6 +22,8 @@ interface CardRow extends Record<string, unknown> {
   region_id: string | null
   region_code: string | null
   cou_id: string | null
+  cou_name: string | null
+  cou_code: string | null
   effective: string
   effective_from: string | null
   effective_to: string | null
@@ -56,6 +61,10 @@ const {
   '/api/v1/admin/regions',
   { server: false, default: () => null, immediate: isAdmin.value },
 )
+
+const { data: unitsData, error: unitsError, refresh: refreshUnits } = useLazyFetch<{
+  units: { id: string; display_name: string; code: string; region_id: string }[]
+} | null>('/api/v1/pickers/business-units', { server: false, default: () => null, immediate: isAdmin.value })
 
 const groups = computed<{ scopeKey: string; cards: CardRow[] }[]>(() => {
   const out: { scopeKey: string; cards: CardRow[] }[] = []
@@ -104,6 +113,17 @@ function asCard(row: Record<string, unknown>): CardRow {
   return row as unknown as CardRow
 }
 
+const linesOpen = ref<Set<string>>(new Set())
+function toggleLines(id: string) {
+  const next = new Set(linesOpen.value)
+  if (next.has(id)) next.delete(id)
+  else next.add(id)
+  linesOpen.value = next
+}
+function cardName(card: CardRow): string {
+  return `${rateCardScopeLabel(card.scope_key)} for ${cardScope(card)}, version ${card.version}`
+}
+
 const mutating = ref<Set<string>>(new Set())
 function markBusy(id: string, busy: boolean) {
   const next = new Set(mutating.value)
@@ -111,6 +131,23 @@ function markBusy(id: string, busy: boolean) {
   else next.delete(id)
   mutating.value = next
 }
+const sharedUnitNames = computed(() => {
+  const ids = new Map<string, Set<string>>()
+  for (const card of data.value?.rate_cards ?? []) {
+    if (!card.cou_id || !card.cou_name) continue
+    ids.set(card.cou_name, (ids.get(card.cou_name) ?? new Set()).add(card.cou_id))
+  }
+  return new Set([...ids].filter(([, set]) => set.size > 1).map(([name]) => name))
+})
+function unitLabel(card: CardRow): string {
+  const name = card.cou_name ?? BU_LABEL
+  return card.cou_code && sharedUnitNames.value.has(name) ? `${name} (${card.cou_code})` : name
+}
+function cardScope(card: CardRow): string {
+  const region = card.region_code ?? 'all regions'
+  return card.cou_id ? `${unitLabel(card)}, ${region}` : region
+}
+
 function canRetire(card: CardRow): boolean {
   if (card.retired_at) return false
   return isOrgWide.value || card.region_id === regionId.value
@@ -118,7 +155,7 @@ function canRetire(card: CardRow): boolean {
 async function retire(card: CardRow) {
   if (
     !confirm(
-      `Retire ${rateCardScopeLabel(card.scope_key)} version ${card.version} (${rateCardPeriod(card.effective_from, card.effective_to)})? ` +
+      `Retire ${rateCardScopeLabel(card.scope_key)} for ${cardScope(card)}, version ${card.version} (${rateCardPeriod(card.effective_from, card.effective_to)})? ` +
         'It stops pricing future events; already-costed records keep it pinned. This cannot be undone.',
     )
   )
@@ -153,6 +190,16 @@ const ANTHROPIC_TEMPLATE: LineDraft[] = [
 const showCreate = ref(false)
 const newScopeKey = ref('')
 const newRegionId = ref('')
+const newCouId = ref('')
+const regionUnits = computed(() => {
+  const units = (unitsData.value?.units ?? []).filter((u) => u.region_id === newRegionId.value)
+  const named = new Map<string, number>()
+  for (const u of units) named.set(u.display_name, (named.get(u.display_name) ?? 0) + 1)
+  return units.map((u) => ({ id: u.id, label: (named.get(u.display_name) ?? 0) > 1 ? `${u.display_name} (${u.code})` : u.display_name }))
+})
+watch(newRegionId, () => {
+  newCouId.value = ''
+})
 const newFrom = ref('')
 const newTo = ref('')
 const newBasis = ref<'list' | 'negotiated' | 'invoice-derived'>('list')
@@ -172,6 +219,7 @@ useModalA11y({
   onOpen: () => {
     newScopeKey.value = ''
     newRegionId.value = isOrgWide.value ? '' : regionId.value
+    newCouId.value = ''
     newFrom.value = ''
     newTo.value = ''
     newBasis.value = 'list'
@@ -190,7 +238,7 @@ watch(newScopeKey, (key) => {
 })
 
 function addLine() {
-  if (newLines.value.length >= 20) return
+  if (newLines.value.length >= RATE_CARD_MAX_LINES) return
   linesTouched.value = true
   newLines.value.push({ unit: '', qty: '1000000', cost: '', model: '' })
 }
@@ -209,7 +257,7 @@ const draftValid = computed(() => {
   if (!/^[a-z0-9-]+:[a-z0-9-]+$/.test(newScopeKey.value)) return false
   if (!isOrgWide.value && !newRegionId.value) return false
   if (!newFrom.value || !newTo.value || newFrom.value >= newTo.value) return false
-  if (newLines.value.length < 1 || newLines.value.length > 20) return false
+  if (newLines.value.length < 1 || newLines.value.length > RATE_CARD_MAX_LINES) return false
   return newLines.value.every(lineValid)
 })
 const canSubmit = computed(() => !saving.value && draftValid.value)
@@ -218,6 +266,7 @@ function draftBody() {
   return {
     scope_key: newScopeKey.value,
     region_id: newRegionId.value || null,
+    cou_id: newCouId.value || null,
     effective: `[${newFrom.value}T00:00:00Z,${newTo.value}T00:00:00Z)`,
     basis: newBasis.value,
     provenance: {
@@ -313,7 +362,7 @@ async function createCard() {
     <UiPageHead
       eyebrow="Data"
       title="Rate cards"
-      sub="The prices that usage is costed from, by tool, region and period. A card is never edited or deleted: add a new card, or retire a wrong one."
+:sub="`The prices that usage is costed from, by tool, region or ${BU_LABEL_LOWER}, and period. A card is never edited or deleted: add a new card, or retire a wrong one.`"
     >
       <template #actions>
         <UiButton kind="primary" size="sm" data-testid="rate-card-new" @click="showCreate = true">
@@ -346,23 +395,48 @@ async function createCard() {
           <tr
             :data-testid="`rate-card-row-${asCard(row).id}`"
             class="hover:bg-brand-harmony-sheer/30"
-            :class="{ 'opacity-60': !!asCard(row).retired_at }"
           >
-            <td class="px-5 py-3 text-sm">
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm">
               <UiBadge :kind="asCard(row).region_id ? 'harmony' : 'vision'">
                 {{ asCard(row).region_code ?? 'All regions' }}
               </UiBadge>
+              <span
+                v-if="asCard(row).cou_id"
+                class="ml-1.5 text-carbon-2"
+                :title="`Prices only the people in this ${BU_LABEL_LOWER}, before the region's card.`"
+                :data-testid="`rate-card-bu-${asCard(row).id}`"
+              >{{ unitLabel(asCard(row)) }}</span>
             </td>
-            <td class="px-5 py-3 text-sm text-carbon-2">
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm text-carbon-2">
               {{ rateCardPeriod(asCard(row).effective_from, asCard(row).effective_to) }}
             </td>
-            <td class="px-5 py-3 text-sm text-carbon-2">{{ rateCardBasis(asCard(row).basis) }}</td>
-            <td class="px-5 py-3 text-sm font-mono text-carbon-2">v{{ asCard(row).version }}</td>
-            <td class="px-5 py-3 text-sm font-mono text-carbon-2">{{ asCard(row).line_count }}</td>
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm text-carbon-2">{{ rateCardBasis(asCard(row).basis) }}</td>
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm font-mono text-carbon-2">v{{ asCard(row).version }}</td>
             <td class="px-5 py-3 text-sm">
+              <button
+                type="button"
+                class="inline-flex items-center gap-1 rounded text-sm font-semibold text-brand-harmony hover:underline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-brand-harmony"
+                :aria-expanded="linesOpen.has(asCard(row).id)"
+                :aria-controls="`rate-card-lines-panel-${asCard(row).id}`"
+                :data-testid="`rate-card-lines-toggle-${asCard(row).id}`"
+                @click="toggleLines(asCard(row).id)"
+              >
+                <svg
+                  aria-hidden="true"
+                  viewBox="0 0 16 16"
+                  class="w-3 h-3 transition-transform"
+                  :class="{ 'rotate-90': linesOpen.has(asCard(row).id) }"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="2"
+                ><path d="M6 3l5 5-5 5" /></svg>
+                {{ asCard(row).line_count === 1 ? '1 line' : `${asCard(row).line_count} lines` }}<span class="sr-only"> of {{ cardName(asCard(row)) }}</span>
+              </button>
+            </td>
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm">
               <UiBadge :kind="STATUS_BADGE[statusOf(asCard(row))]">{{ rateCardStatus(statusOf(asCard(row))) }}</UiBadge>
             </td>
-            <td class="px-5 py-3 text-sm">
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm">
               <UiBadge
                 v-if="asCard(row).in_use"
                 kind="zeal"
@@ -373,7 +447,7 @@ async function createCard() {
               </UiBadge>
               <span v-else class="text-carbon-3">No</span>
             </td>
-            <td class="px-5 py-3 text-sm whitespace-nowrap text-right">
+            <td :class="{ 'opacity-60': !!asCard(row).retired_at }" class="px-5 py-3 text-sm whitespace-nowrap text-right">
               <UiButton
                 v-if="canRetire(asCard(row))"
                 kind="ghost"
@@ -394,6 +468,20 @@ async function createCard() {
                 Read only
               </span>
               <span v-else class="text-[11px] text-carbon-3">Retired {{ fmtDay(asCard(row).retired_at) }}</span>
+            </td>
+          </tr>
+          <tr
+            v-show="linesOpen.has(asCard(row).id)"
+            :id="`rate-card-lines-panel-${asCard(row).id}`"
+            class="bg-calm/20"
+          >
+            <td :colspan="columns.length" class="px-5 py-3">
+              <RateCardLines
+                v-if="linesOpen.has(asCard(row).id)"
+                :key="asCard(row).id"
+                :card-id="asCard(row).id"
+                :caption="`Lines of ${cardName(asCard(row))}`"
+              />
             </td>
           </tr>
         </template>
@@ -462,6 +550,28 @@ async function createCard() {
                 Region admins create cards for their own region. Global cards need an Admin.
               </p>
             </div>
+            <div v-if="newRegionId">
+              <label for="rc-bu" class="text-[12px] font-semibold text-carbon">{{ BU_LABEL }} (optional)</label>
+              <select
+                id="rc-bu"
+                v-model="newCouId"
+                :disabled="!unitsData"
+                class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony disabled:bg-calm/30"
+                data-testid="rc-bu"
+              >
+                <option value="">Whole region</option>
+                <option v-for="u in regionUnits" :key="u.id" :value="u.id">{{ u.label }}</option>
+              </select>
+              <UiAuxFetchError
+                :error="unitsError"
+                :label="`${BU_LABEL_LOWER}s`"
+                testid="rc-bu-error"
+                @retry="refreshUnits"
+              />
+              <p class="text-[11px] text-carbon-3 mt-1">
+                A {{ BU_LABEL_LOWER }} card prices the people in that {{ BU_LABEL_LOWER }} before the region's card.
+              </p>
+            </div>
             <div>
               <label for="rc-from" class="text-[12px] font-semibold text-carbon">Effective from</label>
               <input
@@ -515,7 +625,7 @@ async function createCard() {
               <UiButton
                 kind="ghost"
                 size="sm"
-                :disabled="newLines.length >= 20"
+                :disabled="newLines.length >= RATE_CARD_MAX_LINES"
                 data-testid="rc-line-add"
                 @click="addLine"
               >

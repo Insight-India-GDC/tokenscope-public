@@ -263,6 +263,222 @@ describe('runReconcileEngine (DB path)', () => {
     expect(r.recordsWritten).toBe(0)
     expect(await count()).toBe(0)
   })
+
+  it('after a surface split, a day whose interactive equals OTel leaves one interactive row at interactive only, plus the code-review row', async () => {
+    const ts = '2026-06-08T12:00:00.000Z'
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code, tool, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-2222-2222-222222222222', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-s', 'CP-S', 'copilot-cli', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+         credit_qty, fidelity_tier, cost_basis, ts_event)
+      VALUES ('c0902222-2222-2222-2222-222222222222', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+              10, 'tier-3', 'telemetry-only', ${ts})`
+    const combined = line({
+      provider: 'github',
+      category: 'copilot_interactive',
+      unit: { quantity: 15, unitType: 'ai-credits' },
+      rateUsdPerUnit: '0.01',
+      amountUsd: '0.15',
+      surfaces: ['interactive'],
+    })
+    await runReconcileEngine(t.db, [combined], { now: NOW })
+    const [before] = await t.client<{ usd: string; disposition: string }[]>`
+      SELECT actual_usd::text AS usd, disposition FROM reconciliation_record WHERE category = 'copilot_interactive'`
+    expect(Number(before!.usd)).toBeCloseTo(0.15, 6)
+    expect(before!.disposition).toBe('untagged')
+
+    const split = [
+      line({
+        provider: 'github',
+        category: 'copilot_interactive',
+        unit: { quantity: 10, unitType: 'ai-credits' },
+        rateUsdPerUnit: '0.01',
+        amountUsd: '0.10',
+        surfaces: ['interactive'],
+      }),
+      line({
+        provider: 'github',
+        category: 'copilot_code_review',
+        unit: { quantity: 5, unitType: 'ai-credits' },
+        rateUsdPerUnit: '0.01',
+        amountUsd: '0.05',
+        surfaces: ['code-review'],
+      }),
+    ]
+    await runReconcileEngine(t.db, split, { now: NOW })
+    const rows = await t.client<{ category: string; usd: string; disposition: string; surfaces: string[] | null }[]>`
+      SELECT category, actual_usd::text AS usd, disposition, surfaces FROM reconciliation_record
+      WHERE status = 'proposed' ORDER BY category`
+    expect(rows).toHaveLength(2)
+    expect(rows[0]!.category).toBe('copilot_code_review')
+    expect(Number(rows[0]!.usd)).toBeCloseTo(0.05, 6)
+    expect(rows[0]!.surfaces).toEqual(['code-review'])
+    expect(rows[1]!.category).toBe('copilot_interactive')
+    expect(Number(rows[1]!.usd)).toBeCloseTo(0.1, 6)
+    expect(rows[1]!.disposition).toBe('matched')
+    expect(rows[1]!.surfaces).toEqual(['interactive'])
+  })
+})
+
+describe('runReconcileEngine: Copilot surface split transitions', () => {
+  const credits = (category: string, usd: string, raw: unknown, over: Partial<ReconciledLine> = {}) =>
+    line({
+      provider: 'github',
+      category: category as ReconciledLine['category'],
+      unit: { quantity: Number(usd) * 100, unitType: 'ai-credits' },
+      rateUsdPerUnit: '0.01',
+      amountUsd: usd,
+      raw,
+      ...over,
+    })
+  const live = () => t.client<{ category: string; usd: string; status: string }[]>`
+    SELECT category, actual_usd::text AS usd, status FROM reconciliation_record WHERE status <> 'superseded' ORDER BY category`
+
+  it('a pre-split day that was all code review leaves only the code-review row, not the old combined row beside it', async () => {
+    await runReconcileEngine(t.db, [credits('copilot_interactive', '0.40', { login: 'a', category: 'copilot_interactive', items: [{ sku: 'a' }] })], { now: NOW })
+    await runReconcileEngine(t.db, [credits('copilot_code_review', '0.40', { login: 'a', category: 'copilot_code_review', items: [{ sku: 'a' }] })], { now: NOW })
+    const rows = await live()
+    expect(rows.map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_code_review', 0.4]])
+  })
+
+  it('a pre-split day of two logins on one teammate (array of envelopes) is retired when both logins are fetched whole, and kept when one is not', async () => {
+    const env = (login: string) => ({ login, category: 'copilot_interactive', items: [{ sku: login }] })
+    const both = { enterpriseRef: 'org-re', asserted: new Map([['2026-06-08', new Set(['a', 'b'])]]), failed: 0 }
+    const onlyA = { enterpriseRef: 'org-re', asserted: new Map([['2026-06-08', new Set(['a'])]]), failed: 1 }
+    await runReconcileEngine(t.db, [credits('copilot_interactive', '0.20', env('a')), credits('copilot_interactive', '0.20', env('b'))], { now: NOW })
+    const [arr] = await t.client<{ is_array: boolean }[]>`
+      SELECT jsonb_typeof(raw) = 'array' AS is_array FROM reconciliation_record WHERE category = 'copilot_interactive'`
+    expect(arr!.is_array).toBe(true)
+    const review = [credits('copilot_code_review', '0.40', { login: 'a', category: 'copilot_code_review', items: [{ sku: 'a' }] })]
+    await runReconcileEngine(t.db, review, { now: NOW, assertions: onlyA })
+    expect((await live()).map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_interactive', 0.4]])
+    await runReconcileEngine(t.db, review, { now: NOW, assertions: both })
+    expect((await live()).map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_code_review', 0.4]])
+  })
+
+  it('a two-login App-mode row keeps its labels in the surface view, and an App-mode array is not retired', async () => {
+    const rec = (login: string, used: Record<string, boolean>) => ({ login, record: { ...used } })
+    await runReconcileEngine(t.db, [
+      credits('copilot_interactive', '0.20', rec('a', { used_copilot_code_review_passive: true }), { surfaces: ['code-review'] }),
+      credits('copilot_interactive', '0.20', rec('b', { used_cli: true }), { surfaces: ['interactive'] }),
+    ], { now: NOW })
+    await runReconcileEngine(t.db, [credits('copilot_code_review', '0.10', { category: 'copilot_code_review', items: [] })], { now: NOW })
+    const rows = await t.client<{ surface: string; used: string[] | null }[]>`
+      SELECT surface, surfaces_used AS used FROM v_copilot_surface_daily WHERE teammate_id = ${teammateId}::uuid AND surface = 'interactive'`
+    expect(rows[0]!.used).toEqual(['interactive', 'code-review'])
+    expect((await live()).map((r) => r.category)).toEqual(['copilot_code_review', 'copilot_interactive'])
+  })
+
+  it('a CLI / IDE amount that matches telemetry on its first pull is stored, so the surface view lists it beside code review', async () => {
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code, tool, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-2222-2222-222222222224', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-s', 'CP-S', 'copilot-cli', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+         credit_qty, fidelity_tier, cost_basis, ts_event)
+      VALUES ('c0902222-2222-2222-2222-222222222224', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+              15, 'tier-3', 'telemetry-only', '2026-06-08T12:00:00.000Z')`
+    await runReconcileEngine(t.db, [
+      credits('copilot_interactive', '0.15', { category: 'copilot_interactive', items: [{ sku: 'a' }] }, { surfaces: ['interactive'] }),
+      credits('copilot_code_review', '0.05', { category: 'copilot_code_review', items: [{ sku: 'b' }] }, { surfaces: ['code-review'] }),
+    ], { now: NOW })
+    const rows = await t.client<{ surface: string; usd: string }[]>`
+      SELECT surface, usage_usd::text AS usd FROM v_copilot_surface_daily WHERE teammate_id = ${teammateId}::uuid ORDER BY surface`
+    expect(rows.map((r) => [r.surface, Number(r.usd)])).toEqual([['code-review', 0.05], ['interactive', 0.15]])
+  })
+
+  it('a matched CLI / IDE amount under a cent is stored on its first pull, and an idle second run writes and counts nothing', async () => {
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code, tool, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-2222-2222-222222222225', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-s', 'CP-S', 'copilot-cli', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+         credit_qty, fidelity_tier, cost_basis, ts_event)
+      VALUES ('c0902222-2222-2222-2222-222222222225', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+              0.5, 'tier-3', 'telemetry-only', '2026-06-08T12:00:00.000Z')`
+    const lines = [credits('copilot_interactive', '0.005', { category: 'copilot_interactive', items: [{ sku: 'a' }] }, { surfaces: ['interactive'] })]
+    const first = await runReconcileEngine(t.db, lines, { now: NOW })
+    expect(first.recordsWritten).toBe(1)
+    expect((await live()).map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_interactive', 0.005]])
+    const [before] = await t.client<{ computed_at: string }[]>`SELECT computed_at::text AS computed_at FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+    const second = await runReconcileEngine(t.db, lines, { now: NOW })
+    expect(second.recordsWritten).toBe(0)
+    const [after] = await t.client<{ computed_at: string }[]>`SELECT computed_at::text AS computed_at FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+    expect(after!.computed_at).toBe(before!.computed_at)
+  })
+
+  it('an App-mode interactive row is replaced by a full PAT day for the same login, and a code-review line naming no login leaves it', async () => {
+    await runReconcileEngine(t.db, [credits('copilot_interactive', '0.40', { login: 'a', record: { used_cli: true } })], { now: NOW })
+    await runReconcileEngine(t.db, [credits('copilot_code_review', '0.10', { category: 'copilot_code_review', items: [] })], { now: NOW })
+    expect((await live()).map((r) => r.category)).toEqual(['copilot_code_review', 'copilot_interactive'])
+    await runReconcileEngine(t.db, [
+      credits('copilot_interactive', '0.25', { login: 'a', category: 'copilot_interactive', items: [{ sku: 'i' }] }),
+      credits('copilot_code_review', '0.15', { login: 'a', category: 'copilot_code_review', items: [{ sku: 'r' }] }),
+    ], { now: NOW })
+    expect((await live()).map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_code_review', 0.15], ['copilot_interactive', 0.25]])
+  })
+
+  it('an unchanged matched amount still refreshes the licence organisation', async () => {
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code, tool, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-2222-2222-222222222226', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-s', 'CP-S', 'copilot-cli', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+         credit_qty, fidelity_tier, cost_basis, ts_event)
+      VALUES ('c0902222-2222-2222-2222-222222222226', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+              15, 'tier-3', 'telemetry-only', '2026-06-08T12:00:00.000Z')`
+    const at = (org: string) => [credits('copilot_interactive', '0.15', { category: 'copilot_interactive', items: [{ sku: 'a' }] }, { surfaces: ['interactive'], licenseOrg: org })]
+    await runReconcileEngine(t.db, at('org-old'), { now: NOW })
+    const second = await runReconcileEngine(t.db, at('org-new'), { now: NOW })
+    expect(second.recordsWritten).toBe(1)
+    const [row] = await t.client<{ license_org: string }[]>`SELECT license_org FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid AND status = 'proposed'`
+    expect(row!.license_org).toBe('org-new')
+  })
+
+  it('a code-review amount under a cent is stored, not dropped as matched', async () => {
+    await runReconcileEngine(t.db, [credits('copilot_code_review', '0.005', { category: 'copilot_code_review', items: [] })], { now: NOW })
+    const rows = await live()
+    expect(rows.map((r) => [r.category, Number(r.usd)])).toEqual([['copilot_code_review', 0.005]])
+  })
+
+  it('a proposed row that becomes matched takes the new quantity and provider payload with its new amount', async () => {
+    const [d] = await t.client<{ rid: string; oid: string }[]>`
+      SELECT region_id::text AS rid, org_unit_id::text AS oid FROM teammate WHERE id = ${teammateId}::uuid`
+    await t.client`
+      INSERT INTO instance_attestation
+        (instance_id, principal_oid, principal_email, teammate_id, project_code_hash, raw_project_code, tool, ts_start, region_id, org_unit_id, cost_owning_unit_id)
+      VALUES ('c0902222-2222-2222-2222-222222222223', 'oid-re', 're@example.com', ${teammateId}, 'h-cp-s', 'CP-S', 'copilot-cli', '2026-06-07T00:00:00.000Z', ${d!.rid}, ${d!.oid}, ${d!.oid})`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd,
+         credit_qty, fidelity_tier, cost_basis, ts_event)
+      VALUES ('c0902222-2222-2222-2222-222222222223', ${teammateId}, ${d!.rid}, ${d!.oid}, 'copilot-cli', 'gpt', 'input', 0, 0,
+              10, 'tier-3', 'telemetry-only', '2026-06-08T12:00:00.000Z')`
+    await runReconcileEngine(t.db, [credits('copilot_interactive', '0.15', { category: 'copilot_interactive', items: [{ sku: 'old' }] })], { now: NOW })
+    await runReconcileEngine(t.db, [credits('copilot_interactive', '0.10', { category: 'copilot_interactive', items: [{ sku: 'new' }] })], { now: NOW })
+    const [row] = await t.client<{ qty: string; raw: { items: { sku: string }[] }; disposition: string }[]>`
+      SELECT actual_qty::text AS qty, raw, disposition FROM reconciliation_record WHERE category = 'copilot_interactive'`
+    expect(row!.disposition).toBe('matched')
+    expect(Number(row!.qty)).toBeCloseTo(10, 6)
+    expect(row!.raw.items[0]!.sku).toBe('new')
+  })
 })
 
 describe('runReconcileEngine: the stamped cost-owning unit is the Business Unit (#450)', () => {

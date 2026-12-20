@@ -4,6 +4,7 @@ import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import { fetchProjectAllocation } from '../../../server/usage/consumption'
+import { calendarMonthWindow } from '../../../server/utils/period'
 import { getMyUsage } from '../../../server/utils/me-queries'
 import { withRlsContext, rlsRoleFor, type RlsContext } from '../../../server/db/rls'
 import { countsForViewer } from '../../../server/alerts'
@@ -147,7 +148,7 @@ async function mkAllocation(projectId: string, budget: number, teammateId: strin
 }
 
 async function readers(projectId: string, code: string, teammateId: string) {
-  const projectTotal = await fetchProjectAllocation(t.db, projectId)
+  const projectTotal = await fetchProjectAllocation(t.db, projectId, calendarMonthWindow(new Date()))
   const usage = await getMyUsage(t.db, teammateId)
   const bucket = usage.buckets.find((b) => b.project_code === code)
   return { projectTotal, personal: Number(bucket?.allocation_total_usd ?? NaN) }
@@ -584,15 +585,15 @@ describe('personal figure across a mid-month change of pool period', () => {
     return Number(usage.buckets.find((b) => b.project_code === code)?.allocation_total_usd ?? NaN)
   }
 
-  it('uncapped in the new period: the figure is the pool, not the expired cap, and a top-up on the pool moves it', async () => {
+  it('uncapped in the new period: the figure is the pool of the baseline set last, not the expired cap nor both baselines, and a top-up on the pool moves it', async () => {
     const id = await mkProject('BR-G1', { mode: 'per_dev_fixed' })
     await assign(id, MEMBER2, 'member')
     await row(id, 500, P1, null)
     await row(id, 100, P1, MEMBER2)
     await row(id, 800, P2, null)
-    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(1300, 2)
+    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(800, 2)
     await row(id, 40, P2, null, 'top-up')
-    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(1340, 2)
+    expect(await personal(MEMBER2, 'BR-G1')).toBeCloseTo(840, 2)
   })
 
   it('capped in the new period: the figure is the cap in force', async () => {

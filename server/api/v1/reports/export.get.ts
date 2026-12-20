@@ -6,6 +6,7 @@ import { requireRole, requireAuth } from '../../../auth/rbac'
 import { requireReportScope, costCentreScopeOpts } from '../../../auth/report-scope'
 import { withRequestRls } from '../../../db/request-rls'
 import { recordAuditEvent } from '../../../db/audit'
+import { failValidation } from '../../../utils/validated-body'
 import { m365VisibleNow } from '../../../m365/tenant'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import {
@@ -160,6 +161,8 @@ function respondCsv(event: H3Event, csv: string | null, filename: string): strin
 }
 
 export default defineEventHandler(async (event) => {
+  // why(security): sign-in before any parsing, so an anonymous caller gets 401 for every query, never a validation answer or a 500.
+  await requireAuth(event)
   const raw = normaliseExportScope(getQuery(event) as Record<string, unknown>)
   if (raw.scope === 'cost-centre') {
     return await costCentreExport(event)
@@ -168,7 +171,9 @@ export default defineEventHandler(async (event) => {
     return await financeExport(event)
   }
 
-  const query = Query.parse(raw)
+  const parsed = Query.safeParse(raw)
+  if (!parsed.success) failValidation(parsed.error)
+  const query = parsed.data
   return isAllRegions(query.region)
     ? await exportAllRegions(event, query)
     : await exportOneRegion(event, query)
@@ -179,6 +184,7 @@ async function exportOneRegion(event: H3Event, query: ExportQuery): Promise<stri
   const caller = await requireRole(
     event,
     'developer',
+    'finops',
     'manager',
     'admin',
     'platform-admin',

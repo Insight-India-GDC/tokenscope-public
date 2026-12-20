@@ -11,6 +11,7 @@ import {
   projectAssignedFreshness,
 } from '../../../server/usage/complete-spend'
 import { laneOwnOnProjectSql } from '../../../server/usage/ladder'
+import { spendBySurface, surfaceLines, surfaceLinesInCents } from '../../../server/usage/spend'
 
 const P = '9a1e0000-0000-4000-8000-000000000001'
 const WINDOW = { startIso: '2026-09-01T00:00:00.000Z', endIso: '2026-09-11T00:00:00.000Z' }
@@ -100,7 +101,7 @@ describe('one project, with what assignments placed read from the rollup', () =>
         .map((c) => c.trim().replace(/^.* AS /, '').replace(`${alias}.`, ''))
     const live = names(selected('own', 'FROM v_resolved_usage'), 'own')
     expect(names(selected('rd', 'FROM usage_rollup_daily'), 'rd')).toEqual(live)
-    expect(live).toHaveLength(14)
+    expect(live).toHaveLength(16)
     expect(live).toEqual(expect.arrayContaining(['teammate_id', 'project_id', 'ts_event', 'cost_usd', 'basis', 'assignment_id', 'day_grain']))
   })
 
@@ -200,7 +201,7 @@ describe('one project, with the member gate', () => {
         .map((c) => c.trim().replace(/^.* AS /, '').replace(`${alias}.`, ''))
     }
     const live = arm('own', 'FROM v_resolved_usage')
-    expect(live).toHaveLength(14)
+    expect(live).toHaveLength(16)
     expect(arm('ro', 'FROM usage_rollup_daily')).toEqual(live)
     expect(arm('rd', 'FROM usage_rollup_daily')).toEqual(live)
   })
@@ -229,3 +230,46 @@ describe('one project, with the member gate', () => {
   })
 })
 
+
+describe('the Copilot surface split of a project reads the same source as the page total', () => {
+  const surfaces = (db: never, read?: Parameters<typeof spendBySurface>[1]['scope']['read']) =>
+    spendBySurface(db, { scope: { projectIds: [P], ...(read ? { read } : {}) }, window: WINDOW })
+
+  it('takes the rollup when the page option says so, and the live lane otherwise', async () => {
+    const live = recordingDb()
+    await surfaces(live.db)
+    const page = recordingDb()
+    await surfaces(page.db, ONE_PROJECT_PAGE)
+    expect(render(live.queries[0]!).flat).not.toContain('usage_rollup_daily')
+    expect(render(page.queries[0]!).flat).toContain('usage_rollup_daily')
+    expect(page.queries).toHaveLength(2)
+    expect(render(page.queries[0]!).flat).toContain('usage_rollup_daily')
+  })
+
+  it('narrows the provider view to the project\'s people with a list the view can take as an index condition', async () => {
+    const page = recordingDb()
+    await surfaces(page.db, ONE_PROJECT_PAGE)
+    const { flat } = render(page.queries[0]!)
+    expect(flat).toContain('v.teammate_id = ANY (ARRAY(SELECT DISTINCT teammate_id FROM d))')
+    expect(flat).not.toContain('IN (SELECT teammate_id FROM d)')
+  })
+
+  it('leaves the split out when live review money exceeds the lane total it is read beside', async () => {
+    const stale = recordingDb([
+      { kind: 'lane', teammate_id: 't', day: '2026-09-02', activity: '', a: '1', b: '2', flag: null },
+      { kind: 'review', teammate_id: 't', day: '2026-09-02', activity: '', a: '3', b: null, flag: null },
+    ])
+    expect(surfaceLines((await surfaces(stale.db, ONE_PROJECT_PAGE)).rows)).toBeNull()
+  })
+
+  it('rounds the priced parts and gives the remainder to interactive so the parts add to the total', () => {
+    const lines = surfaceLinesInCents(0.004, 0.004, 0.004)
+    expect(lines.map((l) => l.cost_usd)).toEqual(['0.01'])
+    const edge = surfaceLinesInCents(10.006, 10.006, 1.006)
+    expect(edge.map((l) => l.cost_usd)).toEqual(['10.01', '1.00'])
+    expect(edge.reduce((s, l) => s + Math.round(Number(l.cost_usd) * 100), 0)).toBe(Math.round((10.006 + 1.006) * 100))
+    const split = surfaceLinesInCents(5.004, 1.004, 2.004)
+    const sum = split.reduce((s, l) => s + Math.round(Number(l.cost_usd) * 100), 0)
+    expect(sum).toBe(Math.round((5.004 + 2.004) * 100))
+  })
+})

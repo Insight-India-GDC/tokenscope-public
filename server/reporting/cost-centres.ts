@@ -83,6 +83,7 @@ import {
 import { UNTAGGED_KEY, UNTAGGED_LABEL, fetchProjectFacts, projectFactsDims } from './engine/budget-axis'
 import { fetchSplitAxis } from './engine/split-axis'
 import { SPLIT_AXES, isSplitAxis, type SplitAxis } from '../../shared/reports/split-axes'
+import { poolRowsOfWindow } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -354,10 +355,9 @@ export async function fetchCostCentreCards(
   const copilotChargebackPartialMonth = opts.copilotChargeback && !isMonthAligned
 
   const allocRows = await tx.execute<{ cc_id: string; alloc: string }>(sql`
-    SELECT p.cost_owning_unit_id::text AS cc_id, COALESCE(SUM(a.budget_usd), 0)::text AS alloc
+    SELECT p.cost_owning_unit_id::text AS cc_id, COALESCE(SUM(c.budget_usd), 0)::text AS alloc
     FROM project p
-    JOIN allocation a ON a.scope_type = 'project' AND a.scope_id = p.id
-      AND a.allocation_kind IN ('baseline', 'top-up') AND a.teammate_id IS NULL AND a.effective @> now()
+    CROSS JOIN LATERAL (${poolRowsOfWindow(sql`p.id`, window)}) c
     WHERE p.cost_owning_unit_id = ANY(${ids})
     GROUP BY p.cost_owning_unit_id`)
   const allocByCc = new Map<string, number>()
@@ -458,7 +458,7 @@ export function summariseCostCentres(
 export interface CostCentreBurnDrill {
   burnUsd: number
   asOf: string | null
-  vendor: { claudeUsd: number; copilotUsd: number; otherUsd: number }
+  vendor: { claudeUsd: number; copilotUsd: number; codexUsd: number; otherUsd: number }
 }
 
 export async function fetchCostCentreBurnDrill(
@@ -472,6 +472,7 @@ export async function fetchCostCentreBurnDrill(
       as_of: string | null
       claude: string
       copilot: string
+      codex: string
       other: string
     }>(sql`
       SELECT COALESCE(SUM(u.cost_usd), 0)::text AS burn,
@@ -486,32 +487,34 @@ export async function fetchCostCentreBurnDrill(
     vendor: {
       claudeUsd: Number(row?.claude ?? 0),
       copilotUsd: Number(row?.copilot ?? 0),
+      codexUsd: Number(row?.codex ?? 0),
       otherUsd: Number(row?.other ?? 0),
     },
   }
 }
 
+// why(invariant): the project budgets of the window's UTC months added up (poolRowsOfWindow), as the spend beside them is the window's.
 export async function fetchCostCentreProjectBudgets(
   tx: Tx,
   ccId: string,
+  window: UsageWindow,
 ): Promise<Map<string, number>> {
   const rows = await tx.execute<{ project_id: string; alloc: string }>(sql`
-    SELECT p.id::text AS project_id, COALESCE(SUM(a.budget_usd), 0)::text AS alloc
+    SELECT p.id::text AS project_id, COALESCE(SUM(c.budget_usd), 0)::text AS alloc
     FROM project p
-    JOIN allocation a ON a.scope_type = 'project' AND a.scope_id = p.id
-      AND a.allocation_kind IN ('baseline', 'top-up') AND a.teammate_id IS NULL AND a.effective @> now()
+    CROSS JOIN LATERAL (${poolRowsOfWindow(sql`p.id`, window)}) c
     WHERE p.cost_owning_unit_id = ${ccId}::uuid
     GROUP BY p.id`)
   return new Map([...rows].map((r) => [r.project_id, Number(r.alloc)]))
 }
 
-export async function fetchCostCentreAllocation(tx: Tx, ccId: string): Promise<number> {
+// why(invariant): the unit's project budgets over the window's UTC months (poolRowsOfWindow); a caller judging this month passes this month's window from its server clock.
+export async function fetchCostCentreAllocation(tx: Tx, ccId: string, window: UsageWindow): Promise<number> {
   const [row] = [
     ...(await tx.execute<{ alloc: string }>(sql`
-      SELECT COALESCE(SUM(a.budget_usd), 0)::text AS alloc
+      SELECT COALESCE(SUM(c.budget_usd), 0)::text AS alloc
       FROM project p
-      JOIN allocation a ON a.scope_type = 'project' AND a.scope_id = p.id
-        AND a.allocation_kind IN ('baseline', 'top-up') AND a.teammate_id IS NULL AND a.effective @> now()
+      CROSS JOIN LATERAL (${poolRowsOfWindow(sql`p.id`, window)}) c
       WHERE p.cost_owning_unit_id = ${ccId}::uuid`)),
   ]
   return Number(row?.alloc ?? 0)
@@ -522,7 +525,7 @@ export async function fetchCostCentreTierExposure(
   ccId: string,
   window: UsageWindow,
 ): Promise<TierExposure> {
-  return fetchTierExposure(tx, clampedFinance(ccProviderFactClamp(ccId)), window)
+  return fetchTierExposure(tx, clampedFinance(ccProviderFactClamp(ccId)), window, { from: ccRollupFrom(ccId), where: ccRollupClamp(ccId) })
 }
 
 // why(perf): Written on base-table columns so an index serves the clamp.
@@ -803,7 +806,7 @@ export async function fetchCostCentreBurnDrivers(
       source: 'rollup',
     })
     const [budgets, ccShare, facts] = await Promise.all([
-      fetchCostCentreProjectBudgets(tx, ccId),
+      fetchCostCentreProjectBudgets(tx, ccId, window),
       fetchCostCentreProjectShare(tx, ccId, window),
       fetchProjectFacts(
         tx,

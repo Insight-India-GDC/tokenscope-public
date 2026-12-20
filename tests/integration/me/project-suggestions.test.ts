@@ -168,6 +168,25 @@ describe('GET /api/v1/me/sessions/suggestions', () => {
     expect(res.devices.map((x: { instance_id: string }) => x.instance_id)).not.toContain(DEV_DEVICE_AUTO)
   })
 
+  it('counts a provider day once when it has a row per surface, so two days tagged on two surfaces are not four', async () => {
+    const day = (n: number) => new Date(Date.now() - n * 86_400_000).toISOString().slice(0, 10)
+    const put = async (d: string, surface: string) => {
+      await t.client`
+        INSERT INTO unaccounted_usage (teammate_id, region_id, org_unit_id, day, tool, surface, cost_usd, tokens, source, project_id, project_basis, tagged_at, computed_at)
+        VALUES (${devId}::uuid, ${regionA}::uuid, ${ouA}::uuid, ${d}::date, 'copilot-cli', ${surface}, 3, 0, 'api-reconciled', ${projMain}::uuid, 'person-tag', now(), now())`
+    }
+    try {
+      for (const n of [2, 3]) for (const surface of ['interactive', 'code-review']) await put(day(n), surface)
+      const two = await suggestions(devSession())
+      expect(two.tool_days.find((x: { tool: string }) => x.tool === 'copilot-cli')).toBeUndefined()
+      await put(day(4), 'interactive')
+      const three = await suggestions(devSession())
+      expect(three.tool_days.find((x: { tool: string }) => x.tool === 'copilot-cli')).toMatchObject({ project_id: projMain, matched: 3, of: 3 })
+    } finally {
+      await t.client`DELETE FROM unaccounted_usage WHERE teammate_id = ${devId}::uuid`
+    }
+  })
+
   it('is scoped to the caller: another region\'s device never appears, and theirs is only theirs', async () => {
     const mine = await suggestions(devSession())
     expect(mine.devices.map((x: { instance_id: string }) => x.instance_id)).not.toContain(OTHER_DEVICE)

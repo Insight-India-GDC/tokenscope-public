@@ -70,6 +70,7 @@ export async function resolveRegionRequest(
   const caller = await requireRole(
     event,
     'developer',
+    'finops',
     'manager',
     'admin',
     'platform-admin',

@@ -18,6 +18,7 @@ import { resolveCostCentreDrill } from './cost-centres'
 import type { UsageWindow } from './params'
 import { clientAddress } from '../utils/client-address'
 import { liveOf } from '../usage/m365-lane'
+import { poolRowsOfWindow } from '../projects/pool-month'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -233,6 +234,7 @@ export interface TokenSheetRow {
   sharePct: number | null
 }
 
+// why(invariant): each project's budget is the window's, its UTC months added up (poolRowsOfWindow), as the contribution and project total beside it are the window's.
 export async function fetchTeammateTokenSheet(
   tx: Tx,
   scope: UsageScope,
@@ -287,14 +289,10 @@ export async function fetchTeammateTokenSheet(
        GROUP BY w.project_id
     ),
     alloc AS (
-      SELECT a.scope_id AS project_id, COALESCE(SUM(a.budget_usd), 0) AS usd
-        FROM allocation a
-       WHERE a.scope_type = 'project'
-         AND a.scope_id IN (SELECT project_id FROM mine)
-         AND a.allocation_kind IN ('baseline', 'top-up')
-         AND a.teammate_id IS NULL
-         AND a.effective @> now()
-       GROUP BY a.scope_id
+      SELECT mi.project_id, COALESCE(SUM(c.budget_usd), 0) AS usd
+        FROM mine mi
+        CROSS JOIN LATERAL (${poolRowsOfWindow(sql`mi.project_id`, win)}) c
+       GROUP BY mi.project_id
     )
     SELECT p.id::text AS project_id, p.code, p.display_name, NULLIF(btrim(p.wbs_code), '') AS wbs_code, p.type AS ptype,
            m.usd::text AS mine,

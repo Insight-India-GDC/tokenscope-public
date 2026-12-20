@@ -15,6 +15,7 @@ export interface ProjectEditTarget {
   type: 'billable' | 'pursuit' | 'internal' | string
   cost_owning_unit_id: string | null
   is_authorised: boolean
+  activity_preset_id?: string | null
 }
 
 const props = defineProps<{
@@ -30,6 +31,8 @@ const wbsCode = ref('')
 const type = ref<'billable' | 'pursuit' | 'internal'>('billable')
 const couId = ref('')
 const isAuthorised = ref(false)
+const presetId = ref('')
+const presets = ref<{ id: string; name: string; description: string | null }[]>([])
 
 const saving = ref(false)
 const error = ref<string | null>(null)
@@ -54,7 +57,11 @@ useModalA11y({
     type.value = normalisedType(p.type)
     couId.value = p.cost_owning_unit_id ?? ''
     isAuthorised.value = !!p.is_authorised
+    presetId.value = p.activity_preset_id ?? ''
     error.value = null
+    $fetch<{ presets: typeof presets.value }>('/api/v1/admin/activity-presets')
+      .then((r) => { presets.value = r.presets })
+      .catch(() => { presets.value = [] })
   },
 })
 
@@ -120,6 +127,7 @@ async function save() {
   if (type.value !== normalisedType(p.type)) body.type = type.value
   if (couId.value && couId.value !== (p.cost_owning_unit_id ?? '')) body.cost_owning_unit_id = couId.value
   if (isAuthorised.value !== !!p.is_authorised) body.is_authorised = isAuthorised.value
+  if (presetId.value !== (p.activity_preset_id ?? '')) body.activity_preset_id = presetId.value || null
   if (migrateSpend.value && buChanged.value && preview.value) {
     body.migrate_spend = migrateRange()
     body.migrate_expect_token = preview.value.token
@@ -289,6 +297,20 @@ async function save() {
             </div>
           </div>
         </div>
+
+        <template v-if="presets.length">
+          <label for="pe-preset" class="text-[12px] font-semibold text-carbon">Activity tags</label>
+          <select
+            id="pe-preset"
+            v-model="presetId"
+            class="mt-1 mb-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
+            data-testid="pe-preset"
+          >
+            <option value="">The organisation's list</option>
+            <option v-for="pr in presets" :key="pr.id" :value="pr.id">{{ pr.name }}</option>
+          </select>
+          <p class="mb-3 text-[11px] text-carbon-3">A short list for everyone on this budget. Wider reports count each tag as the standard tag it rolls up to.</p>
+        </template>
 
         <label class="flex items-center gap-2 text-[12px] font-semibold text-carbon mt-1">
           <input

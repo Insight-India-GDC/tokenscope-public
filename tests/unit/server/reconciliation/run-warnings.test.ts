@@ -78,9 +78,21 @@ describe('deriveRunWarnings', () => {
     expect(deriveRunWarnings({ seatPagesCapped: true, seatPageShort: true })).toEqual([])
   })
 
-  it('surfaces a failed pooled billing read rather than a green, empty run', () => {
+  it('surfaces a failed pooled billing credential, read or save rather than a green, empty run', () => {
     expect(deriveRunWarnings({ enterprisesRun: 0, enterprisesErrored: 1 })).toContain(
-      '1 pooled billing read failure(s) — pooled chargeback under-books until re-run',
+      '1 credential, read or save failure(s): pooled chargeback may be stale or under-booked until re-run',
+    )
+    expect(deriveRunWarnings({ enterprisesErrored: 2, readFailureStatuses: '403' })).toContain(
+      '2 credential, read or save failure(s): pooled chargeback may be stale or under-booked until re-run (failed reads include HTTP 403)',
+    )
+    expect(
+      deriveRunWarnings({
+        enterprisesErrored: 2,
+        readFailureStatuses: '403',
+        failureReasons: '2026-12 read HTTP 403; 2026-11 save code 22P02',
+      }),
+    ).toContain(
+      '2 credential, read or save failure(s): pooled chargeback may be stale or under-booked until re-run (2026-12 read HTTP 403; 2026-11 save code 22P02)',
     )
     expect(deriveRunWarnings({ enterprisesSkippedNoCredential: 2 })).toContain(
       '2 enterprise(s) skipped with no wired credential — pooled bill not read',

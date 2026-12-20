@@ -55,8 +55,12 @@ export interface UnitForecastModelMix {
   frontierMonthlyUsd: number
   frontierShare: number | null
   topFrontierModel: string | null
-  cheaperModelPriceRatio: number
+  pricedFrontierUsd: number
+  cheaperModelPriceRatio: number | null
+  // why(invariant): each priced frontier (card, model) and its own saving per dollar moved, so a what-if that removes some of the frontier spend recomputes the saving from what is left.
+  frontierGaps: Record<string, number>
   ratioMethod: string
+  notPriced: string | null
   rows: UnitForecastModelRow[]
 }
 

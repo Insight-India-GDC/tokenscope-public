@@ -29,6 +29,7 @@ import {
 } from '../../../../reporting/cost-centres'
 import { parsePeoplePage, peoplePageQueryShape } from '../../../../reporting/engine/people-page'
 import { fetchOverSoftCap } from '../../../../reporting/engine/over-soft-cap'
+import { githubChargeability, githubNotChargeableNote } from '../../../../billed/github-chargeability'
 import { copilotChargebackEnabled } from '../../../../reports/copilot-mode'
 import { requestClock } from '../../../../utils/request-clock'
 import { requireUuidParam } from '../../../../utils/require-uuid-param'
@@ -89,7 +90,7 @@ export default defineEventHandler(async (event) => {
       await Promise.all([
         fetchUsageFreshness(tx, now),
         fetchCostCentreBurnDrill(tx, cc.id, win),
-        fetchCostCentreAllocation(tx, cc.id),
+        fetchCostCentreAllocation(tx, cc.id, win),
         costCentreRosterScope(tx, cc.id).then((roster) => fetchOverSoftCap(tx, roster, win)),
         fetchCostCentreTierExposure(tx, cc.id, win),
         fetchCostCentreKpis(tx, cc.id, win, {
@@ -121,7 +122,7 @@ export default defineEventHandler(async (event) => {
           : isSplitAxis(query.axis)
             ? splits[query.axis]
             : await fetchCostCentreBurnDrivers(tx, cc.id, win, query.axis, burn.burnUsd)
-    const coverage = await reportCoverageMeta(tx)
+    const [coverage, copilotChargeability] = await Promise.all([reportCoverageMeta(tx), githubChargeability(tx)])
     const asOf = kpis.asOfDate ? new Date(`${kpis.asOfDate}T00:00:00.000Z`) : null
     const forecast =
       win.isMonth && win.monthStr && !kpis.m365DollarsIncomplete
@@ -172,7 +173,10 @@ export default defineEventHandler(async (event) => {
       },
       copilot: {
         pending: !copilotChargebackEnabled(),
+        noChargeableOrg: githubNotChargeableNote(copilotChargeability),
         partialMonthUnavailable: kpis.copilotPartialMonthUnavailable,
+        chargeableUsd:
+          copilotChargebackEnabled() && !kpis.copilotPartialMonthUnavailable ? kpis.copilotChargeableUsd : null,
       },
       forecast,
       dailyMetrics,

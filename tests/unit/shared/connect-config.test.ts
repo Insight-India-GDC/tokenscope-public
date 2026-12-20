@@ -12,7 +12,8 @@ const base = {
   marketplace_name: 'tokenscope',
   claude_plugin: 'tokenscope',
   copilot_plugin: 'tokenscope-copilot',
-  enabled_clients: ['claude-code', 'copilot-cli'],
+  codex_plugin: 'tokenscope',
+  enabled_clients: ['claude-code', 'copilot-cli', 'codex'],
 }
 
 describe('marketplace source', () => {
@@ -52,6 +53,8 @@ describe('ClientConnectionBody', () => {
   it('orders enabled clients canonically and refuses an empty set', () => {
     expect(ClientConnectionBody.parse({ ...base, enabled_clients: ['copilot-cli', 'claude-code'] }).enabled_clients)
       .toEqual(['claude-code', 'copilot-cli'])
+    expect(ClientConnectionBody.parse({ ...base, enabled_clients: ['codex', 'claude-code'] }).enabled_clients)
+      .toEqual(['claude-code', 'codex'])
     expect(ClientConnectionBody.safeParse({ ...base, enabled_clients: [] }).success).toBe(false)
     expect(ClientConnectionBody.safeParse({ ...base, enabled_clients: ['cursor'] }).success).toBe(false)
   })
@@ -59,6 +62,7 @@ describe('ClientConnectionBody', () => {
   it.each(['Tokenscope', 'token scope', 'ts;id', '', 'a'.repeat(65)])('rejects plugin name %j', (n) => {
     expect(ClientConnectionBody.safeParse({ ...base, claude_plugin: n }).success).toBe(false)
     expect(ClientConnectionBody.safeParse({ ...base, copilot_plugin: n }).success).toBe(false)
+    expect(ClientConnectionBody.safeParse({ ...base, codex_plugin: n }).success).toBe(false)
     expect(ClientConnectionBody.safeParse({ ...base, marketplace_name: n }).success).toBe(false)
   })
 

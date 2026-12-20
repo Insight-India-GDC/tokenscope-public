@@ -4,12 +4,15 @@ import { claudeSurfaceAdapter, CLAUDE_CODE_TOOL } from './surface'
 import { githubSurfaceAdapter, COPILOT_CLI_TOOL, COPILOT_AGENT_TOOL } from './github-surface'
 import { microsoftSurfaceAdapter, M365_COPILOT_TOOL } from './microsoft-surface'
 
-const REGISTRY = buildLaneRegistry([claudeSurfaceAdapter, githubSurfaceAdapter, microsoftSurfaceAdapter])
+import { openaiSurfaceAdapter, CODEX_TOOL } from './openai-surface'
+
+const REGISTRY = buildLaneRegistry([claudeSurfaceAdapter, githubSurfaceAdapter, microsoftSurfaceAdapter, openaiSurfaceAdapter])
 
 export type Vendor =
   | AdapterLaneId<typeof claudeSurfaceAdapter>
   | AdapterLaneId<typeof githubSurfaceAdapter>
   | AdapterLaneId<typeof microsoftSurfaceAdapter>
+  | AdapterLaneId<typeof openaiSurfaceAdapter>
   | 'other'
 
 export const VENDOR_LANES: readonly Vendor[] = [...REGISTRY.laneIds, 'other']
@@ -28,6 +31,7 @@ export const SECTION_A_USAGE_TOOLS = [
   COPILOT_CLI_TOOL,
   COPILOT_AGENT_TOOL,
   M365_COPILOT_TOOL,
+  CODEX_TOOL,
 ] as const
 
 const TOOL_TO_LANE: Readonly<Record<string, Vendor>> = REGISTRY.toolToLane

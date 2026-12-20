@@ -5,6 +5,7 @@ import { useResultToast } from '../../composables/useResultToast'
 import { computed, ref, watch } from 'vue'
 import { consola } from 'consola'
 import AdminDataTable from '../../components/admin/AdminDataTable.vue'
+import AdminActivityUseCases, { type UseCaseRow } from '../../components/admin/ActivityUseCases.vue'
 import { activityTagLabel, regionName } from '#shared/admin/names'
 definePageMeta({ layout: 'admin', middleware: 'admin' })
 
@@ -17,6 +18,7 @@ interface TagRow extends Record<string, unknown> {
   is_active: boolean
   part: 'build' | 'support' | null
   scope: 'global' | 'region'
+  use_cases: UseCaseRow[]
 }
 
 const { session } = useSession()
@@ -279,7 +281,7 @@ function asRow(row: Record<string, unknown>): TagRow {
     <UiPageHead
       eyebrow="Organisation"
       title="Activity tags"
-      sub="The activity vocabulary the picker suggests. Add your region's own tags, rename, reorder, or deactivate to hide one."
+      sub="The activity vocabulary the picker suggests, and the use cases under each. Add your region's own tags and use cases, rename, reorder, or deactivate to hide one."
     >
       <template v-if="isOrgWide" #actions>
         <div>
@@ -501,6 +503,19 @@ function asRow(row: Record<string, unknown>): TagRow {
             >
               read-only
             </span>
+          </td>
+        </tr>
+        <tr :data-testid="`activity-tag-use-cases-row-${asRow(row).id}`" :class="{ 'opacity-60': !asRow(row).is_active }">
+          <td :colspan="columns.length" class="px-5 pb-3 pt-0">
+            <AdminActivityUseCases
+              :activity-id="asRow(row).id"
+              :activity-label="activityTagLabel(asRow(row).label)"
+              :use-cases="asRow(row).use_cases ?? []"
+              :region-id="scopeRegion"
+              :can-edit-standard="isOrgWide"
+              @changed="refresh()"
+              @flash="(kind, message) => flashToast(kind, message)"
+            />
           </td>
         </tr>
       </template>

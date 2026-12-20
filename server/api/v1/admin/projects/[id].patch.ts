@@ -25,6 +25,7 @@ const MUTABLE_FIELDS = [
   'wbs_code',
   'is_authorised',
   'end_date',
+  'activity_preset_id',
 ] as const
 
 const Body = z
@@ -51,6 +52,7 @@ const Body = z
       .optional(),
     is_authorised: z.boolean().optional(),
     end_date: ProjectEndDateSchema.optional(),
+    activity_preset_id: z.string().uuid().nullable().optional(),
   })
   .refine((d) => MUTABLE_FIELDS.some((k) => d[k] !== undefined), {
     message: 'At least one project field must be provided',
@@ -141,6 +143,17 @@ export default defineEventHandler(async (event) => {
 
     if (body.end_date !== undefined) await assertEndDateChangeNotArchived(tx, projectId, body.end_date)
 
+    if (body.activity_preset_id) {
+      const [found] = await tx.execute<{ id: string }>(sql`SELECT id::text AS id FROM activity_preset WHERE id = ${body.activity_preset_id}::uuid`)
+      if (!found) {
+        throw createError({
+          statusCode: 422,
+          statusMessage: 'Unknown activity preset',
+          data: { type: 'https://tokenscope.example.com/errors/unprocessable', title: 'Unknown activity preset', status: 422, detail: 'activity_preset_id does not name a preset. List them at GET /api/v1/admin/activity-presets.' },
+        })
+      }
+    }
+
     const sets: SQL[] = []
     const changed: Record<string, unknown> = {}
     if (body.display_name !== undefined) {
@@ -168,6 +181,10 @@ export default defineEventHandler(async (event) => {
       sets.push(sql`is_authorised = ${body.is_authorised}`)
       changed.is_authorised = body.is_authorised
     }
+    if (body.activity_preset_id !== undefined) {
+      sets.push(body.activity_preset_id === null ? sql`activity_preset_id = NULL` : sql`activity_preset_id = ${body.activity_preset_id}::uuid`)
+      changed.activity_preset_id = body.activity_preset_id
+    }
     if (body.end_date !== undefined) {
       sets.push(endDateAssignment(body.end_date))
       changed.end_date = body.end_date
@@ -181,13 +198,14 @@ export default defineEventHandler(async (event) => {
       cost_owning_unit_id: string
       is_authorised: boolean
       end_date: string | null
+      activity_preset_id: string | null
     }>(sql`
       UPDATE project
       SET ${sql.join(sets, sql`, `)}
       WHERE id = ${projectId}::uuid
       RETURNING id::text AS id, code, display_name, type,
                 cost_owning_unit_id::text AS cost_owning_unit_id, is_authorised,
-                end_date::text AS end_date
+                end_date::text AS end_date, activity_preset_id::text AS activity_preset_id
     `)
     const updatedRow = [...updated][0]!
 
@@ -261,6 +279,7 @@ export default defineEventHandler(async (event) => {
       cost_owning_unit_id: updatedRow.cost_owning_unit_id,
       is_authorised: updatedRow.is_authorised,
       end_date: updatedRow.end_date,
+      activity_preset_id: updatedRow.activity_preset_id,
       ...(migrated
         ? {
             migrated: {

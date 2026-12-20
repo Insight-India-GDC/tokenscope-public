@@ -17,12 +17,13 @@ import { exhaustionDate } from '../../../server/usage/projections'
 import { fetchUntaggedPressure } from '../../../server/usage/project-detail'
 import {
   completeOneProjectSpend,
-  completeProjectSpendByActivity,
   completeProjectSpendByMember,
 } from '../../../server/usage/complete-spend'
 import { monthToDateWindow } from '../../../server/utils/period'
 import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { fetchCatalog, fetchRateLines } from '../../../server/usage/insights'
+import { activityKey, activityLabel } from '../../../server/usage/activity-key'
+import { projectSpendByActivity } from '../helpers/project-spend'
 
 let t: TestDb
 let devId: string
@@ -182,7 +183,7 @@ describe('consumption read-model (aggregate-backed)', () => {
         AND ts_event <  ${window.endIso}::timestamptz
     `
     expect(mtdUsd).toBeCloseTo(Number(ledger!.cost), 6)
-    const allocation = await fetchProjectAllocation(t.db, projectId)
+    const allocation = await fetchProjectAllocation(t.db, projectId, window)
     expect(allocation).toBe(300)
     const asOf = new Date(Date.UTC(new Date().getUTCFullYear(), new Date().getUTCMonth(), 5))
     expect(exhaustionDate(mtdUsd, allocation, asOf)).toBeNull()
@@ -335,11 +336,38 @@ describe('consumption read-model (aggregate-backed)', () => {
   })
 
   it('activity mix: tagged slices + NULL lane, cost desc', async () => {
-    const mix = await completeProjectSpendByActivity(t.db, projectId, mtd())
+    const mix = await projectSpendByActivity(t.db, projectId, mtd())
     const labels = mix.map((m) => m.activity)
-    expect(labels).toContain('feature-dev')
+    expect(labels).toContain('Feature-dev')
     expect(labels).toContain('research')
     expect(labels).toContain(null)
+  })
+
+  it('activity mix: one activity in several capitals is one line, named as the vocabulary spells it', async () => {
+    await t.client`
+      INSERT INTO attribution_record (instance_id, claude_session_id, teammate_id, project_id, region_id, org_unit_id, cost_owning_unit_id,
+                                      tool, model, token_type, tokens, cost_usd, rate_card_id, rate_card_version, fidelity_tier, cost_basis,
+                                      ts_event, source_run_id, query_source, activity)
+      SELECT a.instance_id, a.claude_session_id, a.teammate_id, a.project_id, a.region_id, a.org_unit_id, a.cost_owning_unit_id,
+             a.tool, a.model, a.token_type, a.tokens, a.cost_usd, a.rate_card_id, a.rate_card_version, a.fidelity_tier, a.cost_basis,
+             a.ts_event, 'case-' || v.n, a.query_source, v.label
+        FROM attribution_record a, (VALUES ('Review', '1'), ('review', '2'), ('REVIEW ', '3')) v(label, n)
+       WHERE a.source_run_id = 'a3'`
+    try {
+      const mix = await projectSpendByActivity(t.db, projectId, mtd())
+      const review = mix.filter((m) => m.activity?.trim().toLowerCase() === 'review')
+      expect(review).toEqual([expect.objectContaining({ activity: 'Review' })])
+      expect(review[0]!.costUsd).toBeCloseTo(0.45, 6)
+    } finally {
+      await t.client`DELETE FROM attribution_record WHERE source_run_id LIKE 'case-%'`
+    }
+  })
+
+  it('activity label: a name outside the vocabulary is spelled the same in every group, so a later fold keeps one line', async () => {
+    const rows = await t.db.execute<{ label: string }>(sql`
+      SELECT ${activityLabel(sql`g.k`)} AS label
+        FROM (SELECT ${activityKey(sql`v.a`)} AS k, v.d FROM (VALUES ('zebra WORK ', 'd1'), ('Zebra work', 'd2'), ('zebra work', 'd3')) v(a, d) GROUP BY 1, v.d) g`)
+    expect([...rows].map((r) => r.label)).toEqual(['Zebra work', 'Zebra work', 'Zebra work'])
   })
 
   it('untagged pressure: members’ unallocated MTD spend, counts only', async () => {
@@ -390,7 +418,7 @@ describe('consumption read-model (aggregate-backed)', () => {
   it('insight fetch helpers: catalog seeded, rate lines active', async () => {
     const catalog = await fetchCatalog(t.db)
     expect(catalog.find((c) => c.model_pattern === 'fable')?.tier).toBe('frontier')
-    const lines = await fetchRateLines(t.db)
+    const lines = await fetchRateLines(t.db, { teammateId: devId })
     expect(lines.some((l) => l.unit === 'cache-read')).toBe(true)
   })
 

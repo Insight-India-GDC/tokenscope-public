@@ -54,16 +54,17 @@ const SECTIONS = {
   budget: 'manage-budget',
   'end-date': 'manage-end-date',
   members: 'manage-members',
+  repositories: 'manage-repositories',
   statement: 'manage-statement',
 } as const
 
 afterEach(() => vi.unstubAllGlobals())
 
 describe('Manage drawer tabs', () => {
-  it('lists the five tabs in the agreed order, with the waiting count on Budget requests', () => {
+  it('lists the six tabs in the agreed order, with the waiting count on Budget requests', () => {
     const w = mountPanel()
     const labels = w.findComponent(UiTabs).findAll('button').map((b) => b.text().trim())
-    expect(labels).toEqual(['Requests (2)', 'Budget', 'End date', 'Members', 'Statement'])
+    expect(labels).toEqual(['Requests (2)', 'Budget', 'End date', 'Members', 'Repositories', 'Statement'])
   })
 
   it('keeps the full accessible name on the shortened requests tab, and never scrolls sideways', () => {
@@ -76,7 +77,7 @@ describe('Manage drawer tabs', () => {
     const w = mountPanel({ tab: 'budget' })
     const note = () => w.find('[data-testid="manage-budgets-note"]').exists()
     expect(note()).toBe(true)
-    for (const [t, shown] of [['requests', true], ['end-date', false], ['members', false], ['statement', false]] as const) {
+    for (const [t, shown] of [['requests', true], ['end-date', false], ['members', false], ['repositories', false], ['statement', false]] as const) {
       await w.setProps({ tab: t })
       expect(note(), t).toBe(shown)
     }

@@ -22,10 +22,14 @@ async function mkFill(opts: {
   costUsd?: string
   tokens?: number
   teammate?: string
+  surface?: string
+  surfacesUsed?: string[]
 }): Promise<string> {
   const [r] = await t.db
     .insert(schema.unaccountedUsage)
     .values({
+      surface: opts.surface ?? 'interactive',
+      ...(opts.surfacesUsed ? { surfacesUsed: opts.surfacesUsed } : {}),
       teammateId: opts.teammate ?? teammateId,
       regionId,
       orgUnitId,
@@ -122,7 +126,17 @@ afterAll(async () => {
 beforeEach(async () => {
   await t.client`DELETE FROM provider_usage_fact`
   await t.client`DELETE FROM unaccounted_usage`
+  await t.client`DELETE FROM reconciliation_record`
 })
+
+async function ledger(category: string, usd: string): Promise<void> {
+  await t.db.insert(schema.reconciliationRecord).values({
+    teammateId, provider: 'github', enterpriseRef: 'ent-1', licenseOrg: 'org-1', periodDate: DAY, category,
+    scope: 'teammate', regionId, orgUnitId, actualQty: '100', actualUnitType: 'ai-credits', actualUsd: usd,
+    otelAttributedUsd: '0', deltaUsd: '0', spendClass: 'indicative', indicativeReason: 'copilot-pre-billing',
+    disposition: 'untagged', status: 'proposed',
+  })
+}
 
 describe('provider-day detail — observed rows', () => {
   it('reports the provider’s own per-model cost for the key', async () => {
@@ -363,10 +377,12 @@ describe('provider-day detail — one statement, one grain, one owner', () => {
     expect(d!.provider_cost_usd).toBe('11.00')
   })
 
-  it('keeps one taggable row per (teammate, day, tool)', async () => {
+  it('keeps one taggable row per (teammate, day, tool, surface)', async () => {
     await mkFill({ costUsd: '1.000000' })
     await expect(mkFill({ costUsd: '2.000000' })).rejects.toThrow()
     await expect(mkFill({ tool: COPILOT, costUsd: '3.000000' })).resolves.toBeTruthy()
+    await expect(mkFill({ tool: COPILOT, costUsd: '4.000000' })).rejects.toThrow()
+    await expect(mkFill({ tool: COPILOT, surface: 'code-review', costUsd: '5.000000' })).resolves.toBeTruthy()
   })
 
   it('does not resolve another teammate’s record', async () => {
@@ -398,5 +414,52 @@ describe('provider-day detail — the two totals are different quantities', () =
     expect(d!.provider_cost_usd).toBe('50.00')
     const sum = d!.by_model.reduce((a, m) => a + Number(m.cost_usd), 0)
     expect(sum).toBeCloseTo(50, 2)
+  })
+})
+
+describe('provider-day detail — a Copilot day shows the surface of its row', () => {
+  const dayGrainMoney = (tool: string, usd: string) =>
+    costFact({ source: SRC_GH, provider: 'github', tool, model: null, costType: 'ai-credits', costUsd: usd })
+
+  it('prices each surface row from its own ledger amount, never the day total, and names code review as day-grain', async () => {
+    await ledger('copilot_interactive', '20.00')
+    await ledger('copilot_code_review', '7.00')
+    await dayGrainMoney(COPILOT, '27.000000')
+    await githubModelFact({ model: 'gpt-5', requests: 12 })
+    const cli = await mkFill({ tool: COPILOT, surface: 'interactive', costUsd: '15.000000' })
+    const review = await mkFill({ tool: COPILOT, surface: 'code-review', costUsd: '7.000000' })
+
+    const c = await fetchProviderDayDetail(t.db, teammateId, cli)
+    const r = await fetchProviderDayDetail(t.db, teammateId, review)
+
+    expect(c).toMatchObject({ surface: 'interactive', provider_cost_usd: '20.00', unallocated_cost_usd: '15.00' })
+    expect(c!.by_model.find((m) => m.model === null)!.cost_usd).toBe('20.00')
+    expect(r).toMatchObject({ surface: 'code-review', provider_cost_usd: '7.00', unallocated_cost_usd: '7.00', detail_state: 'observed' })
+    expect(r!.by_model).toEqual([
+      { model: null, cost_usd: '7.00', tokens: null, requests: null, null_model_reason: 'provider-reports-day-grain' },
+    ])
+  })
+
+  it('carries the surfaces an App-mode day used as labels and nothing else, and says nothing for a tool that has no surfaces', async () => {
+    await dayGrainMoney(COPILOT, '9.000000')
+    const app = await mkFill({ tool: COPILOT, costUsd: '9.000000', surfacesUsed: ['interactive', 'code-review'] })
+    const other = await mkFill({ costUsd: '5.000000' })
+
+    const a = await fetchProviderDayDetail(t.db, teammateId, app)
+    const o = await fetchProviderDayDetail(t.db, teammateId, other)
+
+    expect(a).toMatchObject({ surface: 'interactive', surfaces_used: ['interactive', 'code-review'] })
+    expect(o).not.toHaveProperty('surface')
+    expect(o).not.toHaveProperty('surfaces_used')
+  })
+
+  it('names the coding agent row and reads its money from its own lane tool', async () => {
+    await ledger('copilot_coding_agent', '14.00')
+    await dayGrainMoney('copilot-agent', '14.000000')
+    const agent = await mkFill({ tool: 'copilot-agent', surface: 'coding-agent', costUsd: '14.000000' })
+
+    const d = await fetchProviderDayDetail(t.db, teammateId, agent)
+
+    expect(d).toMatchObject({ tool: 'copilot-agent', surface: 'coding-agent', provider_cost_usd: '14.00' })
   })
 })

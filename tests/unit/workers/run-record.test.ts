@@ -141,6 +141,19 @@ describe('buildRunRecord', () => {
     }
   })
 
+  it('shows the pooled billing failure reasons as text next to the HTTP status, and None when nothing failed', () => {
+    const v = buildRunRecord({ readFailureStatuses: '403', failureReasons: '2026-11 save code 22P02' })
+    expect(v.sections).toHaveLength(1)
+    expect(v.sections[0]!.rows.map((r) => r.key).sort()).toEqual(['failureReasons', 'readFailureStatuses'])
+    expect(v.sections[0]!.rows.find((r) => r.key === 'failureReasons')).toMatchObject({
+      label: RUN_FIELD_LABELS.failureReasons!.label,
+      value: '2026-11 save code 22P02',
+      raw: false,
+    })
+    expect(RUN_FIELD_LABELS.failureReasons!.unit).toBe('text')
+    expect(formatRunValue('', RUN_FIELD_LABELS.failureReasons!.unit)).toBe('None')
+  })
+
   it('skips the keys the caller renders itself', () => {
     const v = buildRunRecord({ conditions: { x: 1 }, placed: 1 }, new Set(['conditions']))
     expect(v.complex).toEqual([])

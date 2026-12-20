@@ -65,6 +65,18 @@ beforeEach(() => {
 })
 
 describe('NeedsTaggingPanel — where the money actually is', () => {
+  it('keeps OpenAI credits out of the USD-only small selection and visible when tagging', async () => {
+    const codexDay = { ...day('codex-day', '2026-07-24', '0.00'), tool: 'codex', openai_credits: '12.3456' }
+    const w = mountPanel({ sessions: [], unaccounted: [codexDay] })
+    expect(w.get('[data-testid="undecided-total"]').text()).toBe('12.3456 OpenAI credits')
+    expect(w.get('[data-testid="unaccounted-row-codex-day"]').text()).toContain('12.3456 OpenAI credits')
+    expect(w.find('[data-testid="worklist-select-small"]').exists()).toBe(false)
+    await w.get('[data-testid="select-day-codex-day"]').setValue(true)
+    expect(w.get('[data-testid="worklist-action-bar"]').text()).toContain('12.3456 OpenAI credits')
+    await w.get('[data-testid="worklist-tag-selected"]').trigger('click')
+    expect(w.emitted('tagBulk')?.[0]?.[0]).toMatchObject({ openai_credits: 12.3456, cost_usd: 0 })
+  })
+
   it('subtotals each group separately, so a $0.41 session list cannot outrank $39.53 of days', () => {
     const w = mountPanel()
     expect(w.find('[data-testid="sessions-subtotal"]').text()).toContain('$0.41')

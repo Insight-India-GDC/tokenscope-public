@@ -1,6 +1,7 @@
 import type { BudgetToolKey } from '#shared/schemas/ai-budget'
 import type { ChartDay, ForecastLine } from '#shared/ai-budget/types'
 
+// why(invariant): the stack is the spend the total counts; indicative Codex usage is not in that total, so it is not stacked (its card and table column show it).
 export const TOOL_ORDER: BudgetToolKey[] = ['anthropic', 'github', 'microsoft']
 
 const CUM = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
@@ -100,6 +101,7 @@ export function buildStacked(args: {
       anthropic: lastDay?.anthropic ?? 0,
       github: lastDay?.github ?? 0,
       microsoft: lastDay?.microsoft ?? 0,
+      openai: 0,
     }
     for (const d of fcDays) {
       for (const k of TOOL_ORDER) {

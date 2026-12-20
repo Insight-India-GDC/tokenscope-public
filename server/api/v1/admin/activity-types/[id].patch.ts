@@ -11,6 +11,7 @@ import { pgErrorCode } from '../../../../db/pg-error'
 import { displayText, ACTIVITY_LABEL_MAX } from '#shared/schemas/display-text'
 import { clientAddress } from '../../../../utils/client-address'
 import { AgentPartBody } from '#shared/schemas/agent-cost'
+import { refuseStandardActivityName } from '../../../../utils/standard-activity-clash'
 
 const Body = z
   .object({
@@ -65,6 +66,10 @@ export default defineEventHandler(async (event) => {
     }
 
     await requireActivityScope(event, caller, row.region_id)
+
+    if (body.label !== undefined || body.is_active === true) {
+      await refuseStandardActivityName(tx, row.region_id, body.label ?? row.label)
+    }
 
     const sets: SQL[] = []
     const changed: Record<string, unknown> = {}

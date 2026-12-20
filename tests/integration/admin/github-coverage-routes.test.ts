@@ -1,9 +1,10 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import { spawnSync } from 'node:child_process'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession, type Session } from '../../helpers/auth'
 import * as schema from '../../../drizzle/schema'
+import { resolveServerClock } from '../../../shared/reports/clock'
 import coverageGet from '../../../server/api/v1/admin/reconciliation/github/coverage.get'
 import coverageRecheck from '../../../server/api/v1/admin/reconciliation/github/coverage-recheck.post'
 
@@ -51,14 +52,14 @@ let entId = ''
 
 process.env.NUXT_GITHUB_APP_KEY_COV = 'stub-app-key-mocked-auth-never-parses-it'
 
-function ev(opts: { session: Session; method: 'GET' | 'POST'; query?: Record<string, string>; body?: unknown; origin?: string | null }) {
+function ev(opts: { session: Session; method: 'GET' | 'POST'; query?: Record<string, string>; body?: unknown; origin?: string | null; clockAt?: string }) {
   const path = opts.query ? `/x?${new URLSearchParams(opts.query).toString()}` : '/x'
   const headers: Record<string, string> = { host: 'localhost:3450', 'content-type': 'application/json' }
   if (opts.origin !== null) headers.origin = opts.origin ?? 'http://localhost:3450'
   const e = {
     method: opts.method,
     path,
-    context: { params: {} },
+    context: { params: {}, ...(opts.clockAt ? { serverClock: resolveServerClock(new Date(opts.clockAt)) } : {}) },
     node: {
       req: { method: opts.method, url: path, body: opts.body, socket: { remoteAddress: '127.0.0.1' }, get headers() { return headers } },
       res: {
@@ -270,5 +271,47 @@ describe('POST /admin/reconciliation/github/coverage-recheck', () => {
       SELECT count(*)::text AS "stillOpen" FROM alert_condition
        WHERE kind = 'github-coverage-gap' AND subject_key LIKE ${`github-coverage:${entId}:%`} AND cleared_at IS NULL`
     expect(Number(stillOpen)).toBe(0)
+  })
+})
+
+describe('GET /admin/reconciliation/github/coverage: the repository fill rate', () => {
+  const CLOCK = '2026-12-12T09:00:00Z'
+  const put = (month: string, total: number, named: number) =>
+    t.client`INSERT INTO copilot_repo_naming_month (provider_enterprise_id, month, items_total, items_named)
+             VALUES (${entId}::uuid, ${month}::date, ${total}, ${named})`
+  type Res = { copilot_repository_naming: { month: string; items_total: number; items_named: number; percent: number | null } }
+
+  afterEach(async () => {
+    await t.client`DELETE FROM copilot_repo_naming_month`
+  })
+
+  it('reports the last full UTC month and ignores the month in progress', async () => {
+    await put('2026-11-01', 8, 2)
+    await put('2026-12-01', 10, 10)
+    const res = (await coverageGet(ev({ session: admin(), method: 'GET', clockAt: CLOCK }))) as unknown as Res
+    expect(res.copilot_repository_naming).toEqual({ month: '2026-11-01', items_total: 8, items_named: 2, percent: 25 })
+  })
+
+  it('reports no percentage when last month had no Copilot billing items', async () => {
+    const res = (await coverageGet(ev({ session: admin(), method: 'GET', clockAt: CLOCK, query: { enterpriseId: entId } }))) as unknown as Res
+    expect(res.copilot_repository_naming).toEqual({ month: '2026-11-01', items_total: 0, items_named: 0, percent: null })
+  })
+
+  it('sums every enterprise without an enterpriseId, and one enterprise with it', async () => {
+    const [other] = await t.db
+      .insert(schema.providerEnterprise)
+      .values({ provider: 'github', externalId: 'cov-ent-2', displayName: 'Two', reconciliationMode: 'reconciled' })
+      .returning()
+    await put('2026-11-01', 4, 4)
+    await t.client`INSERT INTO copilot_repo_naming_month (provider_enterprise_id, month, items_total, items_named)
+                   VALUES (${other!.id}::uuid, '2026-11-01', 4, 0)`
+    const all = (await coverageGet(ev({ session: admin(), method: 'GET', clockAt: CLOCK }))) as unknown as Res
+    expect(all.copilot_repository_naming.percent).toBe(50)
+    const one = (await coverageGet(ev({ session: admin(), method: 'GET', clockAt: CLOCK, query: { enterpriseId: entId } }))) as unknown as Res
+    expect(one.copilot_repository_naming.percent).toBe(100)
+  })
+
+  it('RBAC: a developer gets no figure', async () => {
+    await expect(coverageGet(ev({ session: dev(), method: 'GET', clockAt: CLOCK }))).rejects.toMatchObject({ statusCode: 403 })
   })
 })

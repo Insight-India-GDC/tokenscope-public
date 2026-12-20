@@ -20,12 +20,11 @@ import {
 import { buildMeHeadline, buildMeLensDisclosure } from '../../../utils/me-lens'
 import { myClaudeQuotaSpendIfPreview } from '../../../usage/me-tool-spend'
 import {
-  fetchDailySeries,
   fetchInsightCellsFromWindow,
-  fetchModelSeries,
   fetchProjectAllocations,
   fetchWindowTotals,
 } from '../../../usage/consumption'
+import { chartWindow, meChart, meModelMix } from '../../../usage/me-usage-spend'
 import { runRate } from '../../../usage/projections'
 import { fetchCatalog, fetchRateLines, fetchSignalCells } from '../../../usage/insights'
 import { providerStatesForWindow } from '../../../reports/settling'
@@ -37,7 +36,6 @@ import { sessionEconomics } from '../../../usage/session-economics'
 import { copilotEngagement } from '../../../usage/copilot-engagement'
 import {
   completeProjectSpend,
-  completeTeammateModelMix,
   pageTotalsFreshness,
   projectTotalsBasis,
   projectTotalsFreshness,
@@ -57,6 +55,7 @@ import {
 } from '../../../usage/me-usage-window'
 import { requestClock } from '../../../utils/request-clock'
 import { ackAndTrialRows, composeInsights, insightWindow as insightWindowFor } from '../../../usage/my-insights'
+import { GOV_FINOPS_NAMED_PEOPLE } from '../../../utils/governance-settings'
 import { resolveClosedWindowGates, resolveRollupCoverage } from '../../../usage/rollup-gate'
 import { withLiveCopy } from '../../../usage/me-live-copy'
 import { timePhase } from '../../../observability/request-timing'
@@ -107,31 +106,36 @@ export default defineEventHandler(async (event) => {
     // why(invariant): the insights read the 28 days before the request's own now, not SQL now(), so one clock windows the whole page.
     const insightWindow = insightWindowFor(clock)
     const rollupCoverageP = resolveRollupCoverage(tx, nowIso, teammateId)
-    const gateWindows = [{ startIso: monthStartIso(now), endIso: nowIso }, spendWindow]
+    // why(invariant): the chart reads its own rolling window, so it takes its own gate, and the settled days it shows come from the rollup like every other leg.
+    const gateWindows = [{ startIso: monthStartIso(now), endIso: nowIso }, spendWindow, chartWindow(clock, window)]
     const gatesP = (async () =>
       // why(perf): the gated readers below share one copy of the person's live rows instead of each re-reading them through the view (issue 814)
       withLiveCopy(
         tx,
         teammateId,
-        await resolveClosedWindowGates(tx, await rollupCoverageP, gateWindows, nowIso, teammateId, ['mtd', 'page']),
+        await resolveClosedWindowGates(tx, await rollupCoverageP, gateWindows, nowIso, teammateId, ['mtd', 'page', 'chart']),
         gateWindows,
       ))()
     const mtdGateP = (async () => (await gatesP)[0] ?? null)()
     const rollupGateP = (async () => (await gatesP)[1] ?? null)()
+    const chartGateP = (async () => (await gatesP)[2] ?? null)()
 
-    const usageP = timePhase('u-usage', () => getMyUsage(tx, teammateId, now, mtdGateP))
+    const usageP = timePhase('u-usage', () => getMyUsage(tx, teammateId, now, mtdGateP, spendWindow))
 
     const wave1P = timePhase('u-wave1', () => Promise.all([
-      fetchDailySeries(tx, 'teammate', teammateId, window),
-      fetchModelSeries(tx, 'teammate', teammateId, window),
+      timePhase('u-chart', async () => meChart(tx, teammateId, await chartGateP, clock, window)),
+      // why(provider): the token-type pivot and the indicative share are facts about telemetry rows alone, which the spend layer holds no counterpart for; no money total on the page reads from here.
       fetchWindowTotals(tx, 'teammate', teammateId, window),
       fetchInsightCellsFromWindow(tx, teammateId, insightWindow),
       fetchSignalCells(tx, teammateId, insightWindow),
       fetchCatalog(tx),
-      fetchRateLines(tx),
+      fetchRateLines(tx, { teammateId }),
       ackAndTrialRows(tx, teammateId, clock),
-      tx.execute<{ minutes: string | null }>(sql`
-        SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MAX(refresh_at))) / 60)::text AS minutes
+      // why(perf): the FinOps switch rides the freshness read, so telling the person who can see their insights costs no extra statement.
+      tx.execute<{ minutes: string | null; finops_named: boolean | null }>(sql`
+        SELECT FLOOR(EXTRACT(EPOCH FROM (now() - MAX(refresh_at))) / 60)::text AS minutes,
+               (SELECT gs.value_numeric = 1 FROM governance_setting gs
+                 WHERE gs.key = ${GOV_FINOPS_NAMED_PEOPLE} AND gs.scope_type = 'platform') AS finops_named
         FROM attribution_aggregate
         WHERE scope_type = 'teammate' AND scope_id = ${teammateId}::uuid
       `),
@@ -142,10 +146,10 @@ export default defineEventHandler(async (event) => {
 
     const residencyP = timePhase('u-residency', () => contextWindowResidency(tx, teammateId, { from: resolved.from, to: dayTo }))
     const econP = timePhase('u-econ', async () => sessionEconomics(tx, teammateId, spendWindow, await rollupGateP))
-    const copilotP = timePhase('u-copilot', () => copilotEngagement(tx, teammateId, spendWindow))
+    const copilotP = timePhase('u-copilot', async () => copilotEngagement(tx, teammateId, spendWindow, await rollupGateP))
     const currentDailyP = timePhase('u-daily', async () => teammateWindowDaily(tx, teammateId, spendWindow, await rollupGateP))
     const windowProjectsP = timePhase('u-projects', async () => teammateWindowProjects(tx, teammateId, spendWindow, await rollupGateP))
-    const modelMixP = timePhase('u-models', async () => completeTeammateModelMix(tx, teammateId, spendWindow, await rollupGateP))
+    const modelMixP = timePhase('u-models', async () => meModelMix(tx, teammateId, spendWindow, await rollupGateP, clock))
     const claudeWinP = timePhase('u-claude', async () => teammateClaudeWindow(
       tx,
       teammateId,
@@ -162,7 +166,8 @@ export default defineEventHandler(async (event) => {
     const projectsP = (async () => {
       const [windowProjects, totalsBasis] = await Promise.all([windowProjectsP, totalsBasisP])
       const projectIds = windowProjects.filter((p) => !p.assignedOnly).map((p) => p.projectId)
-      const allocationsP = fetchProjectAllocations(tx, projectIds)
+      // why(invariant): the budget is the chosen period's, its UTC months added up, so a past month reads that month's budget.
+      const allocationsP = fetchProjectAllocations(tx, projectIds, { startIso: resolved.startIso, endIso: resolved.endIso })
       const [allocations, projectTotals, totalsFresh, budgetedByDay] = await Promise.all([
         allocationsP,
         timePhase('u-project-totals', async () => completeProjectSpend(tx, spendWindow, {
@@ -211,6 +216,7 @@ export default defineEventHandler(async (event) => {
       const prevAllocations = await fetchProjectAllocations(
         tx,
         prevProjects.filter((p) => !p.assignedOnly).map((p) => p.projectId),
+        prevWindow,
       )
       const prevBudgetedUsd = prevProjects
         .filter((p) => (prevAllocations.get(p.projectId) ?? 0) > 0)
@@ -246,7 +252,7 @@ export default defineEventHandler(async (event) => {
 
     const lensP = (async () => {
       const [usage, wave1, mtdGate] = await Promise.all([usageP, wave1P, mtdGateP])
-      const providerTruthMtd = wave1[9]
+      const providerTruthMtd = wave1[8]
       const totalAttributedUsd = (
         Number(usage.total_cost_usd) + Number(usage.unallocated.total_cost_usd)
       ).toFixed(2)
@@ -280,7 +286,7 @@ export default defineEventHandler(async (event) => {
 
     const [
       usage,
-      [series, seriesByModel, totals, insightCells, signalCells, catalog, rateLines, acks, aggFresh, providerTruthMtd, providerFeedMinutes, coverage],
+      [chart, totals, insightCells, signalCells, catalog, rateLines, acks, aggFresh, providerTruthMtd, providerFeedMinutes, coverage],
       [mtdGate, rollupGate],
       currentDaily,
       residency,
@@ -358,6 +364,7 @@ export default defineEventHandler(async (event) => {
     const { insights, trials } = await composeInsights(tx, teammateId, clock, {
       cells: insightCells, signals: signalCells, catalog, lines: rateLines, rows: acks, window: insightWindow,
     })
+    const finopsSeesInsights = [...aggFresh][0]?.finops_named === true
 
     const aggMinutesRaw = [...aggFresh][0]?.minutes
     const aggregateMinutes = aggMinutesRaw == null ? null : Number(aggMinutesRaw)
@@ -365,8 +372,14 @@ export default defineEventHandler(async (event) => {
       .filter((m): m is number => m != null)
     const worstMinutes = freshnessLegs.length ? Math.max(...freshnessLegs) : null
 
+    const toolSessions = econ.byTool
+    const claudeSessions = toolSessions.filter((t) => t.tool.startsWith('claude')).reduce((a, t) => a + t.sessions, 0)
+    const codexRow = toolSessions.find((t) => t.tool === 'codex')
+    const codexLeg = codexRow ? { sessions: codexRow.sessions, active_days: codexRow.activeDays } : null
 
     return {
+      ...(usage.codex ? { codex: usage.codex } : {}),
+      ...(usage.codex_provider ? { codex_provider: usage.codex_provider } : {}),
       headline,
       disclosure,
       month: {
@@ -378,27 +391,28 @@ export default defineEventHandler(async (event) => {
         run_rate: runRate(Number(usage.total_cost_usd), now),
       },
       window_days: window,
-      series,
-      series_by_model: seriesByModel,
+      series: chart.series,
+      series_by_model: chart.seriesByModel,
       mix: {
-        by_model: totals.by_model,
+        by_model: chart.byModel,
         by_token_type: totals.by_token_type,
         buckets: usage.buckets,
         tagged_spend: usage.tagged_spend,
         unallocated: usage.unallocated,
       },
       fidelity: {
-        window_cost_usd: totals.cost_usd.toFixed(2),
+        window_cost_usd: chart.windowUsd,
         advisory_cost_usd: totals.advisory_cost_usd.toFixed(2),
       },
       insights,
       trials,
+      finops_sees_insights: finopsSeesInsights,
       freshness_minutes_ago: usage.freshness_minutes_ago,
       aggregate_refreshed_minutes_ago: aggregateMinutes,
       hero_tiles: { window: heroWindow, tiles: heroTiles },
       context_residency: residency,
-      session_economics: econ,
-      model_mix: { rows: modelMix.rows, total_usd: modelMix.totalUsd.toFixed(2) },
+      session_economics: { sessions: econ.sessions, medianUsd: econ.medianUsd, p90Usd: econ.p90Usd, topShare: econ.topShare, arm: econ.arm },
+      model_mix: modelMix,
       where_it_went: {
         total_usd: currentDaily.totalUsd.toFixed(2),
         untagged_usd: untaggedUsd.toFixed(2),
@@ -441,9 +455,9 @@ export default defineEventHandler(async (event) => {
       },
       engagement: {
         claude:
-          econ.sessions > 0 || claudeWin.surfaces.length > 0 || (claudeWin.webSearches ?? 0) > 0 || claudeWin.webSearchesNote !== null
+          claudeSessions > 0 || claudeWin.surfaces.length > 0 || (claudeWin.webSearches ?? 0) > 0 || claudeWin.webSearchesNote !== null
             ? {
-                sessions: econ.sessions,
+                sessions: claudeSessions,
                 active_days: claudeWin.activeDays,
                 web_searches: claudeWin.webSearches,
                 web_searches_note: claudeWin.webSearchesNote,
@@ -451,6 +465,7 @@ export default defineEventHandler(async (event) => {
               }
             : null,
         copilot,
+        ...(codexLeg ? { codex: codexLeg } : {}),
       },
       provider_truth: {
         month: usage.month_to_date,

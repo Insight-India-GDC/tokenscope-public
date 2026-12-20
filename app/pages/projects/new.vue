@@ -261,7 +261,7 @@ async function submit() {
           <div class="text-sm font-bold text-carbon mb-3">Baseline budget and period</div>
           <div class="grid grid-cols-3 gap-4">
             <label class="text-xs">
-              <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">Budget (USD)</span>
+              <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">Budget a month (USD)</span>
               <input
                 v-model="budgetUsd"
                 type="text"

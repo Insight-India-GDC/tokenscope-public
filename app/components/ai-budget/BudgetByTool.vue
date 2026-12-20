@@ -5,8 +5,9 @@ import EstimatedBadge from '../m365/EstimatedBadge.vue'
 import BudgetStatusChip from './BudgetStatusChip.vue'
 import { fmtUsd, fmtUtcDay } from '../../composables/useFormat'
 import { formatCredits } from '../m365/types'
-import type { AiBudgetTools, ClaudePanel, GithubPanel, MicrosoftPanel } from '#shared/ai-budget/types'
-import { monthName, noForecastText, TOOL_COLOUR } from './view-state'
+import UiBadge from '../ui/Badge.vue'
+import type { AiBudgetTools, ClaudePanel, CodexPanel, GithubPanel, MicrosoftPanel } from '#shared/ai-budget/types'
+import { codexUsdText, monthName, noBillCell, noForecastText, TOOL_COLOUR } from './view-state'
 
 const props = defineProps<{ data: AiBudgetTools }>()
 
@@ -15,6 +16,7 @@ const SHAPE_NOTE = {
   metered: 'Metered: you pay for what each person uses',
   'seats-plus-credits': 'Seats plus credits: a fixed base, then use on top',
   'prepaid-then-payg': 'Prepaid credits first, then pay as you go',
+  'indicative-usage': 'No bill: attributed usage at TokenScope rates',
 } as const
 const RUNOUT_NOTE: Record<string, string> = {
   'not-current-month': 'The run-out date is only worked out for the current month.',
@@ -28,6 +30,11 @@ const bar = (spent: number, budget: number | null) =>
 const claude = (p: unknown) => p as ClaudePanel
 const github = (p: unknown) => p as GithubPanel
 const microsoft = (p: unknown) => p as MicrosoftPanel
+const codex = (p: unknown) => p as CodexPanel
+const spentText = (p: AiBudgetTools['panels'][number]) =>
+  p.shape === 'indicative-usage' ? codexUsdText(p.codex.indicative_usd, p.codex.unpriced_months.length > 0) : p.no_bill ? noBillCell(p.not_chargeable_note) : usd(p.spent_year_usd)
+const monthSpentText = (p: AiBudgetTools['panels'][number], month: string, spent: number | null) =>
+  p.shape === 'indicative-usage' ? codexUsdText(spent, p.codex.unpriced_months.includes(month)) : spent === null ? noBillCell(p.not_chargeable_note) : usd(spent)
 const hasMicrosoft = computed(() => props.data.panels.some((p) => p.tool === 'microsoft'))
 const directionText = computed(() => {
   const f = props.data.footer
@@ -54,6 +61,7 @@ const directionText = computed(() => {
             <span class="inline-block w-3 h-3 rounded-full" :style="{ background: TOOL_COLOUR[p.tool] }" aria-hidden="true" />
             {{ p.label }}
             <EstimatedBadge v-if="p.tool === 'microsoft'" />
+            <UiBadge v-else-if="p.tool === 'openai'" kind="rag-amber" data-testid="ai-budget-indicative-badge">indicative</UiBadge>
           </h3>
           <BudgetStatusChip :status="p.status" :over-by-usd="p.over_by_usd" />
         </div>
@@ -61,11 +69,12 @@ const directionText = computed(() => {
 
         <dl class="grid grid-cols-3 gap-2 text-sm mb-1">
           <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Budget</dt><dd class="font-bold tabular-nums">{{ usd(p.budget_year_usd) }}</dd></div>
-          <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="p.no_bill ? 'ai-budget-panel-no-bill' : undefined">{{ p.no_bill ? 'No bill yet' : usd(p.spent_year_usd) }}</dd></div>
+          <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Spent</dt><dd class="font-bold tabular-nums" :data-testid="p.no_bill ? 'ai-budget-panel-no-bill' : `ai-budget-panel-spent-${p.tool}`">{{ spentText(p) }}</dd></div>
           <div><dt class="text-[11px] uppercase tracking-[1px] text-carbon-2">Forecast</dt><dd class="font-bold tabular-nums">{{ usd(p.forecast_year_usd) }}</dd></div>
         </dl>
-        <p v-if="p.forecast.status === 'none'" class="text-[12px] text-carbon-2" data-testid="ai-budget-panel-no-forecast">
-          {{ noForecastText(p.forecast.reason, p.forecast.settled_day_count) }}
+        <p v-if="p.shape === 'indicative-usage'" class="text-[12px] text-carbon-2" data-testid="ai-budget-codex-note">{{ codex(p).codex.note }}</p>
+        <p v-else-if="p.forecast.status === 'none'" class="text-[12px] text-carbon-2" data-testid="ai-budget-panel-no-forecast">
+          {{ noForecastText(p.forecast.reason, p.forecast.settled_day_count, p.not_chargeable_note) }}
         </p>
         <p v-else class="text-[12px] text-carbon-2">{{ p.forecast.basis_current }} {{ p.forecast.basis_later }}</p>
         <p v-for="n in p.forecast.incomplete" :key="n" class="text-[12px] text-brand-heart" data-testid="ai-budget-panel-incomplete">{{ n }}</p>
@@ -73,9 +82,9 @@ const directionText = computed(() => {
         <div class="mt-3">
           <div class="flex justify-between text-sm font-semibold">
             <span>{{ monthName(p.month.month) }}</span>
-            <span class="tabular-nums">{{ p.month.spent_usd === null ? 'No bill yet' : usd(p.month.spent_usd) }}<template v-if="p.month.budget_usd !== null"> of {{ usd(p.month.budget_usd) }}</template></span>
+            <span class="tabular-nums" :data-testid="`ai-budget-panel-month-${p.tool}`">{{ monthSpentText(p, p.month.month, p.month.spent_usd) }}<template v-if="p.month.budget_usd !== null"> of {{ usd(p.month.budget_usd) }}</template></span>
           </div>
-          <div class="h-2.5 bg-calm-2 rounded-full overflow-hidden my-1" role="progressbar" aria-valuemin="0" :aria-valuemax="p.month.budget_usd ?? 0" :aria-valuenow="p.month.spent_usd ?? 0" :aria-valuetext="p.month.spent_usd === null ? 'No bill yet' : `${usd(p.month.spent_usd)}${p.month.budget_usd !== null ? ' of ' + usd(p.month.budget_usd) : ''}`">
+          <div class="h-2.5 bg-calm-2 rounded-full overflow-hidden my-1" role="progressbar" aria-valuemin="0" :aria-valuemax="p.month.budget_usd ?? 0" :aria-valuenow="p.month.spent_usd ?? 0" :aria-valuetext="`${monthSpentText(p, p.month.month, p.month.spent_usd)}${p.month.spent_usd !== null && p.month.budget_usd !== null ? ' of ' + usd(p.month.budget_usd) : ''}`">
             <div class="h-full" :style="{ width: bar(p.month.spent_usd ?? 0, p.month.budget_usd), background: TOOL_COLOUR[p.tool] }" />
           </div>
           <div class="text-[12px] text-carbon-2">{{ p.month.days_left }} days left in the month</div>
@@ -89,7 +98,7 @@ const directionText = computed(() => {
             <tbody>
               <tr v-for="m in p.chart" :key="m.month" class="border-t border-calm-2">
                 <th scope="row" class="py-1 text-left font-medium">{{ monthName(m.month) }}</th>
-                <td class="py-1 text-right">{{ m.spent_usd === null ? 'No bill yet' : usd(m.spent_usd) }}</td>
+                <td class="py-1 text-right">{{ monthSpentText(p, m.month, m.spent_usd) }}</td>
                 <td class="py-1 text-right">{{ usd(m.budget_usd) }}</td>
               </tr>
             </tbody>
@@ -133,6 +142,8 @@ const directionText = computed(() => {
           </div>
           <p v-else class="mt-3 text-[12px] text-carbon-2" data-testid="ai-budget-unused-list-admins">The names of the unused seats are shown to admins.</p>
         </template>
+
+        <template v-else-if="p.shape === 'indicative-usage'" />
 
         <template v-else>
           <div class="mt-3 text-sm space-y-2" data-testid="ai-budget-microsoft-pool">
@@ -181,6 +192,7 @@ const directionText = computed(() => {
         Spent {{ usd(data.footer.spent_usd) }}<template v-if="hasMicrosoft"> (Microsoft 365 Copilot is an estimate)</template>
         · forecast {{ data.footer.forecast_usd === null ? 'not available yet' : usd(data.footer.forecast_usd) }}
         <template v-if="data.footer.left_out?.length"> · leaves out {{ data.footer.left_out.join(', ') }}: no bill received yet</template>
+        <template v-for="n in data.footer.not_chargeable ?? []" :key="n.tool"> · leaves out {{ n.label }}: {{ n.note }}</template>
         <BudgetStatusChip v-if="data.footer.over_by_usd !== null" status="over" :over-by-usd="data.footer.over_by_usd" />
       </p>
     </UiCard>

@@ -145,7 +145,7 @@ function makeDrill(over: Partial<CostCentreDrill> = {}): CostCentreDrill {
     burnUsd: 143.83,
     chargeUsd: 96.4,
     copilotChargebackPartialMonth: false,
-    vendor: { claudeUsd: 143.83, copilotUsd: 0, otherUsd: 0 },
+    vendor: { claudeUsd: 143.83, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
     allocationUsd: 500,
     axis: 'project',
     headlineUsd: 190,
@@ -262,7 +262,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: emptyOverSoftCap,
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
@@ -276,7 +276,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: emptyOverSoftCap,
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
@@ -304,7 +304,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: emptyOverSoftCap,
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
@@ -330,7 +330,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: { ...emptyOverSoftCap, rosterCount: 0 },
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
@@ -347,7 +347,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
     const drill = makeDrill({
       burnUsd: 0,
       chargeUsd: 96.4,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: emptyOverSoftCap,
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },
@@ -358,7 +358,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   })
 
   it('NOT empty when the burn is $0 but the roster is over the cap — the case the card exists for', () => {
-    const drill = makeDrill({ burnUsd: 0, vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 }, rows: [] })
+    const drill = makeDrill({ burnUsd: 0, vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 }, rows: [] })
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
     expect(drillSeen(w)).toEqual({ skeleton: false, error: false, empty: false, data: true })
     expect(w.find('[data-testid="cc-over-soft-cap"]').exists()).toBe(true)
@@ -368,7 +368,7 @@ describe('ScopeCostCentreView — the drill four exclusive states', () => {
   it('is NOT empty when the BUDGET axis carries money the burn axis structurally cannot', () => {
     const drill = makeDrill({
       burnUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       people: { rows: [], headlineUsd: 0, denominatorLabel: 'cost-centre burn' },
     })
     const w = mount(ScopeCostCentreView, { global, props: { ...baseProps, report: makeReport(), drill, isDrill: true, pending: false } })
@@ -619,7 +619,7 @@ describe('ScopeCostCentreView: the people breakdown (Count everyone)', () => {
     makeDrill({
       burnUsd: 0,
       chargeUsd: 0,
-      vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+      vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
       rows: [],
       overSoftCap: emptyOverSoftCap,
       budgets: { rows: [], headlineUsd: 0, denominatorLabel: "this cost centre's projects" },

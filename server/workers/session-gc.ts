@@ -3,6 +3,7 @@ import { sql } from 'drizzle-orm'
 import type * as schema from '../../drizzle/schema'
 import { recordAuditEvent } from '../db/audit'
 import { REFRESH_TOKEN_TTL_MS, reapAbandonedOAuthClients } from '../auth/oauth'
+import { STRETCH_UNPLACED_TTL_DAYS } from '../../shared/work/stretch'
 
 const DEFAULT_TTL_MS = REFRESH_TOKEN_TTL_MS
 export const CLOSE_CHUNK = 500
@@ -19,6 +20,7 @@ export interface SessionGcResult {
   oauthTokensDeleted: number
   oauthClientsDeleted: number
   abandonedClientsDeleted: number
+  workStretchesDeleted: number
 }
 
 export function idleDevicePredicate(now: Date) {
@@ -28,6 +30,30 @@ export function idleDevicePredicate(now: Date) {
     ts_actual_end IS NULL
     AND COALESCE(last_bearer_at, ts_start) < ${lastSignCutoff}::timestamptz
     AND (ts_expected_end IS NULL OR ts_expected_end < ${nowIso}::timestamptz)`
+}
+
+const STRETCH_GC_CHUNK = 1000
+
+// why(perf): a stretch that placed nothing is dropped in chunks, one statement each, so a large backlog cannot hold one long transaction.
+async function dropUnplacedStretches(db: PostgresJsDatabase<typeof schema>, nowIso: string): Promise<number> {
+  let total = 0
+  const deadline = Date.now() + CLOSE_BUDGET_MS
+  for (;;) {
+    const gone = await db.execute<{ id: string }>(sql`
+      DELETE FROM work_stretch
+       WHERE id IN (
+               SELECT ws.id FROM work_stretch ws
+                WHERE ws.created_at < ${nowIso}::timestamptz - (${STRETCH_UNPLACED_TTL_DAYS} * INTERVAL '1 day')
+                  AND NOT EXISTS (
+                        SELECT 1 FROM attribution_record ar
+                         WHERE ar.claude_session_id = ws.claude_session_id AND ar.teammate_id = ws.teammate_id)
+                LIMIT ${STRETCH_GC_CHUNK}
+             )
+      RETURNING id::text AS id
+    `)
+    total += gone.length
+    if (gone.length < STRETCH_GC_CHUNK || Date.now() > deadline) return total
+  }
 }
 
 export async function runSessionGc(
@@ -98,7 +124,9 @@ export async function runSessionGc(
        AND NOT EXISTS (SELECT 1 FROM oauth_auth_code ac WHERE ac.client_id = c.client_id)
     RETURNING client_id::text AS client_id
   `)
+  const deadStretches = await dropUnplacedStretches(db, nowIso)
   if (
+    deadStretches ||
     deadCodes.length ||
     deadHandoffs.length ||
     deadTokens.length ||
@@ -117,6 +145,7 @@ export async function runSessionGc(
         oauthTokensDeleted: deadTokens.length,
         oauthClientsDeleted: deadClients.length,
         abandonedClientsDeleted: abandonedClients.length,
+        workStretchesDeleted: deadStretches,
         sweptAt: now.toISOString(),
       },
     })
@@ -130,5 +159,6 @@ export async function runSessionGc(
     oauthTokensDeleted: deadTokens.length,
     oauthClientsDeleted: deadClients.length,
     abandonedClientsDeleted: abandonedClients.length,
+    workStretchesDeleted: deadStretches,
   }
 }

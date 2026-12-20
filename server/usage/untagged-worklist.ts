@@ -6,13 +6,16 @@ import { breakdownFields, fetchBreakdownCells, groupCells } from './breakdowns'
 import { conversationKeyExpr } from '../db/conversation-key'
 import { resolveSessionHistoryGate, untaggedHistoryRowsSql } from './session-rows'
 import { frozenRemainderSql, unplacedMoneyShareSql } from './ladder'
-import { WORKLIST_LIST_LIMIT, type WorklistResponse } from '#shared/schemas/worklist'
+import { WORKLIST_LIST_LIMIT, type WorklistRepoGroup, type WorklistResponse } from '#shared/schemas/worklist'
+import { detectionOrgOn, detectionSwitchForTeammate } from '../work/settings'
 import { ownDeviceNames } from '../utils/device-names'
 import { previewSwitches } from '../db/preview-features'
 import { M365_TOOL, m365RowVisibleSql, hasAmountSql } from '../m365/people'
 import { m365SessionCostSql, m365SessionUsableSql } from '../m365/sessions'
 import { m365UnpricedMonthSql } from './m365-lane'
 import { m365IncompleteNote } from '../../shared/usage/microsoft-surface'
+import { COPILOT_AGENT_TOOL, COPILOT_CLI_TOOL } from '../../shared/usage/github-surface'
+import type { CopilotSurface } from '../../shared/usage/copilot-surface'
 
 interface Row extends Record<string, unknown> {
   session_id: string
@@ -32,6 +35,9 @@ interface UnaccountedRow extends Record<string, unknown> {
   cost_usd: string
   tokens: string
   unpriced_month: string | null
+  openai_credits: string | null
+  surface: CopilotSurface
+  surfaces_used: CopilotSurface[] | null
 }
 
 interface M365SessionRow extends Record<string, unknown> {
@@ -92,7 +98,10 @@ function unaccountedQuery(teammateId: string, opts: { dismissed: boolean }): SQL
     SELECT uu.id::text AS id, uu.day::text AS day, uu.tool,
            (uu.cost_usd * un.share)::text AS cost_usd,
            floor(uu.tokens * un.share)::bigint::text AS tokens,
-           ${m365UnpricedMonthSql(sql`uu.day`, sql`uu.credits`)} AS unpriced_month
+           uu.surface, uu.surfaces_used,
+           CASE WHEN uu.tool = 'm365-copilot'
+                THEN ${m365UnpricedMonthSql(sql`uu.day`, sql`uu.credits`)} END AS unpriced_month,
+           CASE WHEN uu.tool = 'codex' THEN (uu.credits * un.share)::text END AS openai_credits
     FROM unaccounted_usage uu
     CROSS JOIN LATERAL (
       SELECT ${unplacedMoneyShareSql(sql`uu.teammate_id`, sql`uu.tool`, sql`uu.day`, sql`uu.project_basis`)} AS share
@@ -164,8 +173,19 @@ const toUnaccounted = (u: UnaccountedRow) => ({
   tool: u.tool,
   cost_usd: Number(u.cost_usd).toFixed(4),
   tokens: Number(u.tokens),
+  ...(u.openai_credits == null ? {} : { openai_credits: u.openai_credits }),
   ...incompleteOf(u),
+  ...surfaceOf(u),
 })
+
+// why(provider): only a Copilot day names a surface; every other tool is one row and says nothing, so its wire shape does not change.
+export function surfaceOf(
+  u: Pick<UnaccountedRow, 'tool' | 'surface' | 'surfaces_used'>,
+): { surface?: CopilotSurface; surfaces_used?: CopilotSurface[] } {
+  if (u.tool !== COPILOT_CLI_TOOL && u.tool !== COPILOT_AGENT_TOOL) return {}
+  // why(provider): a non-null surfaces_used (even empty) marks an App-mode day, so it travels on the wire and readers never price it per surface.
+  return { surface: u.surface, ...(u.surfaces_used ? { surfaces_used: u.surfaces_used } : {}) }
+}
 
 function incompleteOf(r: { unpriced_month: string | null }): { dollars_incomplete?: string } {
   const note = m365IncompleteNote(r.unpriced_month ? [r.unpriced_month] : [])
@@ -174,9 +194,67 @@ function incompleteOf(r: { unpriced_month: string | null }): { dollars_incomplet
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
+interface RepoGroupRow extends Record<string, unknown> {
+  session_id: string
+  repo_fingerprint: string
+  project_id: string | null
+  project_code: string | null
+  project_name: string | null
+}
+
+// why(rbac): the person's own waiting sessions only (the ids come from their own worklist and the reports are joined to their own instances); a group carries a fingerprint and a count, never a repository name, and the bound project's name only to the person whose work waits on it.
+async function loadRepoGroups(
+  tx: Tx,
+  teammateId: string,
+  sessionIds: readonly string[],
+  nowIso: string,
+): Promise<WorklistRepoGroup[]> {
+  if (sessionIds.length === 0) return []
+  // why(perf): the switch and the groups are read in one wave (one statement), and the groups are dropped while the switch is off.
+  const switchP = detectionSwitchForTeammate(tx, teammateId)
+  switchP.catch(() => {})
+  // bounded-by: LIST_LIMIT (the waiting conversations of one list)
+  const inList = sql.join(sessionIds.map((k) => sql`${k}`), sql`, `)
+  const rowsP = tx.execute<RepoGroupRow>(sql`
+    SELECT m.session_id, m.repo_fingerprint,
+           b.project_id::text AS project_id, b.code AS project_code, b.display_name AS project_name
+      FROM (
+        SELECT DISTINCT ON (r.claude_session_id) r.claude_session_id AS session_id, r.repo_fingerprint
+          FROM session_instance_report r
+          JOIN instance_attestation ia ON ia.instance_id = r.instance_id AND ia.teammate_id = ${teammateId}::uuid
+         WHERE r.claude_session_id IN (${inList}) AND r.repo_fingerprint IS NOT NULL
+         ORDER BY r.claude_session_id, r.reported_at DESC
+      ) m
+      LEFT JOIN LATERAL (
+        SELECT p.id AS project_id, p.code, p.display_name
+          FROM repo_project_map rp JOIN project p ON p.id = rp.project_id
+         WHERE rp.repo_fingerprint = m.repo_fingerprint AND rp.effective_to IS NULL
+         LIMIT 1
+      ) b ON TRUE
+     ORDER BY m.repo_fingerprint, m.session_id
+  `)
+  rowsP.catch(() => {})
+  const { switchValue, onFromSeconds } = await switchP
+  const rows = await rowsP
+  if (!detectionOrgOn(switchValue, onFromSeconds, new Date(nowIso))) return []
+  const groups = new Map<string, WorklistRepoGroup>()
+  for (const r of rows) {
+    const g = groups.get(r.repo_fingerprint) ?? {
+      repo_fingerprint: r.repo_fingerprint,
+      sessions: 0,
+      session_ids: [],
+      suggested_project: r.project_id ? { id: r.project_id, code: r.project_code!, name: r.project_name! } : null,
+    }
+    g.sessions += 1
+    g.session_ids.push(r.session_id)
+    groups.set(r.repo_fingerprint, g)
+  }
+  return [...groups.values()].sort((a, b) => b.sessions - a.sessions || a.repo_fingerprint.localeCompare(b.repo_fingerprint))
+}
+
 // why(invariant): one reader for Home's worklist and the assistant tools, so both list exactly the same undecided items; every read filters on the caller's own teammate_id.
 export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: string): Promise<WorklistResponse> {
-  const { rows, cellsByConv, unaccounted, dismissedRows, dismissedUnaccounted, names, spans, m365 } = await (async () => {
+  const { rows, cellsByConv, unaccounted, dismissedRows, dismissedUnaccounted, names, spans, m365, repoGroups } = await (async () => {
     const tx = batchedReads(rtx)
     const switchesP = previewSwitches(tx)
     const historyRowsP = (async () => {
@@ -211,7 +289,7 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
     const keys = [...new Set([...[...convRows], ...[...dismissedConvRows]].map((r) => r.session_id))]
     // bounded-by: LIST_LIMIT (two conversation lists, each capped by it)
     const inList = sql.join(keys.map((k) => sql`${k}`), sql`, `)
-    const [{ m365On, active: m365Rows, dismissed: m365Dismissed }, cells, names, spanRows] = await Promise.all([
+    const [{ m365On, active: m365Rows, dismissed: m365Dismissed }, cells, names, spanRows, repoGroups] = await Promise.all([
       m365P,
       timePhase('ut-cells', () =>
         fetchBreakdownCells(
@@ -242,6 +320,7 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
             ]
           : [],
       ),
+      timePhase('ut-repo-groups', () => loadRepoGroups(tx as never, teammateId, [...convRows].map((r) => r.session_id), nowIso)),
     ])
     const spans = new Map([...spanRows].map((r) => [r.k, { first: r.first, last: r.last }]))
     return {
@@ -253,6 +332,7 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
       dismissedRows: dismissedConvRows,
       dismissedUnaccounted: dismissedUnaccountedRows,
       m365: m365On ? { active: [...m365Rows], dismissed: [...m365Dismissed] } : null,
+      repoGroups,
     }
   })()
 
@@ -262,6 +342,7 @@ export async function loadUntaggedWorklist(rtx: Tx, teammateId: string, nowIso: 
       ...breakdownFields(cellsByConv.get(r.session_id) ?? []),
     })),
     unaccounted: [...unaccounted].map(toUnaccounted),
+    ...(repoGroups.length > 0 ? { repo_groups: repoGroups } : {}),
     ...(m365 ? { m365_sessions: m365.active.map(toM365Session) } : {}),
     dismissed: {
       sessions: [...dismissedRows].map((r) => toSession(r, names, spans)),

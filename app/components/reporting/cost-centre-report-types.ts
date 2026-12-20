@@ -45,7 +45,7 @@ export interface CostCentreDrill {
   burnUsd: number
   chargeUsd: number
   copilotChargebackPartialMonth: boolean
-  vendor: { claudeUsd: number; copilotUsd: number; otherUsd: number }
+  vendor: { claudeUsd: number; copilotUsd: number; codexUsd: number; otherUsd: number }
   allocationUsd: number
   overSoftCap: OverSoftCap
   axis: string
@@ -63,7 +63,7 @@ export interface CostCentreDrill {
     momDeltaPct: number | null
     chargeMomDeltaPct: number | null
   }
-  copilot: { pending: boolean; partialMonthUnavailable?: boolean }
+  copilot: { pending: boolean; noChargeableOrg?: string | null; partialMonthUnavailable?: boolean; chargeableUsd?: number | null }
   forecast: Forecast | null
   dailyMetrics?: DailyMetric[]
   chargeDaily?: ChargeDailyPoint[]

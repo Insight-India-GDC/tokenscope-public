@@ -35,10 +35,14 @@ export function deriveRunWarnings(result: unknown): string[] {
     warnings.push(
       `${num('copilotSeatOrgsUnavailable')} Copilot license org(s) could not be read — roster UNKNOWN (App not installed / pull failed); the seat prune was skipped`,
     )
-  if (num('enterprisesErrored') > 0)
+  if (num('enterprisesErrored') > 0) {
+    const reasons = typeof r.failureReasons === 'string' ? r.failureReasons : ''
+    const statuses = typeof r.readFailureStatuses === 'string' ? r.readFailureStatuses : ''
+    const cause = reasons ? ` (${reasons})` : statuses ? ` (failed reads include HTTP ${statuses})` : ''
     warnings.push(
-      `${num('enterprisesErrored')} pooled billing read failure(s) — pooled chargeback under-books until re-run`,
+      `${num('enterprisesErrored')} credential, read or save failure(s): pooled chargeback may be stale or under-booked until re-run${cause}`,
     )
+  }
   if (num('enterprisesSkippedNoCredential') > 0)
     warnings.push(
       `${num('enterprisesSkippedNoCredential')} enterprise(s) skipped with no wired credential — pooled bill not read`,

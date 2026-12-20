@@ -5,17 +5,13 @@ import { eq } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { runAggregateRollup } from '../../../server/workers/aggregate-rollup'
-import {
-  completeProjectModelMix,
-  completeProjectModelSeries,
-  completeProjectModelSeriesPair,
-  type SpendWindow,
-} from '../../../server/usage/complete-spend'
+import type { SpendWindow } from '../../../server/usage/complete-spend'
 import { fetchModelSeries, fetchWindowTotals } from '../../../server/usage/consumption'
 import {
   modelBucketKind,
   UNATTRIBUTED_MODEL_LABEL,
 } from '../../../shared/reports/model-attribution'
+import { projectModelMix, projectModelSeries, projectModelSeriesPair } from '../helpers/project-spend'
 
 let t: TestDb
 let regionId: string
@@ -165,7 +161,7 @@ afterAll(async () => {
 
 describe('project model mix reads the §A lane, windowed and reason-typed (D7 + W3 D27.4)', () => {
   it('a tagged fill day’s child models appear in mix.by_model with their measured dollars', async () => {
-    const mix = await completeProjectModelMix(t.db, projectA, WIN)
+    const mix = await projectModelMix(t.db, projectA, WIN)
     expect(mix).toEqual([
       { key: 'claude-fable-5', label: 'claude-fable-5', cost_usd: '6.00', tokens: 4000, gap_reason: null },
       { key: 'claude-haiku-4-5', label: 'claude-haiku-4-5', cost_usd: '5.00', tokens: 2500, gap_reason: null },
@@ -175,6 +171,7 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
         cost_usd: '2.50',
         tokens: 0,
         gap_reason: 'awaiting-provider-detail',
+        note: expect.stringContaining('No per-model provider facts have landed'),
       },
       {
         key: '__null_model:unmodelled-provider-cost',
@@ -182,12 +179,13 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
         cost_usd: '1.00',
         tokens: 500,
         gap_reason: 'unmodelled-provider-cost',
+        note: expect.stringContaining('Provider cost reported without a model'),
       },
     ])
   })
 
   it('every remainder is a __-sentinel row the classifier keeps OUT of the ranking (fix 3)', async () => {
-    const mix = await completeProjectModelMix(t.db, projectA, WIN)
+    const mix = await projectModelMix(t.db, projectA, WIN)
     for (const row of mix) {
       if (row.gap_reason != null) {
         expect(row.key.startsWith('__')).toBe(true)
@@ -203,7 +201,7 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
   })
 
   it('series_by_model carries the fill day’s models on the fill day, remainders reason-labelled per day', async () => {
-    const series = await completeProjectModelSeries(t.db, projectA, WIN)
+    const series = await projectModelSeries(t.db, projectA, WIN)
     const rows = (day: string) => series.filter((r) => r.day === day)
     expect(rows(FILL_DAY)).toEqual(
       expect.arrayContaining([
@@ -220,14 +218,14 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
   })
 
   it('arm 3 never reaches a project mix (project_id NULL by construction)', async () => {
-    const mix = await completeProjectModelMix(t.db, projectA, WIN)
+    const mix = await projectModelMix(t.db, projectA, WIN)
     const total = mix.reduce((a, m) => a + Number(m.cost_usd), 0)
     expect(total).toBeCloseTo(14.5, 6)
     expect(mix.some((m) => m.cost_usd === '7.77')).toBe(false)
   })
 
   it('an OTel-only project is unchanged: the lane read’s named rows equal the old aggregate read', async () => {
-    const laneMix = await completeProjectModelMix(t.db, projectB, WIN)
+    const laneMix = await projectModelMix(t.db, projectB, WIN)
     const aggMix = (await fetchWindowTotals(t.db, 'project', projectB, 30)).by_model
     expect(laneMix.map((m) => ({ model: m.label, tokens: m.tokens, cost_usd: m.cost_usd }))).toEqual(
       aggMix,
@@ -239,7 +237,7 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
 
     const bySeriesKey = (a: { day: string; model: string }, b: { day: string; model: string }) =>
       a.day.localeCompare(b.day) || a.model.localeCompare(b.model)
-    const laneSeries = [...(await completeProjectModelSeries(t.db, projectB, WIN))].sort(bySeriesKey)
+    const laneSeries = [...(await projectModelSeries(t.db, projectB, WIN))].sort(bySeriesKey)
     const aggSeries = [...(await fetchModelSeries(t.db, 'project', projectB, 30))].sort(bySeriesKey)
     expect(laneSeries).toEqual(aggSeries)
   })
@@ -249,7 +247,7 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
       startIso: new Date(ANCHOR.getTime() - 30 * 86_400_000).toISOString(),
       endIso: `${FILL_DAY}T00:00:00.000Z`,
     }
-    const mix = await completeProjectModelMix(t.db, projectA, upToYesterday)
+    const mix = await projectModelMix(t.db, projectA, upToYesterday)
     expect(mix).toEqual([
       {
         key: '__null_model:awaiting-provider-detail',
@@ -257,9 +255,10 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
         cost_usd: '2.50',
         tokens: 0,
         gap_reason: 'awaiting-provider-detail',
+        note: expect.stringContaining('No per-model provider facts have landed'),
       },
     ])
-    const series = await completeProjectModelSeries(t.db, projectA, upToYesterday)
+    const series = await projectModelSeries(t.db, projectA, upToYesterday)
     expect(series.every((r) => r.day < FILL_DAY)).toBe(true)
   })
 
@@ -268,15 +267,15 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
     const next = `${dayOf(new Date(ANCHOR.getTime() + 86_400_000))}T00:00:00.000Z`
     const a: SpendWindow = { startIso: fillMidnight, endIso: next }
     const b: SpendWindow = { startIso: `${dayOf(new Date(ANCHOR.getTime() - 30 * 86_400_000))}T00:00:00.000Z`, endIso: fillMidnight }
-    const [pa, pb] = await completeProjectModelSeriesPair(t.db, projectA, a, b)
-    expect(pa).toEqual(await completeProjectModelSeries(t.db, projectA, a))
-    expect(pb).toEqual(await completeProjectModelSeries(t.db, projectA, b))
+    const [pa, pb] = await projectModelSeriesPair(t.db, projectA, a, b)
+    expect(pa).toEqual(await projectModelSeries(t.db, projectA, a))
+    expect(pb).toEqual(await projectModelSeries(t.db, projectA, b))
     expect(pa.some((r) => r.day === FILL_DAY)).toBe(true)
     expect(pb.some((r) => r.day === FILL_DAY)).toBe(false)
     expect(pb.some((r) => r.day === FILL_DAY_2)).toBe(true)
     expect(pa.some((r) => r.day === FILL_DAY_2)).toBe(false)
-    const [pw] = await completeProjectModelSeriesPair(t.db, projectA, WIN, a)
-    expect(pw).toEqual(await completeProjectModelSeries(t.db, projectA, WIN))
+    const [pw] = await projectModelSeriesPair(t.db, projectA, WIN, a)
+    expect(pw).toEqual(await projectModelSeries(t.db, projectA, WIN))
   })
 
   it('untagging the fill days removes their models from the mix; re-tagging restores them', async () => {
@@ -289,18 +288,18 @@ describe('project model mix reads the §A lane, windowed and reason-typed (D7 + 
       .set({ projectId: null })
       .where(eq(schema.unaccountedUsage.id, fillParent2Id))
 
-    const untagged = await completeProjectModelMix(t.db, projectA, WIN)
+    const untagged = await projectModelMix(t.db, projectA, WIN)
     expect(untagged).toEqual([
       { key: 'claude-fable-5', label: 'claude-fable-5', cost_usd: '2.00', tokens: 2000, gap_reason: null },
     ])
-    const untaggedSeries = await completeProjectModelSeries(t.db, projectA, WIN)
+    const untaggedSeries = await projectModelSeries(t.db, projectA, WIN)
     expect(untaggedSeries.every((r) => r.model === 'claude-fable-5')).toBe(true)
 
     await t.db
       .update(schema.unaccountedUsage)
       .set({ projectId: projectA })
       .where(eq(schema.unaccountedUsage.id, fillParentId))
-    const retagged = await completeProjectModelMix(t.db, projectA, WIN)
+    const retagged = await projectModelMix(t.db, projectA, WIN)
     expect(retagged.map((m) => m.key)).toEqual([
       'claude-fable-5',
       'claude-haiku-4-5',

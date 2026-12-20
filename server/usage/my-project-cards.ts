@@ -123,7 +123,7 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
   const untaggedUsd = unallocated ? Number(unallocated.unallocated.untagged_cost_usd) : null
 
   const lastMonthBudgets = isLast
-    ? await fetchProjectAllocations(tx, projectIds, new Date(Date.parse(monthWindow.endIso) - 1).toISOString())
+    ? await fetchProjectAllocations(tx, projectIds, monthWindow)
     : null
 
   const aggFresh = await aggregateSetFreshness(
@@ -154,7 +154,7 @@ export async function loadMyProjectCards(tx: Tx, args: { teammateId: string; clo
       const fillingDays = (agents?.stillFillingDays ?? []).filter((d) => d >= firstDay && d <= agentThrough)
       const incomplete = combinedIncompleteNote(m365IncompleteNote(spend?.m365?.unpricedMonths), agents?.incomplete ?? [])
       const [allocation, velocity] = await Promise.all([
-        lastMonthBudgets ? Promise.resolve(lastMonthBudgets.get(m.id) ?? 0) : fetchProjectAllocation(tx, m.id),
+        lastMonthBudgets ? Promise.resolve(lastMonthBudgets.get(m.id) ?? 0) : fetchProjectAllocation(tx, m.id, monthWindow),
         fetchProjectVelocity(tx, m.id, thresholdFor(m.region_id), clock.settledThrough),
       ])
       return {

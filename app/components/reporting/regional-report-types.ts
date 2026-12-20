@@ -43,6 +43,7 @@ export interface RegionalReport {
   copilot: {
     mode: 'pool-utilisation' | 'chargeback'
     pending: boolean
+    noChargeableOrg?: string | null
     chargeableUsd: number | null
     partialMonthUnavailable?: boolean
   }
@@ -62,7 +63,7 @@ export interface RegionalReport {
     isDefault: boolean
   }[]
   chargebackByCostCentre: { key: string; label: string; value: number }[]
-  vendorSplit: { claudeUsd: number; copilotUsd: number; otherUsd: number } | null
+  vendorSplit: { claudeUsd: number; copilotUsd: number; codexUsd: number; otherUsd: number } | null
   exceptions: {
     teammateId: string
     name: string
@@ -96,7 +97,7 @@ export interface RegionalTrendResp {
   region: { id: string; code: string; displayName: string } | null
   window: { from: string; to: string }
   windowDays: number
-  series: { day: string; key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'other'; value: number }[]
+  series: { day: string; key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'codex' | 'other'; value: number }[]
   chargeSeries: ChargeDailyPoint[]
   chargeLanes: ChargeLanePoint[]
   usageWeeklyLanes: UsageSurfaceWeeklyCell[]

@@ -158,7 +158,7 @@ function periodWords(t: TopupRow): string | null {
     >
       <div class="grid grid-cols-3 gap-3">
         <label class="text-xs">
-          <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">Amount (USD)</span>
+          <span class="block text-carbon-3 font-bold uppercase tracking-[1px] mb-1">Amount a month (USD)</span>
           <input
             v-model="form.budget_usd"
             type="text"

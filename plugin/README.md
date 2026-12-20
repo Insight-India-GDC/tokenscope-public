@@ -59,6 +59,10 @@ The model is **connect once, then tag each repo**:
   connected?".
 - `/tokenscope:statusline [on|off]` — toggle the status line (see below).
 - `/tokenscope:backfill` — re-emit recent local usage that may have been dropped.
+- `/tokenscope:reclassify` — review the last 7 days of your sessions on all your devices and fix their activity and budget in groups, with one approval per group (`list_recent_sessions`, `reclassify_sessions`). A group that moves spend between budgets opens one form; a client without forms moves nothing.
+- `/tokenscope:import` — import this device's usage from before it was set up
+  (the 31 days before setup), once per device; see
+  `scripts/import.mjs` below.
 
 The MCP prompts (`tokenscope-setup`, `project`, `tag`, `usage`) surface in Claude
 Code's slash menu tagged **(MCP)** — e.g. `/plugin:tokenscope:tokenscope:tokenscope-setup`.
@@ -305,7 +309,10 @@ then run the setup prompt:
    returns a short-TTL handoff code + a ready-to-run `redeem_command` that invokes
    the bundled **`claude-redeem.mjs`** helper (Copilot's analogue is `copilot-redeem.mjs`).
    The agent runs that command, which redeems the handoff **locally** (process→server,
-   never through the chat) for the durable emit credential and writes it into the
+   never through the chat; on a shared host, where other local users can read the
+   helper's command line in `ps`, pipe the code to the helper with
+   `--handoff-code-stdin` instead of `--handoff-code`; the claude, copilot and
+   codex helpers all take it) for the durable emit credential and writes it into the
    **global** `~/.claude/settings.json` (atomic temp+rename; mode 0600 on POSIX,
    the profile's own ACL on Windows), merging in:
    - `otelHeadersHelper` — the command that runs the headers helper for the OS:
@@ -398,17 +405,90 @@ A session's **activity** says what the work was (research, development,
 testing, ...). Set it from inside the session:
 
 ```
-/tokenscope:activity research     # tag this session
+/tokenscope:activity research                 # from now on: research
+/tokenscope:activity development a sibling project#1566   # an activity on a work item
 /tokenscope:activity              # list the suggestions and pick one
-/tokenscope:activity clear        # remove this session's own tag
+/tokenscope:activity clear        # remove this session's own activity
 ```
 
-The command tags the session it runs in: no session id to find or paste. The
-last choice wins, and it re-tags the usage the session has already recorded.
-`clear` removes the session's own tag: usage already recorded keeps no
-activity, and new usage gets the folder default, if the folder has one.
-In Copilot CLI the `activity` skill does the same for the session that last
-sent usage from the folder.
+The command acts on the session it runs in: no session id to find or paste.
+With an activity (and optionally a **work item** such as `a sibling project#1566` or
+`PROJ-42`) it starts a **work stretch** from now on, through the MCP tool
+`set_work` with source `person`. Usage before this moment is not changed; a
+stretch you set beats every automatic source. `clear` removes the session's own
+activity (the one `tag_session` sets, used for usage outside any stretch): usage
+already recorded keeps no activity, and new usage gets the folder default, if the
+folder has one. In Copilot CLI the `activity` skill does the same for the session
+that last sent usage from the folder.
+
+### What the work is: four sources
+
+Each stretch records who said it, and the more explicit source wins: person,
+then orchestrator, then assistant, then detection.
+
+- **Person**: `/tokenscope:activity` (above) and the web Tag dialog. Always on.
+- **Orchestrator**: any tool you run can set a stretch. Always on. Either call
+  the MCP tool `set_work`, or run the command line the plugin ships:
+
+  ```bash
+  node "<plugin dir>/scripts/set-work.mjs" --session <session id> --activity Development \
+    --work-item a sibling project#1566 [--use-case "bug fix"] [--from <ISO time>] [--delivered] \
+    [--source orchestrator|person] [--tool claude-code|copilot-cli]
+  ```
+
+  It calls `POST /api/v1/instances/<id>/work` with this device's credential and
+  prints the JSON answer. Exit code 0: applied; 2: not applied (the JSON names
+  `reason`: `overruled`, `source-off` or `opted-out`); 1: error (not set up,
+  TokenScope unreachable, or the activity or use case is not one of your
+  region's). `--from` starts the stretch up to 24 hours back (7 days with `--source person`); `--delivered`
+  marks the work item delivered. DutyDesk sets its stretches this way.
+
+  A budget can pick an **activity preset** (Admin, Projects, Edit), a short list shared by
+  everyone on it. On a session assigned to that budget `set_work` accepts the preset's tags in
+  addition to the region's list; `list_activity_types` with the `session_id` returns them. The
+  Software delivery preset is Design, Development, Bug Fix, Review, Testing, Release,
+  Operations, Coordination and Rework. An orchestrator moves a session through them like this:
+  work starts on an issue: **Design**, **Bug Fix** or **Development**, by the issue's label or
+  title; the pull request's first review: **Rework**, until it merges; acceptance and staging
+  checks: **Testing**; merge and deploy: **Release**; triage: **Coordination**; infrastructure:
+  **Operations**. Each is one `set_work` call with source `orchestrator` and the issue as the
+  work item.
+- **Assistant** (opt in): the chat's model is asked to call `set_work` when the
+  work changes.
+- **Detection** (opt in): the plugin reads the session's own git state and tool
+  calls and sets stretches by fixed rules, with **no model** and no cost in
+  tokens. It reads the branch name, commit subjects, file paths, PR labels and
+  command names only: never prompts, code or file contents.
+
+An admin turns the assistant and detection sources on for the organisation in
+Admin > Settings; both are off by default. Each person can turn either off for
+their own sessions: `/tokenscope:status` shows both and takes
+`--detection off|on` and `--assistant off|on`. With detection off, the
+`PostToolUse` hook exits at once without reading anything.
+
+**The detection rules are one table**, `scripts/work-rules.mjs`, which an
+installer can read and change (it is the only place that names a command, a
+branch pattern or a label). In short:
+
+| Sees | Sets |
+|---|---|
+| Branch `feat/1566-x`, `fix/1570-y`, `1566-z` (or an open PR's head branch) | work item `<repo>#1566`, where repo is the lowercase name of the `origin` remote (else the folder) |
+| `gh pr review`, `gh pr diff` | Review |
+| `npm test`, `npx vitest`, `pytest`, `go test`, `cargo test`, `jest`, `playwright test`, `dotnet test`, `mvn test`, `gradle test` | Testing, use case "running tests" |
+| `gh workflow run deploy...`, `gh release create`, `npm publish`, `helm upgrade`, `terraform apply`, `az deployment`, `kubectl apply` | Release |
+| A new commit after a Review stretch, or after a failed test run or `gh pr checks` | Rework ("fixing review findings" or "fixing CI") |
+| Anything else on a work item | Development |
+
+The use case comes from the first match of: the commit subject's prefix (`feat:`
+new feature, `fix:` bug fix, `refactor:`, `chore(deps):` dependency update,
+`docs:`, `test:` writing tests), the branch prefix (`feat/`, `fix/`, `deps/`,
+`docs/`), the files the commit touched (only tests, only docs, only `infra/` or
+CI config), the PR's labels. A stretch is sent only when the activity, work item
+or use case changes. Claude Code reads these from `PostToolUse` and
+`PostToolUseFailure` hooks; Copilot CLI's usage extension reads the same facts
+from the session's `tool.execution_start` and `tool.execution_complete` events
+(it still registers no hooks or tools). Detection never blocks a tool call and
+never prints; if TokenScope is unreachable it retries a minute later.
 
 **A default for a folder.** To tag every new session started in a folder, add
 it to that folder's `.claude/settings.local.json` (the personal file Claude
@@ -430,6 +510,33 @@ Code keeps out of git; never the shared `.claude/settings.json` or
 The status line shows the project and activity after its health label, for
 example `TokenScope ✓ landed · HBR-2041 · Research #c3f1a2e0`, and
 `/tokenscope:status` says where each came from.
+
+## Import earlier usage (`scripts/import.mjs`)
+
+Usage from before a device was set up never reaches TokenScope on its own, and
+`/tokenscope:backfill` covers only the last day or two (Azure Monitor replaces an
+event time older than two days). `scripts/import.mjs` sends the earlier history
+straight to TokenScope instead: the transcripts under `~/.claude/projects` for
+the 31 UTC days before the device's setup, all projects.
+
+```bash
+# as each user on a headless host (the user's own credential and transcripts)
+runuser -u flightdeck -- node <plugin>/scripts/import.mjs --dry-run
+runuser -u flightdeck -- node <plugin>/scripts/import.mjs
+```
+
+- `--dry-run` reads the window from the server and prints, per folder and per
+  budget, the sessions, tokens and a list-price estimate. It sends no usage.
+  The server prices the import itself; its reply is the figure that counts.
+- Each folder's `.tokenscope` names the budget, read now as live emission reads
+  it. A deleted folder, an unbound folder, or a budget the person is not a member
+  of leaves the usage unallocated. Only the project's hash is sent, never a path.
+- One import per device. A second run says so and exits 2; a run that stopped
+  part way can be run again, and nothing already stored is counted twice.
+- Exit codes: 0 done (or nothing to import), 1 failed (one line on stderr says
+  why), 2 already imported. `--json` prints the summary as JSON.
+- Imported sessions show a "backfilled" mark on My usage and in the session
+  detail panel.
 
 ## Zero-touch tagging (SessionStart hook)
 
@@ -473,9 +580,9 @@ The plugin a deployment serves has the literal URL written in instead: the Claud
 app's `/mcp` Connect cannot expand the template and refuses to sign in.
 
 Over MCP the server exposes read tools (`list_my_projects`, `list_activity_types`,
-`my_usage`, `resolve_repo_project`, `list_untagged`), write tools that need the
-tagging permission (`tag_session`, `accept_suggestions`, `request_budget`), and
-**prompts** (`tokenscope-setup`, `tag`, `project`, `usage`) that orchestrate them.
+`my_usage`, `resolve_repo_project`, `list_untagged`, `list_recent_sessions`), write tools that need the
+tagging permission (`tag_session`, `accept_suggestions`, `reclassify_sessions`, `request_budget`), and
+**prompts** (`tokenscope-setup`, `tag`, `project`, `usage`, `reclassify`) that orchestrate them.
 The `tag` prompt with no session id lists everything waiting for a project, grouped
 by the project TokenScope suggests (the same suggestions as Home), and accepts them
 in one go once you say yes. `request_budget` asks a project's manager for more

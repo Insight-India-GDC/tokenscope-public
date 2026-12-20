@@ -2,6 +2,9 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { SpendWindow } from './complete-spend'
+import { COPILOT_SURFACES, COPILOT_SURFACE_LABELS, type CopilotSurface } from '../../shared/usage/copilot-surface'
+import type { RollupGate } from './rollup-gate'
+import { spendBySurface, spendSurfacesNamed, toCents, UNSPLIT_KEY } from './spend'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -18,7 +21,12 @@ export interface CopilotEngagement {
   harnesses: Array<{ harness: string; sharePct: number }> | null
   ideActivityExcluded: boolean
   models: Array<{ model: string; sharePct: number }> | null
+  surfaces: CopilotSurfaces | null
 }
+
+export type CopilotSurfaces =
+  | { mode: 'money'; items: Array<{ surface: CopilotSurface | typeof UNSPLIT_KEY; label: string; usd: string }> }
+  | { mode: 'labels'; items: Array<{ surface: CopilotSurface; label: string }> }
 
 interface RawEnvelope {
   record?: unknown
@@ -78,6 +86,7 @@ export async function copilotEngagement(
   tx: Tx,
   teammateId: string,
   window: SpendWindow,
+  gate: RollupGate | null = null,
 ): Promise<CopilotEngagement | null> {
   const rows = await tx.execute<{ raw: unknown }>(sql`
     SELECT DISTINCT ON (r.provider, r.enterprise_ref, r.period_date, r.category, r.scope, r.teammate_id)
@@ -172,5 +181,30 @@ export async function copilotEngagement(
       ? null
       : (sharesOf(harnessWeights)?.map((s) => ({ harness: s.key, sharePct: s.sharePct })) ?? null),
     ideActivityExcluded,
+    surfaces: await copilotSurfaces(tx, teammateId, window, gate),
+  }
+}
+
+// why(provider): the money per surface is the lane's own (spendBySurface), so this card and the project page add up alike; a person-day GitHub prices only as a whole comes back as its own "not split" amount. Where nothing splits, the surfaces GitHub named for App-mode days still show as labels with no money.
+export async function copilotSurfaces(
+  tx: Tx,
+  teammateId: string,
+  window: SpendWindow,
+  gate: RollupGate | null = null,
+): Promise<CopilotSurfaces | null> {
+  const split = await spendBySurface(tx, { scope: { teammateId, gate }, window })
+  const cut = toCents(split.rows, (r) => r.key)
+  if (cut.length > 1) {
+    return {
+      mode: 'money',
+      items: cut.map((r) => ({ surface: r.key as CopilotSurface | typeof UNSPLIT_KEY, label: r.label, usd: (r.cents / 100).toFixed(2) })),
+    }
+  }
+  const used = await spendSurfacesNamed(tx, teammateId, window)
+  if (used.size === 0) return null
+  for (const r of split.rows) if (r.key !== UNSPLIT_KEY) used.add(r.key as CopilotSurface)
+  return {
+    mode: 'labels',
+    items: COPILOT_SURFACES.filter((s) => used.has(s)).map((s) => ({ surface: s, label: COPILOT_SURFACE_LABELS[s] })),
   }
 }

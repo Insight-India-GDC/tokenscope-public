@@ -478,6 +478,36 @@ describe('computeGithubEnterpriseHealth — App-mode verdict ladder', () => {
   })
 })
 
+describe('computeGithubEnterpriseHealth — the billing report probe', () => {
+  const base: HealthProbeClient = {
+    listSamlIdentities: async () => [{ login: 'alice' }],
+    getUserDailyCredits: async () => [{ login: 'alice' }],
+  }
+
+  it('billing-refused — usage reads work and GitHub refuses the billing report', async () => {
+    const h = await computeGithubEnterpriseHealth(fakeDb, APP_ENT, appOpts({ ...base, getEnterpriseBillingUsage: async () => { throw upstream(403) } }, ['alice']))
+    expect(h).toMatchObject({ verdict: 'billing-refused', color: 'amber' })
+    expect(h.stages.billing).toEqual({ ok: false, reason: 'auth-failed' })
+  })
+
+  it('an empty usage day does not hide a refused billing report', async () => {
+    const h = await computeGithubEnterpriseHealth(fakeDb, APP_ENT, appOpts({ ...base, getUserDailyCredits: async () => [], getEnterpriseBillingUsage: async () => { throw upstream(403) } }, ['alice']))
+    expect(h.verdict).toBe('billing-refused')
+  })
+
+  it('healthy when the billing report reads', async () => {
+    const h = await computeGithubEnterpriseHealth(fakeDb, APP_ENT, appOpts({ ...base, getEnterpriseBillingUsage: async () => ({}) }, ['alice']))
+    expect(h.verdict).toBe('healthy')
+    expect(h.stages.billing).toEqual({ ok: true })
+  })
+
+  it('a passing GitHub error on the billing report reads as transient, never healthy', async () => {
+    const h = await computeGithubEnterpriseHealth(fakeDb, APP_ENT, appOpts({ ...base, getEnterpriseBillingUsage: async () => { throw upstream(500) } }, ['alice']))
+    expect(h).toMatchObject({ verdict: 'upstream-transient', color: 'amber' })
+    expect(h.stages.billing).toEqual({ ok: false, reason: 'upstream-error' })
+  })
+})
+
 describe('computeGithubEnterpriseHealth — probe-error (M3: infra must not impersonate verdicts)', () => {
   it('a DB failure in the credential resolver → probe-error, NOT no-credential', async () => {
     const opts: ComputeGithubHealthOpts = {

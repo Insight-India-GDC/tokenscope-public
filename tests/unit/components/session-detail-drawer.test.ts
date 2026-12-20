@@ -163,6 +163,26 @@ describe('SessionDetailDrawer', () => {
     expect(wrapper.find('[data-testid="session-detail-lanes-note"]').exists()).toBe(false)
   })
 
+  it('a credit-billed session with no credits reads the capability copy in place of $0.00', async () => {
+    const note = 'GitHub bills credits per request and prices the person-day, so a session that carried no credits is priced at the day, not on its own.'
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ ...CREDIT_DETAIL, cost_usd: '0.00', cost_note: note }))
+    const wrapper = mount(SessionDetailDrawer, { props: { sessionId: 'conv-copilot-1' }, global })
+    await flushPromises()
+    const summary = wrapper.find('[data-testid="session-detail-summary"]')
+    expect(summary.find('[data-testid="session-detail-cost-day"]').text()).toBe('priced at the day')
+    expect(summary.text()).not.toContain('$0.00')
+    expect(wrapper.find('[data-testid="session-detail-cost-note"]').text()).toBe(note)
+  })
+
+  it('a session with credits keeps its dollar cost and shows no note', async () => {
+    vi.stubGlobal('$fetch', vi.fn().mockResolvedValue({ ...CREDIT_DETAIL, cost_note: null }))
+    const wrapper = mount(SessionDetailDrawer, { props: { sessionId: 'conv-copilot-1' }, global })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="session-detail-summary"]').text()).toContain('$53.54')
+    expect(wrapper.find('[data-testid="session-detail-cost-note"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="session-detail-cost-day"]').exists()).toBe(false)
+  })
+
   it('a Claude Code session priced from the rate card shows lane money and never the credits line', async () => {
     const rateCard: SessionDetail = {
       ...DETAIL,

@@ -167,24 +167,35 @@ describe('project outlook budget changes', () => {
     expect(o.chart.budget_changes?.map((c) => [c.day, c.kind, c.amount_usd, c.budget_after_usd])).toEqual([['2026-08-10', 'edit', '1000.00', '1000.00']])
   })
 
-  it('draws the level a month had when it did not change and the budget was raised later', async () => {
+  it('draws a past month flat at the budget it now counts when the budget was raised in place later', async () => {
     const id = await mkProject('BC-PAST')
     await editBaseline(id, 1000, 1400, '2026-08-04T09:00:00Z', APPROVER)
     const o = await outlook('BC-PAST', '?month=2026-07')
-    expect(o.chart.budget_start_usd).toBe(1000)
+    expect(o.chart.budget_usd).toBe(1400)
+    expect(o.chart.budget_start_usd).toBeUndefined()
     expect(o.chart.budget_changes).toBeUndefined()
   })
 
-  it('draws the replayed steps when the budget has expired', async () => {
+  it('draws the month flat at its whole-month budget when the budget and its top-up end mid-month', async () => {
     const range = '[2026-01-01T00:00:00Z,2026-08-09T00:00:00Z)'
     const id = await mkProject('BC-GONE', { effective: range })
     await topUp(id, 500, '2026-08-06T09:00:00Z', APPROVER, undefined, range)
     const o = await outlook('BC-GONE')
-    expect(o.chart.budget_usd).toBeNull()
-    expect(o.chart.budget_start_usd).toBe(1000)
-    expect(o.chart.budget_changes?.map((c) => [c.day, c.kind, c.budget_after_usd])).toEqual([
-      ['2026-08-06', 'top-up', '1500.00'],
-      ['2026-08-09', 'ended', '0.00'],
+    expect(o.chart.budget_usd).toBe(1500)
+    expect(o.chart.budget_start_usd).toBeUndefined()
+    expect(o.chart.budget_changes).toBeUndefined()
+  })
+
+  it('reads the history over whole months, so a frame starting 16 Jun counts a top-up that ended 10 Jun and draws the running line', async () => {
+    const id = await mkProject('BC-JUNE', { effective: '[2026-06-01T00:00:00Z,2026-08-01T00:00:00Z)', createdAt: '2026-06-01T08:00:00Z' })
+    await t.client`UPDATE project SET created_at = '2026-06-16T08:00:00Z', end_date = '2026-08-01T00:00:00Z' WHERE id = ${id}::uuid`
+    await topUp(id, 500, '2026-06-02T09:00:00Z', APPROVER, undefined, '[2026-06-01T00:00:00Z,2026-06-10T00:00:00Z)')
+    const o = await outlook('BC-JUNE')
+    expect(o.frame).toMatchObject({ from: '2026-06-16', to: '2026-07-31' })
+    expect(o.chart.budget_usd).toBe(2500)
+    expect(o.chart.budget_running).toEqual([
+      { x: 0, usd: 1500 },
+      { x: 15, usd: 2500 },
     ])
   })
 })

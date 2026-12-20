@@ -234,7 +234,7 @@ const labelClass = 'block text-carbon-3 font-bold uppercase tracking-[1px] mb-1'
         <div class="text-sm font-bold text-carbon mb-3">Budget</div>
         <div class="grid grid-cols-3 gap-4">
           <label class="text-xs">
-            <span :class="labelClass">Budget (USD)</span>
+            <span :class="labelClass">Budget a month (USD)</span>
             <input v-model="budgetUsd" type="text" inputmode="decimal" placeholder="1000.00" :class="inputClass" class="font-mono" data-testid="project-request-budget">
           </label>
           <label class="text-xs">

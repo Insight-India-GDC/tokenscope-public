@@ -1,10 +1,11 @@
 import { z } from 'zod'
 import { CountsTowards } from '../usage/counts-towards'
+import { COPILOT_SURFACES } from '../usage/copilot-surface'
 
 export const PROVIDER_DAY_TOKEN_LANES = ['input', 'output', 'cache-read', 'cache-write'] as const
 export type ProviderDayTokenLane = (typeof PROVIDER_DAY_TOKEN_LANES)[number]
 
-// why(provider): Copilot reports credits at day grain with no model-level money, so those rows carry no model.
+// why(provider): a Copilot day TokenScope read only from the metrics report holds credits at day grain, so those rows carry no model; a day read from GitHub billing carries per-model money.
 export const PROVIDER_DAY_NULL_MODEL_REASONS = [
   'provider-reports-day-grain',
   'provider-carried-no-model',
@@ -37,11 +38,16 @@ export const ProviderDayDetail = z.object({
   project_id: z.string().nullable(),
   project_code: z.string().nullable(),
   project_display_name: z.string().nullable(),
+  project_basis: z.string().nullable().optional(),
   activity: z.string().nullable(),
   dismissed: z.boolean(),
 
   unallocated_cost_usd: z.string(),
+  unallocated_credits: z.string().optional(),
   unallocated_tokens: z.number(),
+
+  surface: z.enum(COPILOT_SURFACES).optional(),
+  surfaces_used: z.array(z.enum(COPILOT_SURFACES)).optional(),
 
   provider_cost_usd: z.string().nullable(),
   tokens: z.number(),

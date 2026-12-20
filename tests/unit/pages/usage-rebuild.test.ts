@@ -245,6 +245,7 @@ const STUBS = {
   UiToolPill: true,
   UsageModelBadge: true,
   Icon: true,
+  MyAiCards: true,
 }
 
 const FORMAT_MOCKS = {
@@ -257,7 +258,7 @@ const FORMAT_MOCKS = {
   clientMeta: (tool: string) => ({ name: tool === 'claude-ai' ? 'Claude Chat' : 'Claude Code', icon: 'x' }),
 }
 
-async function mountPage(data = fixture()) {
+async function mountPage(data = fixture(), aiBody: Record<string, unknown> | null = null) {
   for (const [k, v] of Object.entries(FORMAT_MOCKS)) vi.stubGlobal(k, v)
   vi.stubGlobal('useSession', () => ({
     session: ref({ teammateId: 't1', displayName: 'Priya' }),
@@ -271,7 +272,11 @@ async function mountPage(data = fixture()) {
     to: ref<string | null>(null),
   }))
   stubServerClock()
-  vi.stubGlobal('useLazyFetch', () => ({ data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }))
+  vi.stubGlobal('useLazyFetch', (url: string) => {
+    if (aiBody && url === '/api/v1/me/capabilities') return { data: ref({ features: ['ai-budget'] }), error: ref(null), status: ref('success'), refresh: async () => {} }
+    if (aiBody && url === '/api/v1/me/ai-budget') return { data: ref(aiBody), error: ref(null), status: ref('success'), refresh: async () => {} }
+    return { data: ref(null), error: ref({ statusCode: 404 }), status: ref('error'), refresh: async () => {} }
+  })
   vi.stubGlobal('useFetch', (url: string, opts?: { query?: { value?: Record<string, unknown> } }) => {
     void computed(() => opts?.query?.value ?? {}).value
     const body = url.startsWith('/api/v1/me/usage')
@@ -374,7 +379,7 @@ describe('/usage rebuild — Top models (T16)', () => {
     expect(bars).not.toContain('Copilot day-grain money')
     const footer = w.find('[data-testid="model-split-footer"]').text()
     expect(footer).toContain('$269.54')
-    expect(footer).toContain('$61.02 Copilot money is day-grain')
+    expect(footer).toContain('$61.02 is day-grain money')
     expect(footer).toContain('$43.75 awaiting provider detail')
   })
 
@@ -467,6 +472,76 @@ describe('/usage rebuild — Where it went (T17)', () => {
     const w = await mountPage()
     expect(w.find('[data-testid="where-link-ACME-1"]').exists()).toBe(true)
     expect(w.find('[data-testid="where-link-ENDED-1"]').exists()).toBe(false)
+  })
+})
+
+describe('/usage Where it went: a row with unpriced Codex usage (issue 1188)', () => {
+  const codexRows = () => {
+    const base = fixture()
+    return fixture({
+      where_it_went: {
+        ...base.where_it_went,
+        rows: [
+          ...base.where_it_went.rows,
+          {
+            project_id: 'p3', code: 'CODEX-ONLY', display_name: 'Codex Only',
+            mine_usd: '0.00', project_total_usd: '0.00', allocation_usd: '500.00', is_member: true,
+          },
+          {
+            project_id: 'p4', code: 'CODEX-PART', display_name: 'Codex Part',
+            mine_usd: '40.00', project_total_usd: '100.00', allocation_usd: '1000.00', is_member: true,
+          },
+        ],
+      },
+    })
+  }
+  const aiBody = {
+    month: '2026-07',
+    today: '2026-07-14',
+    tools: [],
+    total_usd: '268.40',
+    window: { from: '2026-07-01', to: '2026-07-31', is_month: true, month: '2026-07' },
+    where_it_went: [
+      { project_id: 'p1', code: 'ACME-1', display_name: 'Acme Platform', total_usd: '228.40', by_tool: [{ tool: 'claude', usd: '228.40' }] },
+      { project_id: 'p3', code: 'CODEX-ONLY', display_name: 'Codex Only', total_usd: '0.00', by_tool: [{ tool: 'codex', usd: '0.00', unpriced: true }] },
+      {
+        project_id: 'p4', code: 'CODEX-PART', display_name: 'Codex Part', total_usd: '40.00',
+        by_tool: [{ tool: 'claude', usd: '30.00' }, { tool: 'codex', usd: '10.00', unpriced: true }],
+      },
+    ],
+  }
+
+  it('a row whose only usage is unpriced Codex reads Unknown, never $0.00, and claims no share of its budget', async () => {
+    const w = await mountPage(codexRows(), aiBody)
+    const row = w.find('[data-testid="where-row-CODEX-ONLY"]')
+    expect(row.find('[data-testid="where-amount-CODEX-ONLY"]').text()).toBe('Unknown')
+    expect(row.find('[data-testid="where-tools"]').text()).toContain('Unknown')
+    const consumed = row.find('[data-testid="budget-state-consumed"]')
+    expect(consumed.text()).toBe('Unknown share')
+    expect(consumed.classes()).not.toContain('text-rag-green')
+    expect(row.find('[data-testid="budget-state-pace"]').exists()).toBe(false)
+    expect(row.find('[data-testid="budget-state-pace-over"]').exists()).toBe(false)
+  })
+
+  it('a row with some unpriced Codex reads "at least", and its under-budget share is not drawn as on track', async () => {
+    const w = await mountPage(codexRows(), aiBody)
+    const row = w.find('[data-testid="where-row-CODEX-PART"]')
+    expect(row.find('[data-testid="where-amount-CODEX-PART"]').text()).toBe('at least $40.00')
+    const consumed = row.find('[data-testid="budget-state-consumed"]')
+    expect(consumed.text()).toBe('at least 10%')
+    expect(consumed.classes()).toContain('text-carbon-3')
+    expect(consumed.classes()).not.toContain('text-rag-green')
+    expect(row.find('[data-testid="budget-state-pace"]').exists()).toBe(false)
+  })
+
+  it('a row with every tool priced keeps its firm figure, colour and pace', async () => {
+    const w = await mountPage(codexRows(), aiBody)
+    const row = w.find('[data-testid="where-row-ACME-1"]')
+    expect(row.find('[data-testid="where-amount-ACME-1"]').text()).toBe('$228.40')
+    const consumed = row.find('[data-testid="budget-state-consumed"]')
+    expect(consumed.text()).toBe('114%')
+    expect(consumed.classes()).toContain('text-rag-red')
+    expect(row.find('[data-testid="budget-state-pace-over"]').exists()).toBe(true)
   })
 })
 

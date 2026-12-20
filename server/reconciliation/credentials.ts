@@ -31,6 +31,12 @@ export function readSecret(provider: ReconcileProvider, secretName: string | nul
   return process.env[env] ?? null
 }
 
+export function readOpenaiAdminKey(secretName: string | null | undefined): string | null {
+  if (!secretName || !CREDENTIAL_SECRET_NAME_RE.test(secretName)) return null
+  const name = secretName.toUpperCase().replace(/-/g, '_')
+  return process.env[`NUXT_OPENAI_ADMIN_KEY_${name}`] ?? null
+}
+
 export function readGithubAppKey(secretName: string | null | undefined): string | null {
   if (!secretName) return null
   const env = envKeyForGithubAppKey(secretName)

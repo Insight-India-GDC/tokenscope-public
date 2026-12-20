@@ -4,6 +4,7 @@ export const BUDGET_TOOLS = [
   { key: 'anthropic', label: 'Claude', preview: null },
   { key: 'github', label: 'GitHub Copilot', preview: null },
   { key: 'microsoft', label: 'Microsoft 365 Copilot', preview: 'm365-copilot' },
+  { key: 'openai', label: 'OpenAI Codex', preview: null },
 ] as const
 
 export type BudgetToolKey = (typeof BUDGET_TOOLS)[number]['key']

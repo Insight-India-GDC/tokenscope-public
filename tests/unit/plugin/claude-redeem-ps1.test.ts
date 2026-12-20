@@ -149,14 +149,21 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     noEnvBase?: boolean
     cwd?: string
     env?: NodeJS.ProcessEnv
+    stdin?: string
+    stdinOpen?: boolean
   }
 
-  const spawnRun = (cmd: string, args: string[], env: NodeJS.ProcessEnv = {}, cwd?: string) =>
+  const spawnRun = (cmd: string, args: string[], env: NodeJS.ProcessEnv = {}, cwd?: string, o: LaneOpts = {}) =>
     new Promise<Run>((resolve) => {
       const child = spawn(cmd, args, {
         cwd,
         env: { ...process.env, TOKENSCOPE_API_BASE: baseUrl, CLAUDE_PLUGIN_ROOT: '', ...env },
       })
+      if (o.stdin !== undefined) {
+        child.stdin.on('error', () => {})
+        if (o.stdinOpen) child.stdin.write(o.stdin)
+        else child.stdin.end(o.stdin)
+      }
       let stdout = ''
       let stderr = ''
       child.stdout.on('data', (c) => (stdout += c))
@@ -167,7 +174,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     const fake = WIN ? { args: [], env: {} } : fakeHomeNode(preload, dir)
     const env: NodeJS.ProcessEnv = { ...fake.env }
     if (o.noEnvBase) env.TOKENSCOPE_API_BASE = ''
-    return spawnRun(process.execPath, [...fake.args, NODE_REDEEM, ...args], env, o.cwd ? join(dir, o.cwd) : undefined)
+    return spawnRun(process.execPath, [...fake.args, NODE_REDEEM, ...args], env, o.cwd ? join(dir, o.cwd) : undefined, o)
   }
   const runPs = (args: string[], o: LaneOpts, dir: string) => {
     const env: NodeJS.ProcessEnv = { ...(WIN ? {} : { HOME: dir }), ...o.env }
@@ -177,6 +184,7 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
       ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass', '-File', PS_REDEEM, ...args],
       env,
       o.cwd ? join(dir, o.cwd) : undefined,
+      o,
     )
   }
 
@@ -639,6 +647,35 @@ describe.skipIf(SKIP_PWSH || !REAL_PROFILE_OK)('claude-redeem.ps1 writes what cl
     for (const x of [r.node, r.ps]) expect(x.run.stderr).toContain('missing a non-empty OTEL_RESOURCE_ATTRIBUTES')
     expectSameOutcome(r)
   }, 60_000)
+
+  const stdinArgs = (dir: string) => ['--handoff-code-stdin', ...stdArgs(dir).slice(2)]
+
+  it('--handoff-code-stdin redeems the code from stdin in both lanes, also while the producer keeps stdin open', async () => {
+    const closed = await both('stdin-ok', noSeed, stdinArgs, { stdin: `${CODE}\n` })
+    expect(closed.node.run.status).toBe(0)
+    expect(closed.node.posts).toBe(1)
+    expectSameOutcome(closed)
+    const open = await both('stdin-open', noSeed, stdinArgs, { stdin: `${CODE}\n`, stdinOpen: true })
+    expect(open.node.run.status).toBe(0)
+    expect(open.node.posts).toBe(1)
+    expectSameOutcome(open)
+  }, 120_000)
+
+  it('--handoff-code-stdin refuses empty, multi-token, oversized and doubled input before any request', async () => {
+    const bothSources = (dir: string) => [...stdinArgs(dir), '--handoff-code', CODE]
+    const cases: Array<[string, (dir: string) => string[], LaneOpts]> = [
+      ['stdin-empty', stdinArgs, { stdin: '\n' }],
+      ['stdin-two', stdinArgs, { stdin: 'two words\n' }],
+      ['stdin-big', stdinArgs, { stdin: 'x'.repeat(2000), stdinOpen: true }],
+      ['stdin-both', bothSources, { stdin: `${CODE}\n` }],
+    ]
+    for (const [name, args, opts] of cases) {
+      const r = await both(name, noSeed, args, opts)
+      expect(r.node.run.status, name).not.toBe(0)
+      expect(r.node.posts, name).toBe(0)
+      expectSameOutcome(r)
+    }
+  }, 240_000)
 
   it('a handoff code that begins with "-" still works as --handoff-code', async () => {
     const r = await both('dash-code', noSeed, (dir) => stdArgs(dir).map((a) => (a === CODE ? '-dash-code-012345' : a)))

@@ -121,6 +121,7 @@ export default defineEventHandler(async (event) => {
           reason: body.reason,
           failure: 'worker-error',
           enterprisesErrored: result.enterprisesErrored,
+          failureReasons: result.failureReasons,
         },
         ipAddress: ip,
         userAgent: ua,
@@ -133,7 +134,7 @@ export default defineEventHandler(async (event) => {
         type: 'https://tokenscope.example.com/errors/copilot-bill-repull',
         title: 'Copilot bill re-pull failed',
         status: 502,
-        detail: `The Copilot bill re-pull for ${body.month} failed before the rewrite committed. No partial result was applied; retry after checking worker diagnostics.`,
+        detail: `The Copilot bill re-pull for ${body.month} failed before the rewrite committed (${result.failureReasons || 'no reason recorded'}). No partial result was applied; retry after checking worker diagnostics.`,
       },
     })
   }

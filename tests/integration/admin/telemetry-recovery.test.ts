@@ -6,7 +6,7 @@ import * as schema from '../../../drizzle/schema'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import type { EventWindow, TelemetryReader, UsageRecord } from '../../../server/azure/reader'
-import { runTelemetryRecovery, dayWindow, SCHEDULED_LOOKBACK_DAYS } from '../../../server/workers/telemetry-recovery'
+import { runTelemetryRecovery, dayWindow, DAY_ATTEMPTS, SCHEDULED_LOOKBACK_DAYS } from '../../../server/workers/telemetry-recovery'
 import recoveryPost from '../../../server/api/v1/admin/diagnostics/telemetry-recovery.post'
 import recoveryGet from '../../../server/api/v1/admin/diagnostics/telemetry-recovery.get'
 
@@ -336,7 +336,7 @@ describe('the drain worker', () => {
     class FlakyReader extends SpyReader {
       override async getSessionUsage(instanceId: string, since?: Date, c?: unknown, window?: EventWindow) {
         await super.getSessionUsage(instanceId, since, c, window)
-        if (this.calls.length === 1) throw new Error('LA 503 for day 0')
+        if (this.calls.length <= DAY_ATTEMPTS) throw new Error('LA 503 for day 0')
         return []
       }
     }
@@ -560,5 +560,38 @@ describe('status endpoint — region clamp follows the teammate', () => {
     const adminBSession: Session = { teammateId: adminB!.id, email: 'tr-admin-b@x.test', displayName: 'Admin B', role: 'admin', regionId: rb!.id, orgPath: 'tr_b.svc' }
     const asB = (await recoveryGet(ev({ method: 'GET', session: adminBSession }))) as { requests: unknown[] }
     expect(asB.requests).toHaveLength(1)
+  })
+})
+
+describe('a day that errored', () => {
+  async function recoverTwoDays(failures: number) {
+    const id = await enrol()
+    await t.client`
+      INSERT INTO telemetry_recovery_request (kind, instance_ids, lookback_days, reason)
+      VALUES ('operator', ${`{${id}}`}::uuid[], 2, 'retry')`
+    let left = failures
+    const reader = new SpyReader(2)
+    const read = reader.getSessionUsage.bind(reader)
+    reader.getSessionUsage = async (...args: Parameters<typeof read>) => {
+      const usage = await read(...args)
+      if (left-- > 0) throw new Error('telemetry read refused')
+      return usage
+    }
+    const run = await runTelemetryRecovery(t.db, { readerFor: () => reader, scheduled: false })
+    return { run, days: reader.calls.map((c) => c.window!.from.getTime()) }
+  }
+
+  it('is read again before the recovery moves on', async () => {
+    const { run, days } = await recoverTwoDays(1)
+    expect(run).toMatchObject({ status: 'succeeded', errors: 0, daysProcessed: 2 })
+    expect(days).toHaveLength(3)
+    expect(days[1]).toBe(days[0])
+    expect(days[2]).toBeGreaterThan(days[1]!)
+  })
+
+  it('is counted and left behind once it has failed every attempt', async () => {
+    const { run, days } = await recoverTwoDays(DAY_ATTEMPTS)
+    expect(run).toMatchObject({ status: 'succeeded', errors: 1, daysProcessed: 2 })
+    expect(days).toHaveLength(DAY_ATTEMPTS + 1)
   })
 })

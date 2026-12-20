@@ -16,11 +16,12 @@ import { PROVIDER_LANE_READERS, type LaneReader } from '../../../server/usage/pr
 import { fetchTeammateContribution } from '../../../server/reporting/teammate'
 import { wholeCompanyUsage } from '../../../server/reporting/engine/scope'
 import { fetchCostCentreBurnDrivers } from '../../../server/reporting/cost-centres'
-import { completeProjectModelMix, completeTeammateModelMix, ONE_PROJECT_PAGE } from '../../../server/usage/complete-spend'
+import { completeTeammateModelMix, ONE_PROJECT_PAGE } from '../../../server/usage/complete-spend'
 import { contextWindowResidency } from '../../../server/usage/context-residency'
 import { fetchProviderDayDetail } from '../../../server/usage/provider-day-detail'
 import { teammateClaudeWindow, teammateWindowDaily, teammateWindowDailyForProjects, teammateWindowProjects } from '../../../server/usage/me-usage-window'
 import { drainUnitDirty, markPlacementMoves, unitUsageByUnit, unitUsageTotal } from '../../../server/usage/usage-unit-daily'
+import { projectModelMix } from '../helpers/project-spend'
 
 
 const REGION = '9a1e0000-0000-4000-8000-0000000b0001'
@@ -421,8 +422,8 @@ describe('retiring a month', () => {
       midday: { days: [['2025-06-30', 1.25], ['2025-07-01', 2.75]], projects: [['AR-P', 4]], forProjects: [['2025-06-30', 1.25], ['2025-07-01', 2.75]] },
     })
     expect(buBefore.rows.length, `Business Unit model drivers before retirement: ${JSON.stringify(buBefore)}`).toBeGreaterThan(0)
-    const projBefore = await completeProjectModelMix(t.db, PROJECT, win)
-    const projPageBefore = await completeProjectModelMix(t.db, PROJECT, win, ONE_PROJECT_PAGE)
+    const projBefore = await projectModelMix(t.db, PROJECT, win)
+    const projPageBefore = await projectModelMix(t.db, PROJECT, win, ONE_PROJECT_PAGE)
     expect(projBefore.length).toBeGreaterThan(0)
     const resBefore = await contextWindowResidency(t.db, PERSON, { from: JUNE, to: '2025-06-30' })
     const [rec] = await t.client<{ id: string }[]>`
@@ -447,8 +448,8 @@ describe('retiring a month', () => {
     expect(edgeAfter.midday).toMatchObject({ claude: { activeDays: 1 } })
     const surfacesAfter = (edgeAfter.midday.claude as { surfaces: Array<{ usd: number }> }).surfaces
     expect(surfacesAfter.reduce((n, x) => n + x.usd, 0)).toBeCloseTo(2.75, 6)
-    expect(await completeProjectModelMix(t.db, PROJECT, win)).toEqual(projBefore)
-    expect(await completeProjectModelMix(t.db, PROJECT, win, ONE_PROJECT_PAGE)).toEqual(projPageBefore)
+    expect(await projectModelMix(t.db, PROJECT, win)).toEqual(projBefore)
+    expect(await projectModelMix(t.db, PROJECT, win, ONE_PROJECT_PAGE)).toEqual(projPageBefore)
     const resAfter = await contextWindowResidency(t.db, PERSON, { from: JUNE, to: '2025-06-30' })
     expect(resAfter.totalUsd).toBeNull()
     expect(resAfter.segments).toEqual([])

@@ -3,6 +3,7 @@ export const UI_TRIGGERABLE_WORKER_NAMES = [
   'identity-sync',
   'reconciliation',
   'reconciliation-sync',
+  'openai-workspace-sync',
   'reconciliation-gap',
   'usage-reconciliation',
   'placement-sync',
@@ -10,6 +11,7 @@ export const UI_TRIGGERABLE_WORKER_NAMES = [
   'aggregate-rollup',
   'went-silent',
   'github-coverage-sweep',
+  'finops-levers',
 ] as const
 
 export const UI_MONEY_WORKER_NAMES: ReadonlySet<string> = new Set(['reconciliation-sync', 'usage-reconciliation'])

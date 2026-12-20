@@ -1,12 +1,16 @@
 // @vitest-environment node
-import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach } from 'vitest'
+import { describe, it, expect, beforeAll, afterAll, beforeEach, afterEach, vi } from 'vitest'
 import * as schema from '../../../drizzle/schema'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession } from '../../helpers/auth'
 import type { Session } from '../../../server/utils/auth'
 import { runReconciliationBackfill, BACKFILL_CHUNK_DAYS } from '../../../server/workers/reconciliation-backfill'
 import { ADAPTER_FACTORIES } from '../../../server/reconciliation/adapters/registry'
-import type { ReconciledLine } from '../../../server/reconciliation/types'
+import type { LoginDayAssertions, ReconciledLine } from '../../../server/reconciliation/types'
+import type { BillingReportClient } from '../../../server/workers/copilot-pool-bill'
+import { runCopilotPoolBill } from '../../../server/workers/copilot-pool-bill'
+import { sourceForGithubEnterprise } from '../../../server/workers/provider-transform-github'
+import { closeReportingSnapshot } from '../../../server/governance/reporting-snapshot'
 import backfillPost from '../../../server/api/v1/admin/reconciliation/backfill.post'
 import backfillGet from '../../../server/api/v1/admin/reconciliation/backfill.get'
 
@@ -19,6 +23,9 @@ let targetTeammateId = ''
 let instanceId = ''
 let entReconciledId = ''
 let entIndicativeId = ''
+
+// why(invariant): a finished GitHub backfill recomputes the overage split of the months it changed; tests hand it a billing report instead of GitHub.
+const noBill: BillingReportClient = { getEnterpriseBillingUsage: async () => ({ usageItems: [] }) }
 
 const SECRET = 'ent-bf-key'
 const ENV_KEY = 'NUXT_GITHUB_PAT_ENT_BF_KEY'
@@ -211,7 +218,7 @@ describe('reconciliation-backfill worker', () => {
       })
       await enqueue(WIN_START, WIN_END)
 
-      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG })
+      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: noBill })
       expect(res.status).toBe('succeeded')
       expect(pulled).toEqual(slicesFor(WIN_START, WIN_END))
       const [rec] = await t.client<{ usd: string }[]>`SELECT actual_usd::text AS usd FROM reconciliation_record WHERE teammate_id=${targetTeammateId}::uuid AND provider='github' AND period_date=${REAL_DAY}::date`
@@ -225,7 +232,7 @@ describe('reconciliation-backfill worker', () => {
       await enqueue(WIN_START, WIN_END)
       let prevCursor = WIN_START
       for (let i = 0; i < expected.length; i++) {
-        const r = await runReconciliationBackfill(t.db, { budgetMs: 0 })
+        const r = await runReconciliationBackfill(t.db, { budgetMs: 0, billingClient: noBill })
         const [c] = await t.client<{ cur: string | null }[]>`SELECT cursor_date::text AS cur FROM reconciliation_backfill_request WHERE external_ref='ent-bf'`
         if (i < expected.length - 1) {
           expect(r.status).toBe('running')
@@ -242,9 +249,229 @@ describe('reconciliation-backfill worker', () => {
       await t.client`
         INSERT INTO reconciliation_backfill_request (provider, target_kind, external_ref, start_date, end_date, status, cursor_date, started_at, claimed_at)
         VALUES ('github','enterprise','ent-bf', ${WIN_START}::date, ${WIN_END}::date, 'running', ${REAL_DAY}::date, now(), now())`
-      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG })
+      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: noBill })
       expect(res.status).toBe('succeeded')
       expect(pulled).toEqual(slicesFor(REAL_DAY, WIN_END))
     })
+  })
+})
+
+describe('reconciliation-backfill: a corrected Copilot day and the months it changed (issues 1133, 1142)', () => {
+  // why(invariant): recording a month is a snapshot, not a lock, so a backfill recomputes a recorded month like an open one.
+  const realGithub = ADAPTER_FACTORIES.github
+  const BIG = 600_000
+  const LOGIN = 'bf-login'
+
+  function monthStartAgo(n: number): string {
+    const d = new Date()
+    d.setUTCDate(1)
+    d.setUTCMonth(d.getUTCMonth() - n)
+    return d.toISOString().slice(0, 10)
+  }
+
+  function copilotLine(day: string, usd: string): ReconciledLine {
+    return {
+      provider: 'github', enterpriseRef: 'ent-bf', licenseOrg: 'org-bf', periodDate: day,
+      subject: { kind: 'teammate', teammateId: targetTeammateId }, category: 'copilot_interactive',
+      unit: { quantity: Number(usd) * 100, unitType: 'ai-credits' }, facets: { gross: Number(usd) * 100, discount: 0, net: 0 },
+      rateUsdPerUnit: '0.01', amountUsd: usd, spendClass: 'indicative', indicativeReason: 'copilot-pre-billing',
+      raw: { login: LOGIN, periodDate: day },
+    }
+  }
+
+  function injectAdapter(day: string, usd: string, opts: { fail?: boolean } = {}): void {
+    ADAPTER_FACTORIES.github = (() => ({
+      pull: async () => [],
+      pullWithAssertions: async (w: { startDate: string; endDate: string }) => {
+        const assertions: LoginDayAssertions = { enterpriseRef: 'ent-bf', asserted: new Map(), failed: 0 }
+        if (day < w.startDate || day > w.endDate) return { lines: [], assertions }
+        if (opts.fail) return { lines: [], assertions: { ...assertions, failed: 1 } }
+        assertions.asserted.set(day, new Set([LOGIN]))
+        return { lines: [copilotLine(day, usd)], assertions }
+      },
+    })) as unknown as typeof realGithub
+  }
+
+  async function enqueueDay(day: string): Promise<void> {
+    await t.client`
+      INSERT INTO reconciliation_backfill_request (provider, target_kind, external_ref, display_name, start_date, end_date)
+      VALUES ('github', 'enterprise', 'ent-bf', 'BF Ent', ${day}::date, ${day}::date)`
+  }
+
+  const overageBill: BillingReportClient = {
+    getEnterpriseBillingUsage: async () => ({
+      usageItems: [
+        {
+          date: monthStartAgo(3), product: 'Copilot', sku: 'Copilot AI Credits', quantity: 0, unitType: '', pricePerUnit: 0,
+          grossAmount: 60, discountAmount: 10, netAmount: 50, organizationName: null, repositoryName: null,
+        },
+      ],
+    }),
+  }
+
+  async function split(month: string) {
+    return t.client<{ cou: string | null; allocated: string; weight: string; policy: string }[]>`
+      SELECT cost_owning_unit_id::text AS cou, allocated_usd::text AS allocated, weight::text AS weight, policy
+        FROM copilot_overage_allocation
+       WHERE provider_enterprise_id = ${entReconciledId}::uuid AND month = ${month}::date
+       ORDER BY cost_owning_unit_id NULLS FIRST`
+  }
+
+  async function recordOf(month: string) {
+    const head = await t.client`
+      SELECT closed_at::text AS closed_at, attributed_usd::text AS a, chargeable_usd::text AS c, exempt_usd::text AS e, units_recorded
+        FROM reporting_snapshot WHERE period_month = ${month}::date`
+    const charges = await t.client`
+      SELECT cost_owning_unit_id::text AS cou, tool, charge_usd::text AS usd
+        FROM reporting_snapshot_charge WHERE period_month = ${month}::date
+       ORDER BY cost_owning_unit_id NULLS FIRST, tool NULLS FIRST, charge_usd`
+    return { head: [...head], charges: [...charges] }
+  }
+
+  beforeEach(async () => {
+    process.env[ENV_KEY] = 'fake-pat'
+    await t.client`
+      INSERT INTO teammate_identity_map (teammate_id, system, identifier, identifier_kind, github_login, enterprise_slug, source, verified_at)
+      VALUES (${targetTeammateId}::uuid, 'github', ${LOGIN}, 'username', ${LOGIN}, 'ent-bf', 'directory-sync', now())
+      ON CONFLICT DO NOTHING`
+    await t.client`DELETE FROM copilot_overage_allocation WHERE provider_enterprise_id = ${entReconciledId}::uuid`
+    await t.client`DELETE FROM copilot_repo_spend WHERE provider_enterprise_id = ${entReconciledId}::uuid`
+    await t.client`DELETE FROM copilot_pool_bill WHERE provider_enterprise_id = ${entReconciledId}::uuid`
+    await t.client`DELETE FROM provider_usage_fact WHERE source = ${sourceForGithubEnterprise('ent-bf')}`
+    await t.client`DELETE FROM reporting_snapshot_charge WHERE period_month = ${monthStartAgo(3)}::date`
+    await t.client`DELETE FROM reporting_snapshot WHERE period_month = ${monthStartAgo(3)}::date`
+  })
+  afterEach(() => { ADAPTER_FACTORIES.github = realGithub })
+
+  it('15. a login-day GitHub did not return whole fails the backfill with the count', async () => {
+    const day = daysAgo(10)
+    injectAdapter(day, '34.00', { fail: true })
+    await enqueueDay(day)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: noBill })
+    warn.mockRestore()
+    expect(res.status).toBe('failed')
+    expect(res.unasserted).toBe(1)
+    const [row] = await t.client<{ status: string; error: string }[]>`SELECT status, error FROM reconciliation_backfill_request WHERE external_ref = 'ent-bf'`
+    expect(row!.status).toBe('failed')
+    expect(row!.error).toMatch(/^1 login-day/)
+  })
+
+  it('15. a clean backfill runs the transform over its window and succeeds', async () => {
+    const day = daysAgo(40)
+    injectAdapter(day, '34.00')
+    await enqueueDay(day)
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: noBill })
+    expect(res.status).toBe('succeeded')
+    expect(res.unasserted).toBe(0)
+    const facts = await t.client<{ usd: string }[]>`
+      SELECT cost_usd::text AS usd FROM provider_usage_fact
+       WHERE source = ${sourceForGithubEnterprise('ent-bf')} AND date = ${day}::date AND cost_usd IS NOT NULL`
+    expect(facts.map((f) => Number(f.usd))).toEqual([34])
+    const reasons = await t.client<{ model_gap_reason: string | null }[]>`
+      SELECT model_gap_reason FROM unaccounted_usage WHERE teammate_id = ${targetTeammateId}::uuid AND day = ${day}::date`
+    expect(reasons.map((r) => r.model_gap_reason)).toEqual(['provider-day-grain'])
+  })
+
+  it('17. an open month three months back gets the split a fresh pool-worker run gives it', async () => {
+    const month = monthStartAgo(3)
+    const day = `${month.slice(0, 8)}10`
+    injectAdapter(day, '34.00')
+    await enqueueDay(day)
+    expect(await split(month)).toEqual([])
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+    expect(res.status).toBe('succeeded')
+    expect(res.monthsRecomputed).toEqual([month])
+    const afterBackfill = await split(month)
+    expect(afterBackfill.length).toBeGreaterThan(0)
+    await runCopilotPoolBill(t.db, { enterpriseId: entReconciledId, explicitMonths: [month], clientOverride: overageBill })
+    expect(await split(month)).toEqual(afterBackfill)
+  })
+
+  it('17. a recorded month is recomputed too: its record stays as recorded and the live split moves', async () => {
+    const month = monthStartAgo(3)
+    const day = `${month.slice(0, 8)}10`
+    await runCopilotPoolBill(t.db, { enterpriseId: entReconciledId, explicitMonths: [month], clientOverride: overageBill })
+    expect((await split(month)).map((r) => r.cou)).toEqual([null])
+    await t.db.transaction((tx) => closeReportingSnapshot(tx, { periodMonth: month, actorTeammateId: finopsId }))
+    const recordBefore = await recordOf(month)
+
+    injectAdapter(day, '34.00')
+    await enqueueDay(day)
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+    expect(res.status).toBe('succeeded')
+    expect(res.monthsRecomputed).toEqual([month])
+    const afterBackfill = await split(month)
+    expect(afterBackfill.map((r) => [r.cou, Number(r.allocated)])).toEqual([[ouId, 50]])
+    expect(await recordOf(month)).toEqual(recordBefore)
+    await runCopilotPoolBill(t.db, { enterpriseId: entReconciledId, explicitMonths: [month], clientOverride: overageBill })
+    expect(await split(month)).toEqual(afterBackfill)
+  })
+
+  it('17. a recompute that fails keeps its months owed, and the next request of the enterprise recomputes them', async () => {
+    const owedMonth = monthStartAgo(3)
+    injectAdapter(`${owedMonth.slice(0, 8)}10`, '34.00')
+    await enqueueDay(`${owedMonth.slice(0, 8)}10`)
+    const down: BillingReportClient = { getEnterpriseBillingUsage: async () => { throw new Error('billing report unavailable') } }
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const failed = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: down })
+    warn.mockRestore()
+    expect(failed.status).toBe('failed')
+    expect(await split(owedMonth)).toEqual([])
+
+    const nextMonth = monthStartAgo(2)
+    injectAdapter(`${nextMonth.slice(0, 8)}10`, '12.00')
+    await enqueueDay(`${nextMonth.slice(0, 8)}10`)
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+    expect(res.status).toBe('succeeded')
+    expect(res.monthsRecomputed).toEqual([owedMonth, nextMonth])
+    expect((await split(owedMonth)).length).toBeGreaterThan(0)
+    const owedLeft = await t.client<{ n: string }[]>`
+      SELECT count(*)::text AS n FROM reconciliation_backfill_request WHERE changed_months <> '{}'`
+    expect(Number(owedLeft[0]!.n)).toBe(0)
+  })
+
+  it('17. an enterprise with no pooled bill has no split to recompute, and the backfill still succeeds', async () => {
+    const month = monthStartAgo(3)
+    injectAdapter(`${month.slice(0, 8)}10`, '34.00')
+    await enqueueDay(`${month.slice(0, 8)}10`)
+    await t.client`UPDATE provider_enterprise SET reconciliation_mode = 'indicative' WHERE id = ${entReconciledId}::uuid`
+    try {
+      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+      expect(res.status).toBe('succeeded')
+      expect(res.monthsRecomputed).toEqual([])
+    } finally {
+      await t.client`UPDATE provider_enterprise SET reconciliation_mode = 'reconciled' WHERE id = ${entReconciledId}::uuid`
+    }
+  })
+
+  it('17. a month that starts below the archive floor is left to the pool worker, which refuses it, and is not reported as recomputed', async () => {
+    const month = monthStartAgo(3)
+    await t.client`INSERT INTO provider_usage_archive_state (id, archived_through) VALUES ('singleton', ${`${month.slice(0, 8)}15`}::date)
+      ON CONFLICT (id) DO UPDATE SET archived_through = EXCLUDED.archived_through`
+    try {
+      injectAdapter(`${month.slice(0, 8)}20`, '34.00')
+      await enqueueDay(`${month.slice(0, 8)}20`)
+      const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+      expect(res.status).toBe('succeeded')
+      expect(res.monthsRecomputed).toEqual([])
+      expect(await split(month)).toEqual([])
+    } finally {
+      await t.client`UPDATE provider_usage_archive_state SET archived_through = NULL WHERE id = 'singleton'`
+    }
+  })
+
+  it('17. a backfill that changes nothing recomputes nothing', async () => {
+    const month = monthStartAgo(3)
+    const day = `${month.slice(0, 8)}10`
+    injectAdapter(day, '34.00')
+    await enqueueDay(day)
+    expect((await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })).monthsRecomputed).toEqual([month])
+    await t.client`DELETE FROM copilot_overage_allocation WHERE provider_enterprise_id = ${entReconciledId}::uuid`
+    await enqueueDay(day)
+    const res = await runReconciliationBackfill(t.db, { budgetMs: BIG, billingClient: overageBill })
+    expect(res.status).toBe('succeeded')
+    expect(res.monthsRecomputed).toEqual([])
+    expect(await split(month)).toEqual([])
   })
 })

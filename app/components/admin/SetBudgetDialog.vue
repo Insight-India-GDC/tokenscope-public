@@ -94,7 +94,7 @@ async function save() {
           This project has no budget yet. Set a baseline pool and effective period; you can add top-ups later.
         </p>
 
-        <label for="sb-budget" class="text-[12px] font-semibold text-carbon">Budget (USD)</label>
+        <label for="sb-budget" class="text-[12px] font-semibold text-carbon">Budget a month (USD)</label>
         <input
           id="sb-budget"
           ref="firstField"

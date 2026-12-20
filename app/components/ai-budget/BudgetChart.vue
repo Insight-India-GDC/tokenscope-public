@@ -20,7 +20,10 @@ const chart = computed(() =>
   }),
 )
 const labelOf = (t: string) => props.summary.tools.find((x) => x.tool === t)?.label ?? t
-const estimated = (t: string) => props.summary.tools.find((x) => x.tool === t)?.estimated === true
+const kindNote = (t: string) => {
+  const x = props.summary.tools.find((y) => y.tool === t)
+  return x?.indicative ? 'indicative, not billed' : x?.estimated ? 'estimated' : ''
+}
 const present = computed(() => TOOL_ORDER.filter((t) => props.summary.tools.some((x) => x.tool === t)))
 const hasForecast = computed(() => props.summary.chart.forecast.length > 0)
 const baseY = computed(() => LAYOUT.height - LAYOUT.bottom)
@@ -31,7 +34,7 @@ const baseY = computed(() => LAYOUT.height - LAYOUT.bottom)
     <ul class="flex flex-wrap gap-x-4 gap-y-1 text-[12px] text-carbon-2 mb-2 list-none p-0" aria-label="Chart key">
       <li v-for="t in present" :key="t" class="inline-flex items-center gap-1.5">
         <span class="inline-block w-3 h-3 rounded-sm" :style="{ background: TOOL_COLOUR[t] }" aria-hidden="true" />
-        {{ labelOf(t) }}<span v-if="estimated(t)"> (estimated)</span>
+        {{ labelOf(t) }}<span v-if="kindNote(t)"> ({{ kindNote(t) }})</span>
       </li>
       <li class="inline-flex items-center gap-1.5">
         <svg width="22" height="8" aria-hidden="true"><line x1="0" y1="4" x2="22" y2="4" stroke="currentColor" stroke-width="2" /></svg>

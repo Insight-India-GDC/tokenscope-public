@@ -4,10 +4,12 @@ import { consola } from 'consola'
 import UiButton from '../ui/Button.vue'
 import { useModalA11y } from '../../composables/useModalA11y'
 import { apiErrorDetail } from '../../composables/useApiError'
+import { OPENAI_BILLING_PLANS, type OpenaiBillingPlan } from '#shared/admin/openai-billing-plan'
+import { openaiBillingPlanWords, openaiModeWords } from '#shared/admin/provider-words'
 
 export interface EnterpriseEditTarget {
   id: string
-  provider: 'anthropic' | 'github'
+  provider: 'anthropic' | 'github' | 'openai'
   externalId: string
   displayName: string
   reconciliationMode: string
@@ -17,6 +19,7 @@ export interface EnterpriseEditTarget {
   includedAllowanceUsd: number | null
   overageAllocationPolicy: string
   githubAppId: string | null
+  openaiBillingPlan?: OpenaiBillingPlan | null
 }
 
 const props = defineProps<{
@@ -27,8 +30,10 @@ const emit = defineEmits<{ close: []; saved: [] }>()
 
 const CRED_RE = /^[a-z0-9-]{3,64}$/
 const APP_ID_RE = /^\d+$/
+const WORKSPACE_ID_RE = /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i
 
-const provider = ref<'anthropic' | 'github'>('github')
+const provider = ref<EnterpriseEditTarget['provider']>('github')
+const openaiBillingPlan = ref<OpenaiBillingPlan>('unconfirmed')
 const externalId = ref('')
 const displayName = ref('')
 const reconciliationMode = ref<'reconciled' | 'indicative'>('indicative')
@@ -52,7 +57,12 @@ useModalA11y({
   dialogEl,
   firstField: firstField as Ref<HTMLElement | null>,
   onClose: () => emit('close'),
-  onOpen: () => {
+})
+
+watch(
+  () => props.open,
+  (open) => {
+    if (!open) return
     const t = props.target
     provider.value = t?.provider ?? 'github'
     externalId.value = t?.externalId ?? ''
@@ -65,11 +75,17 @@ useModalA11y({
     overageAllocationPolicy.value =
       (t?.overageAllocationPolicy as 'consumption-share' | 'excess-share' | 'excess-equal' | 'seat-share') ?? 'consumption-share'
     githubAppId.value = t?.githubAppId ?? ''
+    openaiBillingPlan.value = t?.openaiBillingPlan ?? 'unconfirmed'
     error.value = null
   },
-})
+  { immediate: true },
+)
 
 const showCopilotBilling = computed(() => provider.value === 'github')
+const isOpenai = computed(() => provider.value === 'openai')
+const openaiIdInvalid = computed(
+  () => isOpenai.value && externalId.value.trim().length > 0 && !WORKSPACE_ID_RE.test(externalId.value.trim()),
+)
 
 function moneyInvalid(v: string | number): boolean {
   const t = String(v ?? '').trim()
@@ -100,7 +116,7 @@ const appIdInvalid = computed(
 const canSubmit = computed(() => {
   if (saving.value) return false
   if (!externalId.value.trim() || !displayName.value.trim()) return false
-  if (githubSlugWarn.value) return false
+  if (githubSlugWarn.value || openaiIdInvalid.value) return false
   if (credInvalid.value) return false
   if (flatInvalid.value || allowanceInvalid.value) return false
   if (appIdInvalid.value) return false
@@ -109,6 +125,7 @@ const canSubmit = computed(() => {
 
 watch(
   [
+    provider,
     externalId,
     displayName,
     credentialSecretName,
@@ -118,6 +135,7 @@ watch(
     flatSeatPriceUsd,
     includedAllowanceUsd,
     overageAllocationPolicy,
+    openaiBillingPlan,
   ],
   () => {
     if (error.value) error.value = null
@@ -133,37 +151,27 @@ async function save() {
   const allowance = showCopilotBilling.value ? moneyOrNull(includedAllowanceUsd.value) : null
   const appId =
     provider.value === 'github' && githubAppId.value.trim() ? githubAppId.value.trim() : null
+  const body = {
+    externalId: isOpenai.value ? externalId.value.trim().toLowerCase() : externalId.value.trim(),
+    displayName: displayName.value.trim(),
+    reconciliationMode: reconciliationMode.value,
+    credentialSecretName: cred,
+    flatSeatPriceUsd: flat,
+    includedAllowanceUsd: allowance,
+    overageAllocationPolicy: showCopilotBilling.value ? overageAllocationPolicy.value : undefined,
+    githubAppId: appId,
+    ...(isOpenai.value ? { openaiBillingPlan: openaiBillingPlan.value } : { billing: billing.value }),
+  }
   try {
     if (isEdit.value && props.target) {
       await $fetch(`/api/v1/admin/reconciliation/enterprises/${props.target.id}`, {
         method: 'PATCH',
-        body: {
-          externalId: externalId.value.trim(),
-          displayName: displayName.value.trim(),
-          reconciliationMode: reconciliationMode.value,
-          billing: billing.value,
-          credentialSecretName: cred,
-          flatSeatPriceUsd: flat,
-          includedAllowanceUsd: allowance,
-          overageAllocationPolicy: showCopilotBilling.value ? overageAllocationPolicy.value : undefined,
-          githubAppId: appId,
-        },
+        body,
       })
     } else {
       await $fetch('/api/v1/admin/reconciliation/enterprises', {
         method: 'POST',
-        body: {
-          provider: provider.value,
-          externalId: externalId.value.trim(),
-          displayName: displayName.value.trim(),
-          reconciliationMode: reconciliationMode.value,
-          billing: billing.value,
-          credentialSecretName: cred,
-          flatSeatPriceUsd: flat,
-          includedAllowanceUsd: allowance,
-          overageAllocationPolicy: showCopilotBilling.value ? overageAllocationPolicy.value : undefined,
-          githubAppId: appId,
-        },
+        body: { ...body, provider: provider.value },
       })
     }
     emit('saved')
@@ -203,9 +211,11 @@ async function save() {
       </div>
 
       <div class="px-6 py-4">
-        <p class="text-[12px] text-carbon-2 mb-3">
-          The credential-custody unit above orgs. GitHub holds one billing PAT per enterprise here;
-          Anthropic's per-org key stays on the org.
+        <p v-if="isOpenai" class="text-[12px] text-carbon-2 mb-3">
+          Register a ChatGPT Enterprise workspace. You can save its settings before adding the OpenAI Admin API key.
+        </p>
+        <p v-else class="text-[12px] text-carbon-2 mb-3">
+          GitHub enterprise credentials are managed here. Anthropic keys are managed on each org.
         </p>
 
         <div class="grid grid-cols-2 gap-3">
@@ -221,24 +231,30 @@ async function save() {
             >
               <option value="github">github</option>
               <option value="anthropic">anthropic</option>
+              <option value="openai">OpenAI</option>
             </select>
             <p v-if="isEdit" class="text-[11px] text-carbon-3 mt-1">Provider can't change after creation.</p>
           </div>
           <div>
             <label for="pe-external-id" class="text-[12px] font-semibold text-carbon">
-              External id <span class="text-carbon-3 font-normal">({{ provider === 'github' ? 'slug, lowercase' : 'org id' }})</span>
+              <template v-if="isOpenai">Workspace ID</template>
+              <template v-else>
+                External id <span class="text-carbon-3 font-normal">({{ provider === 'github' ? 'slug, lowercase' : 'org id' }})</span>
+              </template>
             </label>
             <input
               id="pe-external-id"
               v-model="externalId"
               type="text"
-              :placeholder="provider === 'github' ? 'acme-corp' : 'org-abc123'"
-              class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md font-mono focus:border-brand-harmony"
+              :placeholder="isOpenai ? 'Workspace UUID' : provider === 'github' ? 'acme-corp' : 'org-abc123'"
+              :disabled="isOpenai && isEdit"
+              class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md font-mono focus:border-brand-harmony disabled:bg-calm/30"
               data-testid="pe-external-id"
             >
             <p v-if="githubSlugWarn" class="text-[11px] text-rag-red mt-1" data-testid="pe-slug-warn">
               GitHub slugs must be lowercase.
             </p>
+            <p v-if="openaiIdInvalid" class="text-[11px] text-rag-red mt-1">Enter the workspace UUID from OpenAI.</p>
           </div>
         </div>
 
@@ -248,7 +264,7 @@ async function save() {
             id="pe-display-name"
             v-model="displayName"
             type="text"
-            placeholder="Acme Corp (GitHub Enterprise)"
+            :placeholder="isOpenai ? 'Example workspace' : 'Acme Corp (GitHub Enterprise)'"
             class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md focus:border-brand-harmony"
             data-testid="pe-display-name"
           >
@@ -256,18 +272,33 @@ async function save() {
 
         <div class="grid grid-cols-2 gap-3 mt-3">
           <div>
-            <label for="pe-mode" class="text-[12px] font-semibold text-carbon">Reconciliation mode</label>
+            <label for="pe-mode" class="text-[12px] font-semibold text-carbon">{{ isOpenai ? 'Usage source' : 'Reconciliation mode' }}</label>
             <select
               id="pe-mode"
               v-model="reconciliationMode"
               class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
               data-testid="pe-mode"
             >
-              <option value="indicative">indicative</option>
-              <option value="reconciled">reconciled</option>
+              <option value="indicative">{{ isOpenai ? openaiModeWords('indicative') : 'indicative' }}</option>
+              <option value="reconciled">{{ isOpenai ? openaiModeWords('reconciled') : 'reconciled' }}</option>
             </select>
           </div>
-          <div>
+          <div v-if="isOpenai">
+            <label for="pe-openai-plan" class="text-[12px] font-semibold text-carbon">Billing plan</label>
+            <select
+              id="pe-openai-plan"
+              v-model="openaiBillingPlan"
+              class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md bg-white focus:border-brand-harmony"
+              data-testid="pe-openai-plan"
+            >
+              <option v-for="plan in OPENAI_BILLING_PLANS" :key="plan" :value="plan">{{ openaiBillingPlanWords(plan) }}</option>
+              <option value="business" disabled>Business (unsupported in this release)</option>
+            </select>
+            <p class="text-[11px] text-carbon-3 mt-1">
+              Business Standard, Premium and legacy plans are unsupported. Select Unconfirmed if you have yet to verify the workspace contract.
+            </p>
+          </div>
+          <div v-else>
             <label for="pe-billing" class="text-[12px] font-semibold text-carbon">Billing</label>
             <select
               id="pe-billing"
@@ -293,11 +324,15 @@ async function save() {
             id="pe-cred"
             v-model="credentialSecretName"
             type="text"
-            placeholder="acme-github-pat"
+            :placeholder="isOpenai ? 'example-openai-admin-key' : 'acme-github-pat'"
             class="mt-1 w-full px-3 py-2 text-sm border border-calm-2 rounded-md font-mono focus:border-brand-harmony"
             data-testid="pe-cred"
           >
-          <p class="text-[11px] text-carbon-3 mt-1">
+          <p v-if="isOpenai" class="text-[11px] text-carbon-3 mt-1">
+            Enter the name for the stored Admin API key, using 3–64 lowercase letters, digits or hyphens.
+            Save the workspace before using Verify from its Actions menu.
+          </p>
+          <p v-else class="text-[11px] text-carbon-3 mt-1">
             Names the env var that holds the key (never the key itself). Lowercase, digits, hyphen — 3–64 chars.
           </p>
           <p v-if="credInvalid" class="text-[11px] text-rag-red mt-1" data-testid="pe-cred-warn">

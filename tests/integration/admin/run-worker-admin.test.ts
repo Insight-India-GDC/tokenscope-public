@@ -12,7 +12,7 @@ let ouId = ''
 let adminId = ''
 let devId = ''
 
-function ev(opts: { session: Session; name: string; origin?: string }) {
+function ev(opts: { session: Session; name: string; origin?: string; body?: unknown }) {
   const headers: Record<string, string> = {
     host: 'localhost:3450',
     origin: opts.origin ?? 'http://localhost:3450',
@@ -24,7 +24,7 @@ function ev(opts: { session: Session; name: string; origin?: string }) {
     path: '/x',
     context: { params: { name: opts.name } },
     node: {
-      req: { method: 'POST', url: '/x', socket: { remoteAddress: '10.1.2.3' }, get headers() { return headers } },
+      req: { method: 'POST', url: '/x', body: opts.body, socket: { remoteAddress: '10.1.2.3' }, get headers() { return headers } },
       res: {
         _headers: {} as Record<string, string | string[]>, statusCode: 200,
         getHeader(n: string) { return this._headers[n.toLowerCase()] },
@@ -130,5 +130,24 @@ describe('POST /admin/workers/[name]/run', () => {
     }
     expect(await auditCount()).toBe(n0 + 1)
     expect((await t.client`SELECT id FROM worker_run WHERE worker_name = 'identity-sync'`).length).toBe(0)
+  })
+
+  it('accepts and audits an inclusive OpenAI closed-day window from the Admin app', async () => {
+    const name = 'openai-workspace-sync'
+    const day = new Date(Date.now() - 14 * 86_400_000).toISOString().slice(0, 10)
+    await expect(runWorker(ev({ session: admin(), name, body: { startDay: day } })))
+      .rejects.toMatchObject({ statusCode: 400 })
+    const today = new Date().toISOString().slice(0, 10)
+    await expect(runWorker(ev({ session: admin(), name, body: { startDay: today, endDay: today } })))
+      .rejects.toMatchObject({ statusCode: 400 })
+
+    expect(await runWorker(ev({ session: admin(), name, body: { startDay: day, endDay: day } })))
+      .toMatchObject({ worker: name })
+    expect((await auditRows()).at(-1)?.payload).toMatchObject({
+      worker: name, trigger: 'ui', start_day: day, end_day: day,
+    })
+    expect(await t.client`SELECT status FROM worker_run WHERE worker_name = ${name}`).toEqual([
+      { status: 'success' },
+    ])
   })
 })

@@ -11,6 +11,9 @@ import {
 } from '../utils/governance-settings'
 import { reconcileUnaccountedUsage } from '../usage/unaccounted-reconciliation'
 import { detectOverEmission } from '../usage/over-emission-detection'
+import { runProviderTransform } from './provider-transform'
+import { sourceForGithubEnterprise } from './provider-transform-github'
+import { runCopilotPoolBill, type BillingReportClient } from './copilot-pool-bill'
 
 type Db = PostgresJsDatabase<typeof schema>
 
@@ -23,6 +26,8 @@ export interface ReconcileBackfillResult {
   requestId: string | null
   status: 'succeeded' | 'failed' | 'running' | null
   rowsWritten: number
+  unasserted?: number
+  monthsRecomputed?: string[]
 }
 
 interface ClaimedRequest extends Record<string, unknown> {
@@ -34,6 +39,51 @@ interface ClaimedRequest extends Record<string, unknown> {
   cursor_date: string
 }
 
+function monthStartOf(day: string): string {
+  return `${day.slice(0, 7)}-01`
+}
+
+async function finishGithubBackfill(
+  db: Db,
+  req: { id: string; external_ref: string; start_date: string; end_date: string },
+  changedMonths: string[],
+  now: Date,
+  billingClient: BillingReportClient | undefined,
+): Promise<{ monthsRecomputed: string[] }> {
+  const [ent] = [
+    ...(await db.execute<{ id: string; pooled: boolean }>(sql`
+      SELECT id::text AS id, reconciliation_mode = 'reconciled' AS pooled FROM provider_enterprise
+       WHERE provider = 'github' AND lower(external_id) = lower(${req.external_ref})`)),
+  ]
+  // why(invariant): only a reconciled enterprise has a pooled bill to split; any other has no overage split to recompute.
+  if (!ent?.pooled) return { monthsRecomputed: [] }
+  // why(invariant): an earlier request of this enterprise whose recompute failed still owes its months, so they are carried until one succeeds.
+  const owed = [
+    ...(await db.execute<{ m: string }>(sql`
+      SELECT DISTINCT m::text AS m
+        FROM reconciliation_backfill_request r, unnest(r.changed_months) AS m
+       WHERE r.provider = 'github' AND lower(r.external_ref) = lower(${req.external_ref})
+         AND r.status = 'failed' AND r.id <> ${req.id}::uuid`)),
+  ].map((r) => r.m)
+  const months = [...new Set([...changedMonths, ...owed])].sort()
+  if (months.length === 0) return { monthsRecomputed: [] }
+  const [floor] = [
+    ...(await db.execute<{ through: string | null }>(sql`
+      SELECT archived_through::text AS through FROM provider_usage_archive_state WHERE id = 'singleton'`)),
+  ]
+  // why(invariant): recording a month is a snapshot, not a lock, so a recorded month is recomputed like any other; the pool worker refuses a month that starts below the archive floor as a late arrival.
+  const recomputable = months.filter((m) => !floor?.through || m >= floor.through)
+  const pool = await runCopilotPoolBill(db, { now, enterpriseId: ent.id, explicitMonths: months, clientOverride: billingClient })
+  if (pool.enterprisesConsidered !== 1 || pool.enterprisesErrored > 0 || pool.overageAllocationsComputed < recomputable.length) {
+    throw new Error(`the Copilot overage split could not be recomputed for ${months.join(', ')}; request the backfill again`)
+  }
+  await db.execute(sql`
+    UPDATE reconciliation_backfill_request SET changed_months = '{}'
+     WHERE provider = 'github' AND lower(external_ref) = lower(${req.external_ref})
+       AND (status = 'failed' OR id = ${req.id}::uuid) AND changed_months <> '{}'`)
+  return { monthsRecomputed: recomputable }
+}
+
 function addDays(iso: string, n: number): string {
   const d = new Date(`${iso}T00:00:00.000Z`)
   d.setUTCDate(d.getUTCDate() + n)
@@ -42,7 +92,7 @@ function addDays(iso: string, n: number): string {
 
 export async function runReconciliationBackfill(
   db: Db,
-  opts?: { now?: Date; runId?: string | null; budgetMs?: number },
+  opts?: { now?: Date; runId?: string | null; budgetMs?: number; billingClient?: BillingReportClient },
 ): Promise<ReconcileBackfillResult> {
   const now = opts?.now ?? new Date()
   const runId = opts?.runId ?? null
@@ -92,23 +142,63 @@ export async function runReconciliationBackfill(
     while (cursor <= req.end_date) {
       const chunkEnd = addDays(cursor, BACKFILL_CHUNK_DAYS - 1)
       const sliceEnd = chunkEnd < req.end_date ? chunkEnd : req.end_date
-      const lines = await adapter.pull({ startDate: cursor, endDate: sliceEnd })
-      const r = await runReconcileEngine(db, lines, { now, runId, epsilonUsd, lagBufferHours })
+      const slice = { startDate: cursor, endDate: sliceEnd, now }
+      const pulled = adapter.pullWithAssertions
+        ? await adapter.pullWithAssertions(slice)
+        : { lines: await adapter.pull(slice), assertions: undefined }
+      const r = await runReconcileEngine(db, pulled.lines, {
+        now,
+        runId,
+        epsilonUsd,
+        lagBufferHours,
+        assertions: pulled.assertions,
+      })
       rowsThisRun += r.recordsWritten
       cursor = addDays(sliceEnd, 1)
+      const months = [...new Set(r.changedDays.map(monthStartOf))]
+      // why(invariant): a backfill runs in slices across worker runs, so what each slice learns is kept on the request until it finishes.
       await db.execute(sql`
         UPDATE reconciliation_backfill_request
-        SET cursor_date = ${cursor}::date, rows_written = rows_written + ${r.recordsWritten}, claimed_at = now()
+        SET cursor_date = ${cursor}::date, rows_written = rows_written + ${r.recordsWritten}, claimed_at = now(),
+            unasserted = unasserted + ${r.unasserted},
+            changed_months = ARRAY(SELECT DISTINCT m FROM unnest(changed_months || ${sql.param(months)}::text[]::date[]) AS m ORDER BY m)
         WHERE id = ${req.id}::uuid`)
       if (Date.now() >= deadline) break
     }
 
     if (cursor > req.end_date) {
       const window = { startDate: req.start_date, endDate: req.end_date }
+      // why(invariant): the facts come first, since a residual's gap reason is read from them; the window reaches past the scheduled transform's 30 days, and a day it emptied has its facts pruned.
+      if (req.provider === 'github') {
+        await runProviderTransform(db, {
+          startingAt: req.start_date,
+          endingAt: req.end_date,
+          source: sourceForGithubEnterprise(req.external_ref),
+        })
+      }
       await reconcileUnaccountedUsage(db, window)
       await detectOverEmission(db, { ...window, dispatchPersonalPrompts: false })
+      const [kept] = [
+        ...(await db.execute<{ unasserted: number; changed_months: string[] }>(sql`
+          SELECT unasserted, changed_months::text[] AS changed_months
+            FROM reconciliation_backfill_request WHERE id = ${req.id}::uuid`)),
+      ]
+      const unasserted = Number(kept?.unasserted ?? 0)
+      const finished =
+        req.provider === 'github'
+          ? await finishGithubBackfill(db, req, kept?.changed_months ?? [], now, opts?.billingClient)
+          : { monthsRecomputed: [] }
+      // why(invariant): a backfill never reports success over days it could not fetch whole; what it did replace is still carried downstream above.
+      if (unasserted > 0) {
+        const message = `${unasserted} login-day(s) were not returned whole by GitHub and were left as stored; request the backfill again`
+        await db.execute(sql`
+          UPDATE reconciliation_backfill_request SET status = 'failed', finished_at = now(), error = ${message}
+          WHERE id = ${req.id}::uuid`)
+        console.warn(`[reconciliation-backfill] request ${req.id} (${req.provider}:${req.external_ref}): ${message}`)
+        return { claimed: 1, requestId: req.id, status: 'failed', rowsWritten: rowsThisRun, unasserted, ...finished }
+      }
       await db.execute(sql`UPDATE reconciliation_backfill_request SET status = 'succeeded', finished_at = now() WHERE id = ${req.id}::uuid`)
-      return { claimed: 1, requestId: req.id, status: 'succeeded', rowsWritten: rowsThisRun }
+      return { claimed: 1, requestId: req.id, status: 'succeeded', rowsWritten: rowsThisRun, unasserted, ...finished }
     }
     return { claimed: 1, requestId: req.id, status: 'running', rowsWritten: rowsThisRun }
   } catch (err) {

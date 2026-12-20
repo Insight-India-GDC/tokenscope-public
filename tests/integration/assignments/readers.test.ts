@@ -16,10 +16,8 @@ import {
   completeCostCentreProjectResiduals,
   completeOneProjectSpend,
   completeProjectAxisPopulation,
-  completeProjectModelMix,
   completeProjectPeople,
   completeProjectSpend,
-  completeProjectSpendByActivity,
   completeProjectDailySpend,
   completeTeammateProjectSpend,
   projectAssignedFreshness,
@@ -36,6 +34,7 @@ import { fetchOverSoftCap } from '../../../server/reporting/engine/over-soft-cap
 import { fetchUnitPeopleUsage } from '../../../server/reporting/unit-people'
 import { resetReportCache } from '../../../server/reporting/report-cache'
 import { tagUnaccountedTx } from '../../../server/utils/tag-unaccounted'
+import { projectModelMix, projectModelSeriesPair, projectSeriesPairAndTaggedDays, projectSpendByActivity, projectTaggedDays } from '../helpers/project-spend'
 
 type Handler = (e: H3Event) => unknown
 
@@ -574,6 +573,52 @@ describe('the project pages read assigned usage from the daily rollup', () => {
     expect(fresh.get(P)?.asOf).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/)
   })
 
+  it('the burn card\'s tagged days from the series scan are the tagged-days read, day for day, and the series is the pair\'s', async () => {
+    const a = { startIso: `${D2}T00:00:00.000Z`, endIso: WINDOW.endIso }
+    for (const opts of [ONE_PROJECT_PAGE, {}]) {
+      for (const [page, burn] of [[a, WINDOW], [WINDOW, a]] as const) {
+        const [sa, sb, tagged] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, opts)
+        const [pa, pb] = await projectModelSeriesPair(t.db, P, page, burn, opts)
+        expect(sa).toEqual(pa)
+        expect(sb).toEqual(pb)
+        expect([...tagged].sort()).toEqual([...(await projectTaggedDays(t.db, P, burn, opts))].sort())
+      }
+    }
+    const [, series, tagged] = await projectSeriesPairAndTaggedDays(t.db, P, a, WINDOW, ONE_PROJECT_PAGE)
+    expect(series.length).toBeGreaterThan(0)
+    expect(tagged.size).toBeGreaterThan(0)
+    expect([...tagged].every((d) => d >= D0 && d <= D2)).toBe(true)
+  })
+
+  it('with a member gate that starts between the two windows, the combined read matches the separate reads (both series and the tagged days) in both orders, while a late tag is in the lane but not yet in the rollup', async () => {
+    const early = { startIso: `${D0}T00:00:00.000Z`, endIso: WINDOW.endIso }
+    const late = { startIso: `${D1}T00:00:00.000Z`, endIso: WINDOW.endIso }
+    const gated = {
+      ...ONE_PROJECT_PAGE,
+      own: { settledThrough: D2, todayUtc: day(0), spanStart: D1, members: [who.c1!], archiveFloor: null },
+    }
+    const [row] = await t.client<{ computed_at: string }[]>`
+      SELECT computed_at::text AS computed_at FROM unaccounted_usage
+       WHERE teammate_id = ${who.c1!}::uuid AND day = ${D2}::date AND project_id IS NULL`
+    await t.client`UPDATE unaccounted_usage SET project_id = ${P}::uuid, project_basis = 'person-tag', computed_at = now()
+      WHERE teammate_id = ${who.c1!}::uuid AND day = ${D2}::date AND project_id IS NULL`
+    try {
+      expect([...(await projectTaggedDays(t.db, P, late, {}))]).toContain(D2)
+      expect([...(await projectTaggedDays(t.db, P, late, gated))]).not.toContain(D2)
+      for (const [page, burn] of [[early, late], [late, early]] as const) {
+        const [sa, sb, tagged] = await projectSeriesPairAndTaggedDays(t.db, P, page, burn, gated)
+        const [pa, pb] = await projectModelSeriesPair(t.db, P, page, burn, gated)
+        expect(sa).toEqual(pa)
+        expect(sb).toEqual(pb)
+        expect([...tagged].sort()).toEqual([...(await projectTaggedDays(t.db, P, burn, gated))].sort())
+      }
+    } finally {
+      await t.client`UPDATE unaccounted_usage SET project_id = NULL, project_basis = NULL, computed_at = ${row!.computed_at}::timestamptz
+        WHERE teammate_id = ${who.c1!}::uuid AND day = ${D2}::date AND project_id = ${P}::uuid`
+      await rollupCaughtUp()
+    }
+  })
+
   it('takes the rollup only inside the width the last sweep regenerated (issue 751)', async () => {
     const w = { startIso: `${day(-50)}T00:00:00.000Z`, endIso: NOW_ISO }
     const [saved] = await t.client<{ value: string }[]>`
@@ -759,11 +804,11 @@ describe('the project pages read assigned usage from the daily rollup', () => {
     expect(page.members).toEqual(live.members)
     const line = (a: (typeof live.assigned)[number]) => ({ ...a, lastEvent: a.lastEvent?.slice(0, 10) })
     expect(page.assigned.map(line)).toEqual(live.assigned.map(line))
-    expect(await completeProjectModelMix(t.db, P, WINDOW, ONE_PROJECT_PAGE)).toEqual(await completeProjectModelMix(t.db, P, WINDOW))
-    const byActivity = (rows: Awaited<ReturnType<typeof completeProjectSpendByActivity>>) =>
+    expect(await projectModelMix(t.db, P, WINDOW, ONE_PROJECT_PAGE)).toEqual(await projectModelMix(t.db, P, WINDOW))
+    const byActivity = (rows: Awaited<ReturnType<typeof projectSpendByActivity>>) =>
       [...rows].sort((a, b) => String(a.activity).localeCompare(String(b.activity)))
-    expect(byActivity(await completeProjectSpendByActivity(t.db, P, WINDOW, ONE_PROJECT_PAGE))).toEqual(
-      byActivity(await completeProjectSpendByActivity(t.db, P, WINDOW)),
+    expect(byActivity(await projectSpendByActivity(t.db, P, WINDOW, ONE_PROJECT_PAGE))).toEqual(
+      byActivity(await projectSpendByActivity(t.db, P, WINDOW)),
     )
   })
 

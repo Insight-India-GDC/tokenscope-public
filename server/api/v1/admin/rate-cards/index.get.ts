@@ -11,6 +11,8 @@ interface Row extends Record<string, unknown> {
   region_id: string | null
   region_code: string | null
   cou_id: string | null
+  cou_name: string | null
+  cou_code: string | null
   effective: string
   basis: string
   provenance: Record<string, unknown>
@@ -32,6 +34,8 @@ export default defineEventHandler(async (event) => {
              rc.region_id::text AS region_id,
              r.code AS region_code,
              rc.cou_id::text AS cou_id,
+             bu.display_name AS cou_name,
+             bu.code AS cou_code,
              rc.effective::text AS effective,
              rc.basis,
              rc.provenance,
@@ -41,6 +45,7 @@ export default defineEventHandler(async (event) => {
              EXISTS (SELECT 1 FROM attribution_record ar WHERE ar.rate_card_id = rc.id) AS in_use
         FROM rate_card rc
         LEFT JOIN region r ON r.id = rc.region_id
+        LEFT JOIN org_unit bu ON bu.id = rc.cou_id
        WHERE (${regionUnbounded} OR rc.region_id IS NULL OR rc.region_id = ${caller.regionId}::uuid)
        ORDER BY rc.scope_key, lower(rc.effective) DESC, rc.version DESC
     `)
@@ -57,6 +62,8 @@ export default defineEventHandler(async (event) => {
         region_id: row.region_id,
         region_code: row.region_code,
         cou_id: row.cou_id,
+        cou_name: row.cou_name,
+        cou_code: row.cou_code,
         effective: row.effective,
         effective_from: from,
         effective_to: to,

@@ -92,6 +92,7 @@ const body = {
   marketplace_name: 'acme-ts',
   claude_plugin: 'acme-tokenscope',
   copilot_plugin: 'acme-tokenscope-copilot',
+  codex_plugin: 'acme-tokenscope-codex',
   enabled_clients: ['claude-code'],
   support_url: 'https://help.acme.example/tokenscope',
 }
@@ -120,7 +121,8 @@ describe('no row ⇒ defaults', () => {
       marketplace_name: 'tokenscope',
       claude_plugin: 'tokenscope',
       copilot_plugin: 'tokenscope-copilot',
-      enabled_clients: ['claude-code', 'copilot-cli'],
+      codex_plugin: 'tokenscope',
+      enabled_clients: ['claude-code', 'copilot-cli', 'codex'],
       support_url: null,
       updated_by: null,
       updated_at: null,
@@ -136,7 +138,8 @@ describe('no row ⇒ defaults', () => {
       marketplaceName: 'tokenscope',
       claudePlugin: 'tokenscope',
       copilotPlugin: 'tokenscope-copilot',
-      enabledClients: ['claude-code', 'copilot-cli'],
+      codexPlugin: 'tokenscope',
+      enabledClients: ['claude-code', 'copilot-cli', 'codex'],
       supportUrl: null,
       origin: 'https://tokenscope.acme.example',
       originMissingReason: null,
@@ -173,6 +176,8 @@ describe('PUT /admin/settings/client-connection', () => {
     ['shell metacharacters in the source', { marketplace_source: 'acme/repo;id' }],
     ['a non-https git URL', { marketplace_source: 'http://git.acme.example/repo' }],
     ['an uppercase plugin name', { claude_plugin: 'TokenScope' }],
+    ['a bad codex plugin name', { codex_plugin: 'Codex Plugin' }],
+    ['a missing codex plugin name', { codex_plugin: undefined }],
     ['a bad ref', { marketplace_ref: '../x' }],
     ['no clients', { enabled_clients: [] }],
     ['an http support link', { support_url: 'http://help.acme.example' }],
@@ -203,9 +208,18 @@ describe('PUT /admin/settings/client-connection', () => {
       marketplaceName: 'acme-ts',
       claudePlugin: 'acme-tokenscope',
       copilotPlugin: 'acme-tokenscope-copilot',
+      codexPlugin: 'acme-tokenscope-codex',
       enabledClients: ['claude-code'],
       supportUrl: 'https://help.acme.example/tokenscope',
     })
+  })
+
+  it('a platform admin can offer Codex and the choice round-trips', async () => {
+    const r = await adminPut(ev({ method: 'PUT', body: { ...body, enabled_clients: ['codex', 'claude-code'] }, session: platform() }))
+    expect(r).toMatchObject({ enabled_clients: ['claude-code', 'codex'], codex_plugin: 'acme-tokenscope-codex' })
+    const cfg = await configGet(ev({ method: 'GET', session: dev() }))
+    expect(cfg).toMatchObject({ enabledClients: ['claude-code', 'codex'], codexPlugin: 'acme-tokenscope-codex' })
+    await adminPut(ev({ method: 'PUT', body, session: platform() }))
   })
 
   it('a second save updates the single row and audits the previous values', async () => {
@@ -270,5 +284,7 @@ describe('mig 0151 constraints', () => {
     await expect(t.client`UPDATE client_connection_setting SET marketplace_source = 'https://h.example/a/%PATH%'`).rejects.toThrow()
     await expect(t.client`UPDATE client_connection_setting SET enabled_clients = ARRAY['cursor']`).rejects.toThrow()
     await expect(t.client`UPDATE client_connection_setting SET claude_plugin = 'Bad Name'`).rejects.toThrow()
+    await expect(t.client`UPDATE client_connection_setting SET codex_plugin = 'Bad Name'`).rejects.toThrow()
+    await t.client`UPDATE client_connection_setting SET enabled_clients = ARRAY['claude-code','codex']`
   })
 })

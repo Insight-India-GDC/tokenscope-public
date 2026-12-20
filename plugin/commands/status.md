@@ -107,6 +107,28 @@ Also:
 - **Last recorded failure**: if `last_failure` is non-null, surface it (HTTP
   `last_failure.http_status`: `last_failure.message` at `last_failure.ts`). Even
   if the live probe now succeeds, a recent sentinel means emission flapped.
+- **Automatic work sources (`work_sources`)**: two optional sources say what
+  the work is, with no extra effort from the developer: `detection` (the plugin
+  reads the git branch, commit subjects, file names and command names, never
+  code or prompts, and uses no model) and `assistant` (the chat's model is asked
+  to report changes of work). An admin switches each on or off for the
+  organisation (detection starts on for new installs). Quote `work_sources.detection.message` and
+  `work_sources.assistant.message`: org on or off, whether they opted out, and
+  the effective result. `known` false means TokenScope could not be asked.
+  To change their own choice (only theirs; it cannot turn on what the
+  organisation has off), when they ask, run one of:
+
+  ```bash
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" --detection off
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" --detection on
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" --assistant off
+  node "${CLAUDE_PLUGIN_ROOT}/scripts/status.mjs" --assistant on
+  ```
+
+  It prints only `work_sources` with `changed: true`; confirm the new state in
+  one line. An `error` means the choice was not saved. Detection works on
+  Node devices only. Anything the developer sets with `/tokenscope:activity`
+  always wins over both.
 - For the attribution view (recent sessions / what's attributed) use the
   **`my_usage`** MCP tool or the TokenScope **web dashboard**.
 - If `emitting` is false but they just set up: tell them to restart Claude Code.

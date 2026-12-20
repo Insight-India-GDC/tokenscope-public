@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { OutlookBudgetChange, OutlookChart } from '#shared/schemas/project-outlook'
+import { monthShort } from '#shared/format/month-words'
 import { compactUsd } from '../ai-budget/chart-geometry'
 import { buildOutlookGeometry } from './outlook-geometry'
 
@@ -17,7 +18,16 @@ const periodEdge = (c: OutlookBudgetChange) => c.kind === 'ended' || c.kind === 
 const askedWords = (c: OutlookBudgetChange) => (periodEdge(c) ? '' : c.via === 'request' ? (c.asked_by ?? 'not recorded') : 'no request, set directly')
 const approvedWords = (c: OutlookBudgetChange) => (periodEdge(c) ? '' : (c.approved_by ?? 'not recorded'))
 const signedUsd = (v: string) => `${Number(v) < 0 ? '-' : '+'}${wholeUsd(Math.abs(Number(v)))}`
-const moved = (c: OutlookBudgetChange) => `budget ${Number(c.amount_usd) < 0 ? 'down' : 'up'} ${wholeUsd(Math.abs(Number(c.amount_usd)))} to ${wholeUsd(c.budget_after_usd)}`
+// why(invariant): on a frame of several months the line is a running total, so a change names its amount a month to keep it apart from the line's level
+const aMonth = () => (props.chart.budget_running ? ' a month' : '')
+// why(invariant): a month is a UTC bucket named from its own YYYY-MM, never through a clock or a time zone.
+const monthWords = (m: string) => `${monthShort(Number(m.slice(5, 7))) ?? m} ${m.slice(0, 4)}`
+// why(invariant): on a frame of several months a change takes effect from a month (an end mid-month from the month after) and states that month's budget, so two changes in one month each name the month's total rather than a level for one day.
+const moved = (c: OutlookBudgetChange) => {
+  const dir = `budget ${Number(c.amount_usd) < 0 ? 'down' : 'up'} ${wholeUsd(Math.abs(Number(c.amount_usd)))}${aMonth()}`
+  return c.month ? `${dir} from ${monthWords(c.month)} (${monthWords(c.month)}: ${wholeUsd(c.budget_after_usd)} a month)` : `${dir} to ${wholeUsd(c.budget_after_usd)}${aMonth()}`
+}
+const afterHeading = computed(() => (props.chart.budget_running ? "Month's budget" : 'Budget after'))
 const changeWords = (c: OutlookBudgetChange) =>
   periodEdge(c)
     ? `${c.label}: ${c.kind === 'ended' ? 'Budget period ended' : 'Budget period began'}, ${moved(c)}.`
@@ -28,14 +38,47 @@ const CHAR_PX = 6.6
 // why(invariant): a change on the chart's last day gets no label of its own: the axis already names that day and the list under the chart gives the amount, and a label there lands on the axis label
 const labelled = (c: OutlookBudgetChange) => c.x < props.chart.days_total - 1
 const markText = (c: OutlookBudgetChange) => `${signedUsd(c.amount_usd)}, ${c.label}`
-// why(invariant): a mark label that would share space with the line's own "Budget" label, on either side of its mark, goes below the mark instead
-const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i: number, end: { usd: number; y: number } | null | undefined) => {
+// why(invariant): a mark paints to 7.25 px (r 6 plus half its 2.5 stroke); labels keep a further 1.25 px clear of it
+const MARK_R = 6 + 2.5
+const LABEL_ABOVE = 12
+const LABEL_BELOW = 3
+const plotY = (y: number) => Math.min(baseY - LABEL_BELOW, Math.max(LAYOUT.top + LABEL_ABOVE, y))
+// why(invariant): the line's "Budget" label takes the first place that touches no change mark and stays inside the plot: over its line at the right edge, then left of the marks there, then higher or lower at either, nearest first; with no such place it stays at the right edge inside the plot
+const budgetLabel = computed(() => {
+  const end = g.value.budgetEnd
+  if (!end) return null
+  const text = `Budget ${wholeUsd(end.usd)}`
+  const width = text.length * CHAR_PX * 1.1
+  const marks = g.value.budgetMarks
+  const edge = LAYOUT.width - LAYOUT.right - 2
+  const fits = (right: number, y: number) =>
+    right - width >= LAYOUT.left + 2 &&
+    y - LABEL_ABOVE >= LAYOUT.top &&
+    y + LABEL_BELOW <= baseY &&
+    marks.every((m) => m.x + MARK_R < right - width || m.x - MARK_R > right || m.y + MARK_R < y - LABEL_ABOVE || m.y - MARK_R > y + LABEL_BELOW)
+  const home = end.y - 6
+  let shifted = edge
+  for (const m of [...marks].sort((a, b) => b.x - a.x)) {
+    if (m.x + MARK_R >= shifted - width && m.x - MARK_R <= shifted && m.y + MARK_R >= home - LABEL_ABOVE && m.y - MARK_R <= home + LABEL_BELOW) shifted = m.x - MARK_R - 2
+  }
+  const candidates: [number, number][] = [[edge, home], [shifted, home]]
+  for (let step = 1; step * 4 <= LAYOUT.height; step++) {
+    candidates.push([edge, home - step * 4], [edge, home + step * 4], [shifted, home - step * 4], [shifted, home + step * 4])
+  }
+  const [x, y] = candidates.find(([r, yy]) => fits(r, yy)) ?? [edge, plotY(home)]
+  return { text, x, y, left: x - width }
+})
+// why(invariant): a mark label that would share space with the "Budget" label goes below its mark, else above the "Budget" label, else stays above its mark; each place is checked against the label and the plot
+const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i: number) => {
   const above = m.y - 9 - (i % 2) * 13
-  if (!end) return above
+  const label = budgetLabel.value
+  if (!label) return above
   const width = markText(m.change).length * CHAR_PX
   const left = markAnchor(m.x) === 'end' ? m.x - 9 - width : m.x + 9
-  const budgetLeft = LAYOUT.width - LAYOUT.right - 2 - `Budget ${wholeUsd(end.usd)}`.length * CHAR_PX * 1.1
-  return left + width > budgetLeft && Math.abs(above - (end.y - 6)) < 16 ? m.y + 20 : above
+  const clear = (y: number) =>
+    left + width <= label.left || left >= label.x || y + LABEL_BELOW <= label.y - LABEL_ABOVE || y - LABEL_ABOVE >= label.y + LABEL_BELOW
+  const inPlot = (y: number) => y - LABEL_ABOVE >= LAYOUT.top && y + LABEL_BELOW <= baseY
+  return [above, m.y + 20, label.y - LABEL_ABOVE - LABEL_BELOW - 2].find((y) => clear(y) && inPlot(y)) ?? above
 }
 </script>
 
@@ -71,12 +114,12 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
       <path v-if="g.pacePath" :d="g.pacePath" fill="none" stroke="currentColor" stroke-opacity="0.55" stroke-width="2" data-testid="outlook-pace" />
       <g v-if="g.budgetPath" data-testid="outlook-budget-steps">
         <path :d="g.budgetPath" fill="none" stroke="var(--color-brand-heart, currentColor)" stroke-width="2" stroke-dasharray="6 4" data-testid="outlook-budget-line" />
-        <text :x="LAYOUT.width - LAYOUT.right - 2" :y="(g.budgetEnd?.y ?? 0) - 6" text-anchor="end" font-size="12" fill="var(--color-brand-heart, currentColor)">Budget {{ wholeUsd(g.budgetEnd?.usd ?? 0) }}</text>
+        <text v-if="budgetLabel" :x="budgetLabel.x" :y="budgetLabel.y" text-anchor="end" font-size="12" fill="var(--color-brand-heart, currentColor)" data-testid="outlook-budget-label">{{ budgetLabel.text }}</text>
         <g v-for="(m, i) in g.budgetMarks" :key="m.change.day + i" :data-testid="`outlook-budget-mark-${i}`">
           <title>{{ changeWords(m.change) }}</title>
           <line :x1="m.x" :x2="m.x" :y1="m.y + 6" :y2="baseY" stroke="var(--color-brand-heart, currentColor)" stroke-dasharray="2 3" stroke-opacity="0.7" />
           <circle :cx="m.x" :cy="m.y" r="6" fill="white" stroke="var(--color-brand-heart, currentColor)" stroke-width="2.5" />
-          <text v-if="labelled(m.change)" :x="m.x + (markAnchor(m.x) === 'end' ? -9 : 9)" :y="markLabelY(m, i, g.budgetEnd)" :text-anchor="markAnchor(m.x)" font-size="11" fill="currentColor">{{ markText(m.change) }}</text>
+          <text v-if="labelled(m.change)" :x="m.x + (markAnchor(m.x) === 'end' ? -9 : 9)" :y="markLabelY(m, i)" :text-anchor="markAnchor(m.x)" font-size="11" fill="currentColor">{{ markText(m.change) }}</text>
         </g>
       </g>
       <g v-else-if="g.budgetY !== null">
@@ -116,12 +159,12 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
           </tbody>
         </table>
         <table v-if="chart.budget_changes && chart.budget_changes.length > 0" class="w-full text-[13px] tabular-nums mt-3" data-testid="outlook-budget-changes-table">
-          <caption class="sr-only">Each approved change to the budget inside this period: the day, the amount added, the budget after it, who asked and who approved.</caption>
+          <caption class="sr-only">Each approved change to the budget inside this period: the day, the amount a month added, the budget a month after it, who asked and who approved.</caption>
           <thead>
             <tr class="text-left text-carbon-2">
               <th scope="col" class="py-1 pr-3">Budget changed</th>
               <th scope="col" class="py-1 pr-3 text-right">Change</th>
-              <th scope="col" class="py-1 pr-3 text-right">Budget after</th>
+              <th scope="col" class="py-1 pr-3 text-right">{{ afterHeading }}</th>
               <th scope="col" class="py-1 pr-3">Asked by</th>
               <th scope="col" class="py-1">Approved by</th>
             </tr>
@@ -130,7 +173,7 @@ const markLabelY = (m: { x: number; y: number; change: OutlookBudgetChange }, i:
             <tr v-for="(c, i) in chart.budget_changes" :key="c.day + i" class="border-t border-calm-2">
               <th scope="row" class="py-1 pr-3 text-left font-medium">{{ c.label }}<span v-if="kindWords(c)" class="block font-normal text-carbon-3">{{ kindWords(c) }}</span></th>
               <td class="py-1 pr-3 text-right">{{ signedUsd(c.amount_usd) }}</td>
-              <td class="py-1 pr-3 text-right">{{ wholeUsd(c.budget_after_usd) }}</td>
+              <td class="py-1 pr-3 text-right">{{ wholeUsd(c.budget_after_usd) }}<span v-if="c.month" class="block font-normal text-carbon-3">{{ monthWords(c.month) }}</span></td>
               <td class="py-1 pr-3">{{ askedWords(c) }}</td>
               <td class="py-1">{{ approvedWords(c) }}</td>
             </tr>

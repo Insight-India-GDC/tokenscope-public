@@ -114,9 +114,11 @@ The helper redeems the handoff code and:
    fields in place on a same-environment re-run, writing a clean config on a
    cross-environment move).
 2. Turns on Copilot's extensions feature (`enabledFeatureFlags.EXTENSIONS` in
-   Copilot's `settings.json`, with `extensions.mode: load_only` unless the user chose
-   a mode; the helper prints the mode in effect), so the plugin's usage extension
-   captures each model call's usage. Tell the user, in these words or close to them:
+   Copilot's `settings.json`; the helper sets no extension mode. If the file has
+   `extensions.mode` of `load_only` or `disabled`, or `extensions.enabled: false`,
+   Copilot reads that as off and the helper changes nothing: it prints what to edit,
+   namely set `extensions.enabled` to `true` and delete that `mode`), so the plugin's
+   usage extension captures each model call's usage. Tell the user, in these words or close to them:
    "Setup turned on Copilot extensions so TokenScope can see your usage. This also
    lets a repository you trust in Copilot run its own extensions, the same way it
    can already run its hooks."
@@ -141,6 +143,23 @@ user, in these words or close to them (one short line each):
   TokenScope about 5 minutes after you use Copilot."
 - **Next:** "To bill a repo to a project, run the `project` skill in that repo.
   Usage anywhere else shows as untagged until you tag it."
+
+Then give this notice once, in plain words, because automatic classification is on
+unless the organisation switched it off:
+
+> **What TokenScope reads and sends.** To place your work in a project and say what
+> it was for (Development, Testing, Review and so on) without you tagging anything,
+> the plugin looks at your git branch name, the subjects of the commits you make, the
+> commands you run and the paths of the files you edit, all matched on your machine (in
+> Claude Code it also reads, from the session log, only the time of the message that asked
+> for each tool call). It never
+> reads or sends code, prompts, replies or command output. It sends only labels: an
+> activity, a use case, the work item (the repository's name and an issue number from
+> the branch, such as `web-app#42`), the time the work started, and a one-way hash of
+> your repository's remote address and of `TOKENSCOPE_PROJECT` when you set it. It
+> never sends a file, path, command or remote address. Your organisation can turn this
+> off in Admin, and you can turn it off for yourself at any time.
+> To turn it off for yourself, ask the **status** skill to run `status.mjs --detection off`.
 
 Background for you (do not recite it; use it to answer questions):
 

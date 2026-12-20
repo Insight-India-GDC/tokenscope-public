@@ -423,3 +423,35 @@ describe('ScopeHero — the SINGLE-REGION payload gets the identical row', () =>
     expect(t.find('[data-testid="kpi-note"]').text()).toBe('21% top 1% · 44% top 5% · 60% top 10%')
   })
 })
+
+describe('ScopeHero — the chargeable copy follows who can be billed', () => {
+  const NOTE = 'No chargeable Copilot organisation is connected, so there is no billed Copilot amount.'
+  const mountWith = (copilot: Record<string, unknown>) =>
+    mount(ScopeHero, { props: { report: makeReport({ copilot: copilot as AcrossReport['copilot'] }), lane: 'chargeback' }, global })
+
+  it('with every connected organisation NFR, names that and says chargeable is Anthropic only', () => {
+    const w = mountWith({ mode: 'chargeback', pending: false, noChargeableOrg: NOTE, chargeableUsd: null })
+    expect(w.find('[data-testid="scope-chargeback-no-chargeable-org-note"]').text()).toBe(`${NOTE} Chargeable is Anthropic only.`)
+    expect(w.find('[data-testid="scope-kpi-chargeable"]').text()).toContain('no chargeable organisation connected')
+  })
+
+  it('a period that holds a chargeable Copilot bill is not called Anthropic only, whatever is connected today', () => {
+    const w = mountWith({ mode: 'chargeback', pending: false, noChargeableOrg: NOTE, chargeableUsd: 3000 })
+    expect(w.find('[data-testid="scope-chargeback-no-chargeable-org-note"]').exists()).toBe(false)
+    expect(w.find('[data-testid="scope-kpi-chargeable"]').text()).not.toContain('Anthropic only')
+  })
+
+  it('names it before "pending validation", and drops the pending badge it would contradict', () => {
+    const w = mountWith({ mode: 'pool-utilisation', pending: true, noChargeableOrg: NOTE, chargeableUsd: null })
+    expect(w.find('[data-testid="scope-chargeback-no-chargeable-org-note"]').exists()).toBe(true)
+    expect(w.find('[data-testid="scope-chargeback-pending-note"]').exists()).toBe(false)
+    expect(w.find('[data-testid="scope-copilot-pending"]').exists()).toBe(false)
+  })
+
+  it('with a chargeable organisation the copy is what it was', () => {
+    const w = mountWith({ mode: 'pool-utilisation', pending: true, noChargeableOrg: null, chargeableUsd: null })
+    expect(w.find('[data-testid="scope-chargeback-no-chargeable-org-note"]').exists()).toBe(false)
+    expect(w.find('[data-testid="scope-chargeback-pending-note"]').exists()).toBe(true)
+    expect(w.find('[data-testid="scope-copilot-pending"]').exists()).toBe(true)
+  })
+})

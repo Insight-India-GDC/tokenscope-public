@@ -11,7 +11,7 @@ import { advisoryXactLock } from '../../../db/advisory-lock'
 export const MAX_SELF_LINKED_IDENTITIES = 10
 
 const Body = z.object({
-  system: z.enum(['claude-code', 'github', 'copilot-cli', 'other']),
+  system: z.enum(['claude-code', 'github', 'copilot-cli', 'openai', 'other']),
   identifier: z.string().min(3).max(200).regex(/^[\w.@+-]+$/, 'invalid identifier characters'),
   identifier_kind: z.enum(['email', 'username']).default('email'),
 })

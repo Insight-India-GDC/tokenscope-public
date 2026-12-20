@@ -2,7 +2,7 @@ import { existsSync, readdirSync, readFileSync, statSync } from 'node:fs'
 import { extname, join, relative, sep } from 'node:path'
 import ts from 'typescript'
 
-export const TRUST_DIRS = ['plugin/scripts', 'plugin/hooks', 'copilot-plugin/scripts', 'copilot-plugin/hooks', 'copilot-plugin/extensions']
+export const TRUST_DIRS = ['plugin/scripts', 'plugin/hooks', 'copilot-plugin/scripts', 'copilot-plugin/hooks', 'copilot-plugin/extensions', 'codex-plugin/scripts']
 const EXTENSIONS = new Set(['.mjs', '.js', '.ts', '.cjs'])
 const OS_MODULES = new Set(['os', 'node:os'])
 const EXEMPT_RE = /\/\/\s*(?:trust-ok|homedir-ok):\s*\S/

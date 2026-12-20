@@ -4,7 +4,11 @@ import { BUDGET_TOOLS, type BudgetToolKey } from '../../shared/schemas/ai-budget
 import { shiftUtcDay, utcDaysInMonth } from '../../shared/reports/clock'
 import type { ChartDay, ForecastDriver, ForecastLine, ToolForecast } from '../../shared/ai-budget/types'
 import { billedSettled } from '../billed/billed-settled'
+import { githubChargeability, githubNotChargeableNote } from '../billed/github-chargeability'
 import { billedAnthropicDaily, billedMicrosoftMonthly, billedMonthly, type MicrosoftMonthRow } from '../billed/billed-series'
+import { CODEX_TOOL } from '../../shared/usage/openai-surface'
+import { rollupUnpricedTokens } from '../usage/codex-pricing'
+import { rollupFrom, wholeCompanyUsage } from '../reporting/engine/scope'
 import { companyMonth, type M365CompanyMonth } from '../m365/company'
 import { isSettled } from '../m365/days'
 import { resolveCopilotRatePlan } from '../governance/copilot-rate-plan'
@@ -46,6 +50,15 @@ export interface ToolRun {
   shapeNotes: string[]
   incomplete: string[]
   noBill: boolean
+  notChargeable: string | null
+}
+
+// why(provider): OpenAI sends no bill. Codex is the usage TokenScope attributed (the usage rollup, current lens), never a ToolRun: it is not in the billed total or the company forecast, as Microsoft's estimate is kept apart.
+export interface CodexUsage {
+  daily: Map<string, number>
+  monthUsd: Map<string, number>
+  unpricedMonths: string[]
+  yearUsd: number
 }
 
 export interface ForecastContext {
@@ -55,6 +68,7 @@ export interface ForecastContext {
   runs: ToolRun[]
   github: { unused: UnusedSeatsResult; seats: { count: number; priceUsd: number | null } | null } | null
   microsoft: { month: M365CompanyMonth; usdPerCredit: number | null; monthRows: MicrosoftMonthRow[] } | null
+  codex: CodexUsage
   drivers: ForecastDriver[]
   driversUnchecked: boolean
   company: ReturnType<typeof companyForecast>
@@ -134,12 +148,37 @@ export function chartDays(
   return out
 }
 
+// why(invariant): Codex tokens with no rate are unpriced: a month holding any is flagged, and one holding only those is unknown, never $0. Days before `today` only: today is still filling.
+export async function loadCodexUsage(db: Db, args: { year: number; today: string }): Promise<CodexUsage> {
+  const from = `${args.year}-01-01`
+  const to = args.today < `${args.year + 1}-01-01` ? args.today : `${args.year + 1}-01-01`
+  const rows = from < to
+    ? await db.execute<{ day: string; usd: string; unpriced: string }>(sql`
+        SELECT u.day::text AS day, COALESCE(SUM(u.cost_usd), 0)::text AS usd,
+               COALESCE(SUM(${rollupUnpricedTokens('u')}), 0)::text AS unpriced
+          FROM ${rollupFrom(wholeCompanyUsage, 'u')}
+         WHERE u.tool = ${CODEX_TOOL} AND u.day >= ${from}::date AND u.day < ${to}::date
+         GROUP BY u.day`)
+    : []
+  const daily = new Map<string, number>()
+  const monthUsd = new Map<string, number>()
+  const unpriced = new Set<string>()
+  for (const r of rows) {
+    const usd = Number(r.usd)
+    daily.set(r.day, usd)
+    monthUsd.set(monthKey(r.day), (monthUsd.get(monthKey(r.day)) ?? 0) + usd)
+    if (Number(r.unpriced) > 0) unpriced.add(monthKey(r.day))
+  }
+  const yearUsd = Math.round([...monthUsd.values()].reduce((a, v) => a + v, 0) * 100) / 100
+  return { daily, monthUsd, unpricedMonths: [...unpriced].sort(), yearUsd }
+}
+
 async function githubShape(db: Db, from: string, to: string): Promise<Map<string, number>> {
   const rows = await db.execute<{ day: string; usd: string }>(sql`
     SELECT r.period_date::text AS day, SUM(r.actual_usd)::text AS usd
       FROM reconciliation_record r
      WHERE r.provider = 'github'
-       AND r.category IN ('copilot_interactive', 'copilot_coding_agent')
+       AND r.category IN ('copilot_interactive', 'copilot_code_review', 'copilot_coding_agent')
        AND r.status IN ('proposed', 'applied')
        AND r.period_date >= ${from}::date AND r.period_date < ${to}::date
      GROUP BY r.period_date`)
@@ -211,13 +250,15 @@ export async function loadForecastContext(
   const billTo = `${year + 1}-01-01`
   const yearStart = `${year}-01-01`
 
-  const [monthly, anthropicDays, settled, ghShape, ghSeats, ghUnused] = await Promise.all([
+  const [monthly, anthropicDays, settled, ghShape, ghSeats, ghUnused, codex, ghChargeability] = await Promise.all([
     billedMonthly(db, { from: billFrom, to: billTo }),
     billedAnthropicDaily(db, { from: yearStart < winFrom ? yearStart : winFrom, to: billTo }),
     billedSettled(db, args.now, { from: winFrom, to: today }),
     githubShape(db, winFrom, today),
     githubSeatBase(db, currentMonth),
     unusedSeats(db as never, { now: args.now, windowDays: GITHUB_IDLE_DAYS }),
+    loadCodexUsage(db, { year, today }),
+    githubChargeability(db),
   ])
   const notes = (m: string) => `${m}: billed once, on the first of the month (no daily shape inside the ${SHAPE_WINDOW_DAYS}-day window)`
   const runs: ToolRun[] = []
@@ -243,7 +284,7 @@ export async function loadForecastContext(
       settledDays: settled.anthropic.settledDays,
       unsettledDays: unsettledDaysOf(settled.anthropic.settledDays, today, winFrom, billedMonthsOf(bills, today)),
       windowFrom: winFrom,
-      shapeNotes, incomplete: forecast.incomplete, noBill: !billReceived,
+      shapeNotes, incomplete: forecast.incomplete, noBill: !billReceived, notChargeable: null,
     })
   }
 
@@ -273,16 +314,21 @@ export async function loadForecastContext(
       settledDays: usable, dailyMeteredUsd: shape, monthBills: bills, seats: ghSeats, billReceived,
     })
     const shapeNotes = [...fnotes]
-    if (!billReceived) shapeNotes.push(`${meta.label}: no bill received for ${year}, so its usage is left out of the chart`)
+    // why(provider): with every connected organisation NFR there is nothing to bill, so the copy says that instead of waiting for a bill.
+    const notChargeable = billReceived ? null : githubNotChargeableNote(ghChargeability)
+    if (!billReceived) shapeNotes.push(notChargeable ? `${meta.label}: ${notChargeable} Its usage is left out of the chart.` : `${meta.label}: no bill received for ${year}, so its usage is left out of the chart`)
+    const incomplete = notChargeable
+      ? forecast.incomplete.map((m) => (m === `${meta.label}: no bill received for ${year}` ? `${meta.label}: ${notChargeable}` : m))
+      : forecast.incomplete
     runs.push({
-      tool: 'github', label: meta.label, estimated: false, forecast, monthBills: bills,
+      tool: 'github', label: meta.label, estimated: false, forecast: { ...forecast, incomplete }, monthBills: bills,
       spentUsd: spentOfYear(bills, year),
       // why(invariant): with no bill the tool's usage shape is unbilled and unscaled; the headline leaves the tool out, so the chart does too
       daily: billReceived ? chartDays(year, today, bills, shape, (m) => shapeNotes.push(notes(m))) : new Map<string, number>(),
       settledDays: usable,
       unsettledDays: unsettledDaysOf(usable, today, winFrom, billedMonthsOf(bills, today)),
       windowFrom: winFrom,
-      shapeNotes, incomplete: forecast.incomplete, noBill: !billReceived,
+      shapeNotes, noBill: !billReceived, notChargeable, incomplete,
     })
   }
 
@@ -332,19 +378,21 @@ export async function loadForecastContext(
       settledDays,
       unsettledDays: unsettledDaysOf(settledDays, today, winFrom, billedMonthsOf(bills, today)),
       windowFrom: winFrom,
-      shapeNotes, incomplete: [...incomplete, ...forecast.incomplete], noBill: false,
+      shapeNotes, incomplete: [...incomplete, ...forecast.incomplete], noBill: false, notChargeable: null,
     })
     const price = priceFor(prices, 'credit', currentMonth, 'overage') ?? priceFor(prices, 'credit', currentMonth, 'prepaid')
     microsoft = { month, usdPerCredit: price?.usdPerUnit ?? null, monthRows: msRows }
   }
 
   const forecasts = runs.map((r) => r.forecast)
-  const company = companyForecast(forecasts)
+  const forecast = companyForecast(forecasts)
+  const notChargeableOf = new Map(runs.filter((r) => r.notChargeable).map((r) => [r.tool, `${r.label}: ${r.notChargeable}`]))
+  const company = { ...forecast, excluded: forecast.excluded.map((e) => ({ ...e, reason: notChargeableOf.get(e.tool) ?? e.reason })) }
   const github = { unused: ghUnused, seats: ghSeats }
   const { drivers, unchecked: driversUnchecked } = args.withDrivers === false ? { drivers: [], unchecked: false } : buildDrivers(runs, today, github, microsoft)
   const throughs = runs.map((r) => r.forecast.settled_through)
   const settledThrough = throughs.length > 0 && throughs.every((t) => t !== null) ? ((throughs as string[]).sort()[0] as string) : null
-  return { year, today, settledThrough, runs, github, microsoft, drivers, driversUnchecked, company }
+  return { year, today, settledThrough, runs, github, microsoft, codex, drivers, driversUnchecked, company }
 }
 
 export function buildDrivers(
@@ -432,7 +480,7 @@ export function buildChart(
 ): { days: ChartDay[]; forecast: ForecastLine[] } {
   const { year, today } = ctx
   const end = `${year + 1}-01-01`
-  const cum: Record<BudgetToolKey, number> = { anthropic: 0, github: 0, microsoft: 0 }
+  const cum: Record<BudgetToolKey, number> = { anthropic: 0, github: 0, microsoft: 0, openai: 0 }
   const hasMicrosoft = ctx.runs.some((r) => r.tool === 'microsoft')
   const coverage = ctx.runs.map((r) => ({ settledDays: new Set(r.settledDays), windowFrom: r.windowFrom }))
   const days: ChartDay[] = []
@@ -443,12 +491,14 @@ export function buildChart(
     budgetCum += bm === null || bm === undefined ? 0 : bm / utcDaysInMonth(d)
     if (d < today) {
       for (const r of ctx.runs) cum[r.tool] += r.daily.get(d) ?? 0
+      cum.openai += ctx.codex.daily.get(d) ?? 0
       days.push({
         day: d,
         settled: daySettledForAll(d, today, coverage),
         anthropic: Math.round(cum.anthropic * 100) / 100,
         github: Math.round(cum.github * 100) / 100,
         microsoft: hasMicrosoft ? Math.round(cum.microsoft * 100) / 100 : null,
+        openai: Math.round(cum.openai * 100) / 100,
         budget_line_usd: budgetMonthsUsd.some((b) => b !== null) ? Math.round(budgetCum * 100) / 100 : null,
       })
     }

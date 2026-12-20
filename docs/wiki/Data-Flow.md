@@ -458,7 +458,8 @@ against the page ceiling.
 |---|---|
 | Target mode | **App mode** (preferred) |
 | App read | `GET /enterprises/{ent}/copilot/metrics/reports/users-1-day?day=` → signed NDJSON `download_links[]`, fetched **with no `Authorization` header** (a bearer breaks the signature) |
-| PAT read | `GET /enterprises/{ent}/settings/billing/ai_credit/usage?user=…` — carries full SKU/gross/discount/net |
+| App billing read | `GET /enterprises/{ent}/settings/billing/ai_credit/usage?user=…&year=&month=&day=` with the App's **Enterprise billing: read** — per model, with gross credits and dollars and the token counts; the unfiltered call returns the enterprise day |
+| PAT read | the same `ai_credit/usage?user=…` — carries full SKU/gross/discount/net |
 | §B bill | `GET /enterprises/{ent}/settings/billing/usage?year=&month=` |
 | Rate | $0.01 per AI credit |
 | Raw capture | **no** — no GitHub writer exists |
@@ -472,13 +473,52 @@ The modes are **not** interchangeable, and the difference is load-bearing:
 
 | | PAT | App |
 |---|---|---|
-| Per-user billing detail | ✅ full SKU array, USD, gross/discount/net | ❌ 403, GitHub-acknowledged |
-| Per-user usage | ✅ | ✅ credits only |
-| Category split | per SKU → `copilot_interactive` / `copilot_coding_agent` | one `copilot_interactive` line only |
+| Per-user billing detail | ✅ full SKU array, USD, gross/discount/net | ✅ with **Enterprise billing: read**; without it a 403 and the metrics line stands |
+| Per-user usage | ✅ | ✅ credits from the metrics report; dollars and tokens per model from the billing read |
+| Category split | per SKU → `copilot_interactive` / `copilot_code_review` / `copilot_coding_agent` | the same split, from the billing read; one `copilot_interactive` line where no split is stored and billing cannot be read |
 | Verdict grain | per license org | **one verdict for the whole enterprise** — a mixed enterprise cannot be split (`legacy-chargeback-heuristic.ts:122-128`) |
 
 Every classic PAT scope that reaches `ai_credit/usage` is mutate-capable
 (`manage_billing` / `admin:enterprise`) — there is no read-only billing scope.
+
+**Money by surface and model in App mode** (`github-app-billing.ts`, called from `pullAppMetrics`). The
+metrics report still names who was active and how many credits they used. For every person it lists, and
+for every other seat holder the license-org installations list when the unfiltered enterprise day is not
+explained by the people already read, the adapter reads that person's `ai_credit/usage` for the day:
+
+- A person-day is **complete** when the call returned whole, the date and person match, and every item
+  has a model and finite, non-negative credits and dollars. A complete day whose credits agree with the
+  metrics credits within the larger of 1 credit and 1% (`BILLING_TOLERANCE_MIN_CREDITS`,
+  `BILLING_TOLERANCE_RELATIVE`) replaces the one-line metrics row with one line per surface (code review,
+  CLI / IDE, coding agent). The metrics record rides on one of those lines, so its interactions are
+  counted once.
+- **A stored day changes only on a complete, agreeing pull.** An empty answer, a disagreeing one, a
+  timeout, a failed or unreadable call, an incomplete metrics report, or a call left for the next run
+  *holds* a stored day, split or one-line. A **403** (the App lacks Enterprise billing: read) keeps a
+  stored split but otherwise falls back to the metrics line, refreshing a stored one-line day from the
+  metrics report, so setups without the permission are unchanged. A person-day with nothing stored keeps
+  the metrics line until a complete pull. The sync result counts split, held and fallback person-days.
+- What the unfiltered enterprise day holds beyond the people read is logged as "billed, person
+  unresolved" and counted (`copilotBillingUnresolvedDays`, `copilotBillingUnresolvedUsd`).
+- Only open months from the month before the current one are read, 8 calls at a time, and the pull stops
+  starting calls after 60 s (the per-person queue stops at 70% of that so the seat-holder read is
+  reached); person-days with no split yet go first, in a different order each hour, and the rest wait
+  for the next hourly run. A closed month stays as stored, and a month that closes between the pull and
+  the write is held.
+- When a one-line day, proposed or applied, becomes split, the old total is superseded in the same
+  transaction and the person's tag, dismissal or default project on it is carried to every new surface
+  row, the coding agent included.
+
+**Money by model.** A split line keeps the billing items in its ledger row. `provider-transform` writes
+them as one `provider_usage_fact` row per surface and model, `cost_type = 'ai-credits-billed:<surface>'`,
+priced as GitHub priced them. Mig 0263 lets only that cost type carry a model and a cost on a `github`
+row. The model amounts add to the ledger amount exactly: each model is rounded to a micro-dollar and the
+rounding residual goes to the largest model (ties by name); items that do not explain the ledger within a
+cent keep the day-grain row instead. Billing's tokens ride a separate costless row per model (a row with a
+cost type may not carry tokens), and replace the metrics report's harness token rows for that person-day.
+The unaccounted-usage writer joins model facts by surface, so code-review dollars land on the code-review
+row and never on the CLI / IDE remainder. A day read only from the metrics report (no billing permission,
+or held) stays at day grain, and the model split says so.
 
 ### Enrolment
 
@@ -523,7 +563,8 @@ verified.
 | No session identifier on either API | §A reconciles at day grain; the residual is untaggable to a conversation | 2026-08-02 |
 | Anthropic cost report has no token columns; usage report has no cost | the two reports must be read separately and cannot be joined per row | 2026-08-02 |
 | Copilot App mode returns credits only, no USD, no SKU | §B cannot be derived from the metrics report | 2026-06-30 |
-| Copilot App mode cannot read per-user *billing* | 403, GitHub-acknowledged (community #184208) | 2026-06-30 |
+| Copilot App mode reads per-user *billing* only with **Enterprise billing: read** | 200 with the permission, 403 without; measured on an enterprise installation | 2026-12-20 |
+| Copilot App mode cannot list seats at the enterprise | the enterprise `copilot/billing/seats` call is 403 for the App; seat holders are listed by each license org's installation | 2026-12-20 |
 | Copilot App mode cannot read `consumed-licenses` | identity resolves via org SAML `externalIdentities` instead | 2026-07-02 |
 
 > ### Standing obligation — re-check the provider API specs

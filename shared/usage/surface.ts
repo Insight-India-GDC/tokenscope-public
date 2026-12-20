@@ -1,5 +1,6 @@
 import type { ProviderSurfaceAdapter } from './lanes'
-import { COPILOT_AGENT_TOOL } from './github-surface'
+
+import { CODEX_LABEL, CODEX_TOOL } from './openai-surface'
 
 export const CLAUDE_CODE_TOOL = 'claude-code'
 
@@ -40,7 +41,7 @@ export type NonCodeClaudeTool = (typeof NON_CODE_CLAUDE_TOOLS)[number]
 
 export const CLAUDE_FAMILY_TOOLS: readonly string[] = [CLAUDE_CODE_TOOL, ...NON_CODE_CLAUDE_TOOLS]
 
-export const INGEST_ONLY_USAGE_TOOLS: readonly string[] = [COPILOT_AGENT_TOOL, ...NON_CODE_CLAUDE_TOOLS]
+export const INGEST_ONLY_USAGE_TOOLS: readonly string[] = [...NON_CODE_CLAUDE_TOOLS]
 
 export function isNonCodeClaudeTool(tool: string | null | undefined): tool is NonCodeClaudeTool {
   return Boolean(tool && (NON_CODE_CLAUDE_TOOLS as readonly string[]).includes(tool))
@@ -58,6 +59,7 @@ export const CLAUDE_TOOL_LABELS: Readonly<Record<string, string>> = {
 }
 
 export function toolLabel(tool: string): string {
+  if (tool === CODEX_TOOL) return CODEX_LABEL
   return CLAUDE_TOOL_LABELS[tool] ?? tool
 }
 

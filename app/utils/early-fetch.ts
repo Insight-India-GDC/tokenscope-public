@@ -1,6 +1,7 @@
 export interface EarlyRead {
   url: string
   query?: Record<string, string | number>
+  takers?: number
 }
 
 export const CHROME_READS: readonly EarlyRead[] = [
@@ -29,6 +30,10 @@ export const USAGE_WINDOW_READS: readonly EarlyRead[] = [
 
 export const AI_BUDGET_READ: EarlyRead = { url: '/api/v1/me/ai-budget' }
 
+export const M365_MY_USAGE_READ: EarlyRead = { url: '/api/v1/me/m365' }
+export const M365_BALANCE_READ: EarlyRead = { url: '/api/v1/me/m365/balance' }
+export const M365_SUMMARY_READ: EarlyRead = { url: '/api/v1/m365/summary' }
+
 const WINDOW_PARAMS = ['month', 'from', 'to'] as const
 
 export interface EarlyContext {
@@ -39,19 +44,33 @@ export interface EarlyContext {
 // why(perf): My usage's window reads carry the chosen month or range, so they start early only on the default window, where the request is known exactly; any other window fetches as before.
 function usageReads(ctx: EarlyContext): EarlyRead[] {
   const params = new URLSearchParams(ctx.search ?? '')
-  if (WINDOW_PARAMS.some((p) => params.has(p))) return [...USAGE_READS]
+  const m365 = ctx.features?.includes('m365-copilot') === true
+  // why(invariant): the activity card reads Microsoft 365 usage with no window whatever the page shows; the usage card asks the same only on the default window.
+  if (WINDOW_PARAMS.some((p) => params.has(p))) {
+    return m365 ? [...USAGE_READS, M365_BALANCE_READ, M365_MY_USAGE_READ] : [...USAGE_READS]
+  }
   const reads = [...USAGE_READS, ...USAGE_WINDOW_READS]
   if (ctx.features?.includes('ai-budget')) reads.push(AI_BUDGET_READ)
+  if (m365) reads.push(M365_BALANCE_READ, { ...M365_MY_USAGE_READ, takers: 2 })
   return reads
+}
+
+function homeReads(ctx: EarlyContext): EarlyRead[] {
+  if (!ctx.features?.includes('m365-copilot')) return [...HOME_READS]
+  return [...HOME_READS, M365_SUMMARY_READ, M365_MY_USAGE_READ]
 }
 
 export const EARLY_FETCH_TTL_MS = 10_000
 
 export const HYDRATION_HOLD_MAX_MS = 10_000
 
+export const SHARED_TAKE_MS = 1_000
+
 interface Pending {
   promise: Promise<unknown>
   at: number
+  takers?: number
+  takenAt?: number
 }
 
 const pending = new Map<string, Pending>()
@@ -80,7 +99,7 @@ export function earlyReadsFor(path: string, signedIn: boolean, ctx: EarlyContext
   if (!signedIn) return []
   const bare = path.length > 1 && path.endsWith('/') ? path.slice(0, -1) : path
   if (LAYOUTLESS_PATHS.includes(bare)) return []
-  if (bare === '/') return [...CHROME_READS, ...HOME_READS]
+  if (bare === '/') return [...CHROME_READS, ...homeReads(ctx)]
   if (bare === '/usage') return [...CHROME_READS, ...usageReads(ctx)]
   return CHROME_READS
 }
@@ -97,7 +116,7 @@ export function startEarlyFetches(reads: readonly EarlyRead[], fetcher: Fetcher,
   for (const r of reads) {
     const promise = fetcher(r.url, r.query ? { query: r.query } : undefined)
     promise.catch(() => {})
-    pending.set(earlyKey(r.url, r.query), { promise, at: now })
+    pending.set(earlyKey(r.url, r.query), { promise, at: now, takers: r.takers })
   }
 }
 
@@ -107,8 +126,11 @@ export function earlyFetch<T = unknown>(url: string, opts: Record<string, unknow
   const key = earlyKey(url, rest.query as Record<string, unknown> | undefined)
   const hit = pending.get(key)
   if (hit) {
-    pending.delete(key)
-    if (Date.now() - hit.at <= EARLY_FETCH_TTL_MS) {
+    const now = Date.now()
+    if ((hit.takers ?? 1) > 1) pending.set(key, { ...hit, takers: hit.takers! - 1, takenAt: hit.takenAt ?? now })
+    else pending.delete(key)
+    // why(invariant): the second card of a shared read mounts with the first; a later caller may follow a change the person made, so it asks afresh.
+    if (now - hit.at <= EARLY_FETCH_TTL_MS && now - (hit.takenAt ?? now) <= SHARED_TAKE_MS) {
       const gate = hydrated
       return hit.promise.then(
         (v) => gate.then(() => v),
@@ -151,7 +173,7 @@ export function adoptInlineRead(read: EarlyRead, inline: InlineRead, fetcher: Fe
     again,
   )
   promise.catch(() => {})
-  return { promise, at: inline.at }
+  return { promise, at: inline.at, takers: read.takers }
 }
 
 export function startEarlyFetchesFrom(

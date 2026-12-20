@@ -192,7 +192,7 @@ describe('0238 backfill of allocation.created_event_id and created_at', () => {
 
   it('changes nothing when the migration runs again', async () => {
     const before = await db`SELECT id::text, created_event_id::text, created_at FROM allocation ORDER BY id`
-    await applyMigrations(db, { from: MIGRATION })
+    await applyMigrations(db, { from: MIGRATION, before: '0239_financial_year_setting.sql' })
     const after = await db`SELECT id::text, created_event_id::text, created_at FROM allocation ORDER BY id`
     expect(after).toEqual(before)
   })

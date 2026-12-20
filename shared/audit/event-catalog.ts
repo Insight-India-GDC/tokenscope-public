@@ -56,6 +56,28 @@ const possessive = (name: string): string => (name.endsWith('s') ? `${name}'` : 
 const fromTo = (a: string | null, b: string | null): string =>
   a && b ? ` from ${a} to ${b}` : b ? ` to ${b}` : ''
 
+const campaign = (c: AuditSentenceContext): string => {
+  const n = str(c.payload, 'name') ?? c.subject
+  return n ? `the FinOps campaign "${n}"` : 'a FinOps campaign'
+}
+
+const changedFields = (p: Record<string, unknown>): string | null => {
+  const v = p.changed
+  if (!Array.isArray(v)) return null
+  const names = v.filter((f): f is string => typeof f === 'string' && f.trim() !== '')
+  return names.length > 0 ? names.join(', ') : null
+}
+
+const annotation = (c: AuditSentenceContext): string => {
+  const t = str(c.payload, 'title')
+  return t ? `the note "${t}"` : 'a note'
+}
+
+const annotatedCampaign = (c: AuditSentenceContext): string => {
+  const n = str(c.payload, 'campaignName')
+  return n ? `the FinOps campaign "${n}"` : 'the FinOps campaign charts'
+}
+
 const on = (verb: string, fallback: string) => (c: AuditSentenceContext) =>
   `${verb} ${c.subject ?? fallback}`
 
@@ -251,6 +273,8 @@ const CATALOG: Record<string, CatalogEntry> = {
       `removed ${str(c.payload, 'email') ?? 'a person'} from ${c.subject ?? 'a project'}`,
   },
   'project-budget-end-acknowledged': { area: 'Projects', text: (c) => `said the budget on ${c.subject ?? 'a project'} is meant to end` },
+  'project-repo-bound': { area: 'Projects', text: (c) => `${c.payload.named_only === true ? 'named' : 'bound'} the repository ${str(c.payload, 'repository') ?? ''} ${c.payload.named_only === true ? 'bound to' : 'to'} ${c.subject ?? 'a project'}`.replace('  ', ' ') },
+  'project-repo-unbound': { area: 'Projects', text: (c) => `removed the repository ${str(c.payload, 'repository') ?? ''} from ${c.subject ?? 'a project'}`.replace('  ', ' ') },
   'project-asked-member': { area: 'Projects', text: (c) => `asked a member about their usage on ${c.subject ?? 'a project'}` },
   'project-member-role-changed': {
     area: 'Projects',
@@ -290,6 +314,14 @@ const CATALOG: Record<string, CatalogEntry> = {
     text: (c) =>
       `changed the activity type ${str(c.payload, 'name', 'label', 'code') ?? ''}`.trim(),
   },
+  'activity-use-case-created': {
+    area: 'Projects',
+    text: (c) => `added the use case ${str(c.payload, 'label') ?? ''}`.trim(),
+  },
+  'activity-use-case-updated': {
+    area: 'Projects',
+    text: () => 'changed a use case',
+  },
   'agent-linked': {
     area: 'Projects',
     text: (c) => `linked the agent ${str(c.payload, 'name') ?? 'an agent'} to a project`,
@@ -318,6 +350,44 @@ const CATALOG: Record<string, CatalogEntry> = {
         ? 'marked a session as not on a project'
         : `moved a session to ${code ?? 'a project'}`
     },
+  },
+  'sessions-reclassified': {
+    area: 'Projects',
+    text: (c) => {
+      const ids = c.payload['session_ids']
+      const n = Array.isArray(ids) ? ids.length : 0
+      return `reclassified ${n} ${n === 1 ? 'session' : 'sessions'} in one approved group`
+    },
+  },
+  'sessions-reclassify-declined': {
+    area: 'Projects',
+    text: (c) => {
+      const ids = c.payload['session_ids']
+      const n = Array.isArray(ids) ? ids.length : 0
+      const why = c.payload['not_confirmed'] === true ? 'the move was not confirmed' : 'a group of moves was declined'
+      return `left ${n} ${n === 1 ? 'session' : 'sessions'} where they were: ${why}`
+    },
+  },
+  'work-stretch-set': {
+    area: 'Projects',
+    text: (c) => {
+      const after = (c.payload['after'] ?? {}) as Record<string, unknown>
+      const activity = str(after, 'activity')
+      const item = str(after, 'work_item')
+      return `set the kind of work${activity ? ` to ${activity}` : ''}${item ? ` on ${item}` : ''} from now on in a session`
+    },
+  },
+  'work-item-delivered': {
+    area: 'Projects',
+    text: (c) => `marked ${str(c.payload, 'work_item') ?? str((c.payload['after'] ?? {}) as Record<string, unknown>, 'work_item') ?? 'a work item'} delivered`,
+  },
+  'copilot-default-project-set': {
+    area: 'Projects',
+    text: () => 'changed their default project for Copilot days with no repository',
+  },
+  'work-source-preference-changed': {
+    area: 'Projects',
+    text: () => 'changed which automatic sources may say what their work is',
   },
   'unaccounted-usage-tagged': {
     area: 'Projects',
@@ -475,6 +545,18 @@ const CATALOG: Record<string, CatalogEntry> = {
   },
   'rate-card-created': { area: 'Usage and spend', text: () => 'added a rate card' },
   'rate-card-retired': { area: 'Usage and spend', text: () => 'retired a rate card' },
+  'rate-card-lines-added': {
+    area: 'Usage and spend',
+    automatic: true,
+    text: (c) => {
+      const models = Array.isArray(c.payload.models)
+        ? c.payload.models.filter((m): m is string => typeof m === 'string')
+        : []
+      return models.length > 0
+        ? `an upgrade added list prices for ${models.join(', ')} to a rate card`
+        : 'an upgrade added list prices to a rate card'
+    },
+  },
   'm365-price-set': { area: 'Usage and spend', text: () => 'set a Microsoft 365 price' },
   'm365-price-retired': { area: 'Usage and spend', text: () => 'retired a Microsoft 365 price' },
   'personal-subscription-declared': {
@@ -501,6 +583,45 @@ const CATALOG: Record<string, CatalogEntry> = {
     area: 'Usage and spend',
     text: (c) => `exported the usage detail of ${who(c)}`,
   },
+  'finops-person-opened': {
+    area: 'Usage and spend',
+    text: (c) => `opened the FinOps savings detail of ${who(c)}`,
+  },
+  'finops-project-opened': {
+    area: 'Usage and spend',
+    text: () => 'opened the FinOps savings of a project, naming its members',
+  },
+  'finops-exported': {
+    area: 'Usage and spend',
+    text: (c) => (c.payload.namedPeople === true ? 'exported the FinOps savings, naming people' : 'exported the FinOps savings by Business Unit'),
+  },
+  'finops-campaign-created': {
+    area: 'Usage and spend',
+    text: (c) => `created ${campaign(c)}`,
+  },
+  'finops-campaign-changed': {
+    area: 'Usage and spend',
+    text: (c) => {
+      const fields = changedFields(c.payload)
+      return `changed ${campaign(c)}${fields ? ` (${fields})` : ''}`
+    },
+  },
+  'finops-campaign-archived': {
+    area: 'Usage and spend',
+    text: (c) => `archived ${campaign(c)}`,
+  },
+  'finops-campaign-restored': {
+    area: 'Usage and spend',
+    text: (c) => `restored ${campaign(c)} from the archive`,
+  },
+  'finops-annotation-added': {
+    area: 'Usage and spend',
+    text: (c) => `added ${annotation(c)} to ${annotatedCampaign(c)}`,
+  },
+  'finops-annotation-removed': {
+    area: 'Usage and spend',
+    text: (c) => `removed ${annotation(c)} from ${annotatedCampaign(c)}`,
+  },
 
   'governance-setting-changed': {
     area: 'Settings',
@@ -523,6 +644,31 @@ const CATALOG: Record<string, CatalogEntry> = {
       const scope = c.subject ? ` for ${c.subject}` : ''
       return `removed the regional value of ${label}${scope}; it uses the company default again`
     },
+  },
+  'classification-rule-created': {
+    area: 'Settings',
+    text: (c) => {
+      const after = (c.payload['after'] ?? {}) as Record<string, unknown>
+      const activity = str(after, 'activity')
+      return `added a classification rule${activity ? ` for ${activity}` : ''}`
+    },
+  },
+  'classification-rule-updated': {
+    area: 'Settings',
+    text: (c) => {
+      const after = (c.payload['after'] ?? {}) as Record<string, unknown>
+      const activity = str(after, 'activity')
+      return `changed a classification rule${activity ? ` for ${activity}` : ''}`
+    },
+  },
+  'classification-rule-deleted': { area: 'Settings', text: () => 'removed a classification rule' },
+  'classification-rules-reordered': { area: 'Settings', text: () => 'changed the order of the classification rules' },
+  'classification-switch-changed': {
+    area: 'Settings',
+    text: (c) =>
+      str(c.payload, 'action') === 'on-now'
+        ? 'turned auto-classification on now'
+        : 'kept auto-classification off',
   },
   'preview-features-updated': {
     area: 'Settings',
@@ -636,6 +782,10 @@ const CATALOG: Record<string, CatalogEntry> = {
     area: 'Providers',
     text: () => 'started a check of what a provider sends back',
   },
+  'openai-workspace-verified': {
+    area: 'Providers',
+    text: () => 'checked OpenAI usage and member access',
+  },
   'provider-wire-shape-probed': {
     area: 'Providers',
     text: () => 'checked what a provider sends back',
@@ -694,6 +844,13 @@ const CATALOG: Record<string, CatalogEntry> = {
   },
   'instance-enrolled-provisional': { area: 'Access', text: () => 'started setting up a device' },
   'instance-confirmed': { area: 'Access', text: () => 'confirmed a device' },
+  'usage-imported': {
+    area: 'Usage and spend',
+    text: (c) => {
+      const rows = str(c.payload, 'rows_new')
+      return `imported earlier usage of a device${rows ? ` (${rows} rows)` : ''}`
+    },
+  },
   'instance-renamed': { area: 'Access', text: () => 'renamed a device' },
   'instance-revoked': { area: 'Access', text: () => 'stopped a device from sending usage' },
   'emit-handoff-minted': { area: 'Access', text: () => 'started connecting a device' },

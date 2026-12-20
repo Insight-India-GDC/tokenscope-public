@@ -1,6 +1,7 @@
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { GOVERNANCE_SETTING_META } from '../../shared/governance/settings-meta'
+import { DETECTION_ON_FROM_KEY, WORK_SOURCE_SWITCH_KEYS } from '../../shared/work/stretch'
 
 type Db = PostgresJsDatabase<Record<string, unknown>>
 
@@ -11,6 +12,11 @@ export const GOV_RECONCILIATION_LAG_BUFFER_HOURS = 'reconciliation.lag_buffer_ho
 export const GOV_DEFAULT_UNIT_WARN_THRESHOLD = 'placement.default_unit_warn_threshold'
 export const GOV_PROJECTS_PM_OWN_REGION_ONLY = 'projects.pm_own_region_only'
 
+export const GOV_WORK_ASSISTANT_SOURCE = WORK_SOURCE_SWITCH_KEYS.assistant
+export const GOV_WORK_DETECTION_SOURCE = WORK_SOURCE_SWITCH_KEYS.detection
+export const GOV_WORK_DETECTION_ON_FROM = DETECTION_ON_FROM_KEY
+export const GOV_FINOPS_NAMED_PEOPLE = 'finops.named_people'
+
 export type GovernanceSettingKey =
   | typeof GOV_VELOCITY_SPIKE_THRESHOLD
   | typeof GOV_RECONCILIATION_GAP_THRESHOLD
@@ -18,19 +24,30 @@ export type GovernanceSettingKey =
   | typeof GOV_RECONCILIATION_LAG_BUFFER_HOURS
   | typeof GOV_DEFAULT_UNIT_WARN_THRESHOLD
   | typeof GOV_PROJECTS_PM_OWN_REGION_ONLY
+  | typeof GOV_WORK_ASSISTANT_SOURCE
+  | typeof GOV_WORK_DETECTION_SOURCE
+  | typeof GOV_WORK_DETECTION_ON_FROM
+  | typeof GOV_FINOPS_NAMED_PEOPLE
 
 export const GOVERNANCE_SETTING_BOUNDS: Record<
   GovernanceSettingKey,
   { min: number; max: number; minExclusive: boolean; integer: boolean }
 > = GOVERNANCE_SETTING_META
 
-export const GOVERNANCE_SWITCH_KEYS: readonly GovernanceSettingKey[] = [GOV_PROJECTS_PM_OWN_REGION_ONLY]
+export const GOVERNANCE_SWITCH_KEYS: readonly GovernanceSettingKey[] = [
+  GOV_PROJECTS_PM_OWN_REGION_ONLY,
+  GOV_WORK_ASSISTANT_SOURCE,
+  GOV_WORK_DETECTION_SOURCE,
+  GOV_FINOPS_NAMED_PEOPLE,
+]
 
 export const GOVERNANCE_PLATFORM_ONLY_KEYS: readonly GovernanceSettingKey[] = [
   GOV_RECONCILIATION_GAP_THRESHOLD,
   GOV_RECONCILIATION_EPSILON_USD,
   GOV_RECONCILIATION_LAG_BUFFER_HOURS,
   GOV_PROJECTS_PM_OWN_REGION_ONLY,
+  GOV_WORK_DETECTION_ON_FROM,
+  GOV_FINOPS_NAMED_PEOPLE,
 ]
 
 export const GOVERNANCE_SETTING_KEYS = Object.keys(

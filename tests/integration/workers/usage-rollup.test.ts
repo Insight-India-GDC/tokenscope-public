@@ -388,6 +388,25 @@ describe('usage-rollup', () => {
              (SELECT COALESCE(SUM(cache_read_tokens), 0)::text FROM usage_rollup_daily) AS r`
     expect(foot!.r).toBe(foot!.v)
   })
+
+  it('counts the unpriced tokens of a cell that also holds priced usage, from the event’s own record, never from a zero cost', async () => {
+    const priced = ['input', 600, 3, '10:00:00', null] as const
+    const noRate = ['input', 250, 0, '10:05:00', { cost_availability: 'rate-unavailable' }] as const
+    const pricedOnAnotherTokenType = ['output', 90, 0, '10:00:00', { codex_cost_source: 'native-usd' }] as const
+    for (const [type, tokens, usd, at, meta] of [priced, noRate, pricedOnAnotherTokenType]) {
+      await t.client`INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, token_type,
+           tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id, metadata)
+        VALUES (${instB}::uuid, ${tmB}::uuid, ${regionId}::uuid, ${unitId}::uuid, ${unitId}::uuid,
+                'codex', 'gpt-5', ${type}, ${tokens}, ${usd}, 'tier-1', 'estimated',
+                ${`2026-06-03T${at}Z`}::timestamptz, 'conv-unpriced', ${meta === null ? null : JSON.stringify(meta)}::jsonb)`
+    }
+    await runUsageRollup(t.db)
+    const [cell] = await t.client<{ usd: string; tokens: string; unpriced: string }[]>`
+      SELECT SUM(cost_usd)::numeric(14, 2)::text AS usd, SUM(tokens)::text AS tokens, SUM(unpriced_tokens)::text AS unpriced
+        FROM usage_rollup_daily WHERE teammate_id = ${tmB}::uuid AND day = '2026-06-03'::date AND tool = 'codex'`
+    expect([cell!.usd, cell!.tokens, cell!.unpriced]).toEqual(['3.00', '940', '250'])
+  })
 })
 
 describe('usage-rollup — narrow steady state + the daily wide pass (O5)', () => {

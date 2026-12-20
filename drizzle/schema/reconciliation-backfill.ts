@@ -23,6 +23,8 @@ export const reconciliationBackfillRequest = pgTable(
     rowsWritten: integer('rows_written').notNull().default(0),
     error: text('error'),
     runId: uuid('run_id'),
+    unasserted: integer('unasserted').notNull().default(0),
+    changedMonths: date('changed_months').array().notNull().default(sql`'{}'`),
   },
   (t) => [index('reconciliation_backfill_request_claim_idx').on(t.status, t.requestedAt)],
 )

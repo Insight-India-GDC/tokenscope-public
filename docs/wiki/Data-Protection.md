@@ -7,7 +7,8 @@ content.**
 
 See also [Security Overview](Security-Overview.md)
 ([Authentication & Security](Authentication-and-Security.md) as-built),
-[Architecture](Architecture.md), [Data Model](Data-Model.md).
+[Architecture](Architecture.md), [Data Model](Data-Model.md), and
+[Client telemetry filtering](Client-Telemetry-Filtering.md) for the Copilot and Codex device-side field lists.
 
 Labels used throughout: **[Current]** = as-built and running; **[Planned]** =
 designed, not yet enforced; **[VERIFY]** = needs deployment-owner confirmation.
@@ -16,8 +17,27 @@ designed, not yet enforced; **[VERIFY]** = needs deployment-owner confirmation.
 
 ## The headline: metadata, not content
 
-> **TokenScope never ingests prompts, responses, file contents, or any
-> message body.** It records *counts*.
+> **TokenScope's hosted usage pipeline records counts and attribution metadata.**
+> Its usage records exclude prompts, responses, file contents and native message bodies.
+
+The Codex native exporter can include content in its device-local request. The
+TokenScope loopback receiver rebuilds each outgoing usage record from the
+allowlist and neither writes the raw request to disk nor sends it to Azure.
+Copilot's usage extension also builds its outgoing records on the device.
+[Client telemetry filtering](Client-Telemetry-Filtering.md) lists the fields
+and explains the legacy Copilot trace file.
+
+A valid live Codex completion from a ChatGPT workspace can carry
+`tokenscope.openai_workspace_hash`, including for personal or unconfigured
+workspaces. The receiver derives this deterministic SHA-256 hash locally from
+the lowercase workspace UUID using the fixed TokenScope prefix. The usage
+record carries no raw Codex account or workspace ID, email, or auth mode. The
+hash can link records from the same workspace. TokenScope retains it in
+Azure logs and attribution metadata, and matches it against the workspace
+UUID that an administrator registered separately before using a completion
+for Enterprise reconciliation. Unmatched usage remains eligible for project
+attribution in the unknown billing lane. API-key usage and historical replay
+omit the hash. [Workspace evidence](Client-Telemetry-Filtering.md#teammate-identity-and-workspace-evidence)
 
 Claude Code emits OpenTelemetry `api_request` **log events** carrying token
 **counts** — `input_tokens`, `output_tokens`, `cache_read_tokens`,
@@ -32,8 +52,8 @@ Confirmed against the as-built schema — `attribution_record`
 |---|---|
 | **Does NOT carry** | prompt text · response text · file paths · code · message bodies |
 
-This is the system's primary **data-minimisation** property: the most sensitive
-data class (conversation content) is never collected, transmitted, or stored.
+This is the hosted usage pipeline's primary **data-minimisation** property:
+conversation content stays outside the supported server telemetry contract.
 (Sources: [Data Model](Data-Model.md) `attribution_record`;
 [Claude Code Client](Claude-Code-Client.md#telemetry-contract).)
 
@@ -52,7 +72,7 @@ What TokenScope holds, ranked by sensitivity.
 | **Telemetry-derived usage** — token counts, model, cost, timestamps, session id, token-type (`attribution_record`, `actual_spend`) | Internal (non-PII per row, but joins to a person) | Postgres | ~7 yr finance horizon **[VERIFY w/ finance]** |
 | **Governance** — budgets, allocations, limits, tiers | Internal | Postgres | life of policy |
 | **Audit log** (`audit_event`) | Internal — security record | Postgres (append-only) | indefinite **[Current]** |
-| **Raw telemetry events** (`OTelLogs`) | Internal — counts only | Azure Log Analytics Workspace — **query private** (AMPLS PE, in-VNet only); **ingestion public** (DCE) | workspace-configured **[VERIFY]** |
+| **Usage telemetry events** (`OTelLogs`) | Internal usage and attribution metadata, including pseudonymous Codex workspace hashes when available | Azure Log Analytics Workspace — **query private** (AMPLS PE, in-VNet only); **ingestion public** (DCE) | workspace-configured **[VERIFY]** |
 
 > Telemetry rows are not content, but a row keyed to a `teammate` is
 > *attributable to a person*. Treat the joined view as PII-adjacent; the raw

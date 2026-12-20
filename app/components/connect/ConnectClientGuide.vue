@@ -16,6 +16,7 @@ const CLIENT_LABEL: Record<ConnectGuideKind, { name: string; icon: string; accen
   'claude-desktop': { name: 'Claude Desktop', icon: 'logos:claude-icon', accent: '#D97757', testid: 'connect-claude-desktop' },
   'claude-cli': { name: 'Claude Code CLI', icon: 'logos:claude-icon', accent: '#D97757', testid: 'connect-claude-code' },
   'copilot-cli': { name: 'Copilot CLI', icon: 'logos:github-copilot', accent: '#3e332d', testid: 'connect-copilot-cli' },
+  codex: { name: 'OpenAI Codex', icon: 'simple-icons:openai', accent: '#0b7a5f', testid: 'connect-codex' },
 }
 
 const head = computed(() => CLIENT_LABEL[props.kind])

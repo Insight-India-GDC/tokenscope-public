@@ -27,20 +27,28 @@ import {
   completeProjectCostCells,
   completeProjectDailySpend,
   completeProjectMemberLaneExclusions,
-  completeProjectModelMix,
-  completeProjectModelSeries,
-  completeProjectModelSeriesPair,
   completeProjectPeople,
   completeProjectSpend,
-  completeProjectSpendByActivity,
   completeProjectSpendByMember,
-  completeProjectTaggedDays,
   completeTeammateModelMix,
   completeTeammateProjectSpend,
   projectAssignedFreshness,
   projectTotalsBasis,
   projectTotalsFreshness,
 } from './complete-spend'
+import {
+  spendByActivity,
+  spendBySurface,
+  spendModelMix,
+  spendModelSeries,
+  spendModelSeriesWithTaggedDays,
+  spendTaggedDays,
+  surfaceLines,
+  toKindRows,
+  toModelRows,
+  type SpendQuery,
+  type SpendRow,
+} from './spend'
 import { providerRetentionMonths } from './provider-retention'
 import { contextWindowResidency } from './context-residency'
 import { fetchProviderDayDetail } from './provider-day-detail'
@@ -290,18 +298,23 @@ export const probeProjects: LaneProbe = async (db, month, known, size = DEFAULT_
   const cells: ProbeCell[] = []
   for (const [name, opts] of [['live', {}], ['page', ONE_PROJECT_PAGE]] as const) {
     for (const id of projects) {
-      const mix = await completeProjectModelMix(db, id, win, opts)
+      const query: SpendQuery = { scope: { projectIds: [id], read: opts }, window: win }
+      const exactDays = (rows: readonly SpendRow[]) => dayTotals(rows.map((r) => ({ day: r.dims.day ?? '', cost_usd: String(r.usd) })))
+      const mix = toModelRows((await spendModelMix(db, query)).rows)
       const own = mixTotals(mix)
       cells.push(cellOf(id, month, `project-model-mix|${name}`, own, own.usd))
       const one = await completeOneProjectSpend(db, id, win, opts)
       cells.push(cellOf(id, month, `project-spend|${name}`, one, one.costUsd))
       cells.push(cellOf(id, month, `project-people|${name}`, await completeProjectPeople(db, id, win, opts)))
-      cells.push(cellOf(id, month, `project-tagged-days|${name}`, await completeProjectTaggedDays(db, id, win, opts)))
-      cells.push(cellOf(id, month, `project-activity|${name}`, await completeProjectSpendByActivity(db, id, win, opts)))
-      cells.push(cellOf(id, month, `project-model-series|${name}`, dayTotals(await completeProjectModelSeries(db, id, win, { ...opts, exact: true }))))
-      cells.push(cellOf(id, month, `project-model-series-pair|${name}`, (await completeProjectModelSeriesPair(db, id, win, win, { ...opts, exact: true })).map(dayTotals)))
+      cells.push(cellOf(id, month, `project-tagged-days|${name}`, await spendTaggedDays(db, query)))
+      cells.push(cellOf(id, month, `project-activity|${name}`, toKindRows((await spendByActivity(db, query)).rows)))
+      cells.push(cellOf(id, month, `project-model-series|${name}`, exactDays((await spendModelSeries(db, query))[0]!.rows)))
+      cells.push(cellOf(id, month, `project-model-series-pair|${name}`, (await spendModelSeries(db, query, [win, win])).map((r) => exactDays(r.rows))))
+      const { series, taggedDays } = await spendModelSeriesWithTaggedDays(db, query, win, win)
+      cells.push(cellOf(id, month, `project-series-tagged|${name}`, [exactDays(series[0].rows), exactDays(series[1].rows), taggedDays]))
       const members = await completeProjectSpendByMember(db, id, win, opts)
       cells.push(cellOf(id, month, `project-members|${name}`, members, members.reduce((a, m) => a + m.costUsd, 0)))
+      cells.push(cellOf(id, month, `project-copilot-surfaces|${name}`, surfaceLines((await spendBySurface(db, query)).rows)))
     }
   }
   for (const id of projects) {

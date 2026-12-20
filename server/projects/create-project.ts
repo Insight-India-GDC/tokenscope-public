@@ -8,11 +8,33 @@ import { recordAuditEvent, type AuditActor } from '../db/audit'
 import { assertOrgUnitInRegion } from '../db/org-units'
 import { translatePgConstraintError } from '../utils/pg-constraint-error'
 import type { ProjectCreatorActor } from '../auth/org-roles'
-import type { BudgetInput } from './schemas'
+import { z } from 'zod'
+import {
+  BudgetInputSchema,
+  IsoInstantSchema,
+  ProjectCodeSchema,
+  ProjectNameSchema,
+  ProjectTypeSchema,
+  WbsCodeSchema,
+  type BudgetInput,
+} from './schemas'
+
+export const CreateProjectBodySchema = z.object({
+  code: ProjectCodeSchema,
+  display_name: ProjectNameSchema,
+  type: ProjectTypeSchema,
+  region_id: z.string().uuid(),
+  cost_owning_unit_id: z.string().uuid(),
+  wbs_code: WbsCodeSchema.optional(),
+  end_date: IsoInstantSchema.optional(),
+  pm_teammate_id: z.string().uuid().optional(),
+  budget: BudgetInputSchema.optional(),
+  allow_burned_code: z.boolean().optional(),
+})
 
 type Tx = PostgresJsDatabase<typeof schema>
 
-export type CreateProjectSource = 'admin' | 'pmo' | `request:${string}` | `connector:${string}`
+export type CreateProjectSource = 'admin' | 'pmo' | 'mcp' | `request:${string}` | `connector:${string}`
 
 export interface CreateProjectInput {
   code: string

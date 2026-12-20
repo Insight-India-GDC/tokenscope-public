@@ -310,11 +310,40 @@ describe.skipIf(POSIX_ONLY)('copilot-redeem parseArgs', () => {
   })
 })
 
+describe('readHandoffCodeFromStdin', () => {
+  it('trims one token, and refuses empty, multi-token and oversized input', async () => {
+    const { Readable } = await import('node:stream')
+    const { readHandoffCodeFromStdin } = await import('../../../plugin/scripts/argv-guard.mjs')
+    expect(await readHandoffCodeFromStdin(Readable.from(['-abc\n']))).toBe('-abc')
+    const { PassThrough } = await import('node:stream')
+    const open = new PassThrough()
+    open.write('OPENCODE\n')
+    expect(await readHandoffCodeFromStdin(open)).toBe('OPENCODE')
+    open.destroy()
+    expect(await readHandoffCodeFromStdin(Readable.from(['VALID', 'CODE\nignored']))).toBe('VALIDCODE')
+    expect(await readHandoffCodeFromStdin(Readable.from(['VALIDCODE\n', 'ignored']))).toBe('VALIDCODE')
+    const blank = new PassThrough()
+    blank.write('  \n')
+    await expect(readHandoffCodeFromStdin(blank)).rejects.toThrow(/no code/)
+    blank.destroy()
+    await expect(readHandoffCodeFromStdin(Readable.from(['']))).rejects.toThrow(/no code/)
+    await expect(readHandoffCodeFromStdin(Readable.from(['a b']))).rejects.toThrow(/single token/)
+    await expect(readHandoffCodeFromStdin(Readable.from(['x'.repeat(2000)]))).rejects.toThrow(/too long/)
+  })
+
+  it('parseArgs sets the stdin flag for both helpers without taking a value', () => {
+    expect(parseClaudeArgs(['--handoff-code-stdin']).handoffStdin).toBe(true)
+    expect(parseCopilotArgs(['--handoff-code-stdin']).handoffStdin).toBe(true)
+    expect(parseClaudeArgs(['--handoff-code', 'h']).handoffStdin).toBe(false)
+  })
+})
+
 describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the handoff POST', () => {
   const HELPER = join(process.cwd(), 'plugin/scripts/claude-redeem.mjs')
   let server: ReturnType<typeof createServer>
   let baseUrl: string
   let hits: string[] = []
+  let bodies: string[] = []
   let dir: string
 
   const indexBefore = realIsolatedIndex(realHome())
@@ -327,6 +356,7 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
       let raw = ''
       req.on('data', (c) => (raw += c))
       req.on('end', () => {
+        bodies.push(raw)
         res.writeHead(200, { 'Content-Type': 'application/json' })
         res.end(
           JSON.stringify({
@@ -361,7 +391,7 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
     expect(realIsolatedIndex(realHome()), 'a spawned redeem wrote the REAL settings index').toBe(indexBefore)
   })
 
-  const run = (args: string[]) =>
+  const run = (args: string[], stdin?: string) =>
     new Promise<{ status: number | null; out: string }>((resolve) => {
       const fake = fakeHomeNode(preload, dir)
       const child = spawn('node', [...fake.args, HELPER, ...args, '--state-dir', join(dir, 'state')], {
@@ -372,6 +402,7 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
           TOKENSCOPE_STATE_DIR: join(dir, 'state'),
         },
       })
+      child.stdin.end(stdin ?? '')
       let out = ''
       child.stdout.on('data', (c) => (out += c))
       child.stderr.on('data', (c) => (out += c))
@@ -393,6 +424,44 @@ describe.skipIf(POSIX_ONLY)('claude-redeem main() — no flag can redirect the h
     expect(hits).toEqual(['/api/v1/setup/redeem'])
     expect(r.out).toContain('ignoring --api-base')
     expect(existsSync(settings)).toBe(true)
+  })
+
+  it('--handoff-code-stdin redeems the code read from stdin, and it is never in argv', async () => {
+    hits = []
+    bodies = []
+    const settings = join(dir, 'p-stdin', 'settings.json')
+    const r = await run(['--handoff-code-stdin', '--settings-path', settings], 'STDINCODE\n')
+    expect(r.status).toBe(0)
+    expect(hits).toEqual(['/api/v1/setup/redeem'])
+    expect(JSON.parse(bodies[0]).handoff_code).toBe('STDINCODE')
+    expect(existsSync(settings)).toBe(true)
+  })
+
+  it('--handoff-code-stdin with an empty stdin is refused before any request', async () => {
+    hits = []
+    const r = await run(['--handoff-code-stdin', '--settings-path', join(dir, 'p-empty', 'settings.json')], '  \n')
+    expect(r.status).toBe(1)
+    expect(r.out).toMatch(/stdin held no code/)
+    expect(hits).toEqual([])
+  })
+
+  it('a code on stdin plus a code in argv is refused, so neither is guessed', async () => {
+    hits = []
+    const r = await run(
+      ['--handoff-code-stdin', '--handoff-code', 'ARGVCODE', '--settings-path', join(dir, 'p-both', 'settings.json')],
+      'STDINCODE',
+    )
+    expect(r.status).toBe(1)
+    expect(r.out).toMatch(/not both/)
+    expect(hits).toEqual([])
+  })
+
+  it('a stdin value with whitespace inside is refused', async () => {
+    hits = []
+    const r = await run(['--handoff-code-stdin', '--settings-path', join(dir, 'p-ws', 'settings.json')], 'two words')
+    expect(r.status).toBe(1)
+    expect(r.out).toMatch(/single token/)
+    expect(hits).toEqual([])
   })
 
   it('--redeem-url is refused before any request is made', async () => {

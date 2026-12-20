@@ -3,8 +3,6 @@ import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
 import { randomUUID } from 'node:crypto'
-import { readFileSync } from 'node:fs'
-import { join } from 'node:path'
 import { sql } from 'drizzle-orm'
 import {
   locateOrCreateInstance,
@@ -283,11 +281,10 @@ describe('closed tool set', () => {
     expect(await storedTool(instanceId)).toBe('claude-code')
   })
 
-  it('the trigger still permits both known tools (anti-vacuity control)', async () => {
-    const a = await locateOrCreateInstance(t.db as never, tm, undefined, 'claude-code', DEV)
-    const b = await locateOrCreateInstance(t.db as never, tm, undefined, 'copilot-cli', DEV)
-    expect(await storedTool(a.instanceId)).toBe('claude-code')
-    expect(await storedTool(b.instanceId)).toBe('copilot-cli')
+  it.each(EMIT_TOOLS)('the trigger permits %s', async (tool) => {
+    const instance = await locateOrCreateInstance(t.db as never, tm, undefined, tool, DEV)
+    expect(instance).toHaveProperty('instanceId')
+    if ('instanceId' in instance) expect(await storedTool(instance.instanceId)).toBe(tool)
   })
 
   it('requireEmitTool refuses an unknown stored tool rather than serving a Claude bundle', () => {
@@ -302,22 +299,20 @@ describe('closed tool set', () => {
     expect(served).toBeNull()
   })
 
-  it('the DB trigger accepts exactly EMIT_TOOLS, no more and no less', () => {
-    const migration = readFileSync(
-      join(process.cwd(), 'drizzle', 'migrations', '0100_instance_tool_known.sql'),
-      'utf8',
-    )
-    const inClause = /NEW\.tool NOT IN \(([^)]*)\)/.exec(migration)
-    expect(inClause, 'the closed-set check is gone from the migration').not.toBeNull()
+  it('the DB trigger accepts exactly EMIT_TOOLS, no more and no less', async () => {
+    const [row] = await t.client<{ definition: string }[]>`
+      SELECT pg_get_functiondef('instance_attestation_tool_nonblank()'::regprocedure) AS definition
+    `
+    const inClause = /NEW\.tool NOT IN \(([^)]*)\)/.exec(row!.definition)
+    expect(inClause, 'the active trigger lacks the closed-set check').not.toBeNull()
     const sqlTools = [...inClause![1]!.matchAll(/'([^']+)'/g)].map((m) => m[1])
     expect(sqlTools.length).toBeGreaterThan(0)
     expect([...sqlTools].sort()).toEqual([...EMIT_TOOLS].sort())
   })
 
-  it('requireEmitTool reads NULL as claude-code and passes both known tools through', () => {
+  it('requireEmitTool reads NULL as claude-code and passes every known tool through', () => {
     expect(requireEmitTool(null)).toBe('claude-code')
     expect(requireEmitTool(undefined)).toBe('claude-code')
-    expect(requireEmitTool('claude-code')).toBe('claude-code')
-    expect(requireEmitTool('copilot-cli')).toBe('copilot-cli')
+    for (const tool of EMIT_TOOLS) expect(requireEmitTool(tool)).toBe(tool)
   })
 })

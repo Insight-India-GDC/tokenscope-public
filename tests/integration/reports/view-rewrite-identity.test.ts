@@ -148,7 +148,7 @@ describe('T1 — 0126 ≡ 0125 (byte-identity by EXCEPT ALL, both directions)', 
     const now = await of('v_complete_usage')
     expect(then.length).toBeGreaterThan(10)
     expect(now.slice(0, then.length)).toEqual(then)
-    expect(now.slice(then.length)).toEqual(['project_basis', 'credits'])
+    expect(now.slice(then.length)).toEqual(['project_basis', 'credits', 'work_item', 'use_case', 'work_source', 'rate_unavailable'])
     cols = then.map((c) => `"${c}"`).join(', ')
   })
 

@@ -17,10 +17,13 @@ import {
   overageAllocationPolicySchema,
   credentialSecretNameSchema,
   githubAppIdSchema,
+  openaiBillingPlanSchema,
   canonicaliseExternalId,
-  type Provider,
+  validateEnterpriseSettings,
+  type EnterpriseProvider,
 } from '../../../../../reconciliation/provider-validation'
 import { clientAddress } from '../../../../../utils/client-address'
+import { refreshOpenAiRemainders, storedOpenAiDays } from '../../../../../usage/openai-reconciliation'
 
 const Body = z
   .object({
@@ -33,6 +36,7 @@ const Body = z
     includedAllowanceUsd: z.number().min(0).max(1_000_000).nullish(),
     overageAllocationPolicy: overageAllocationPolicySchema.optional(),
     githubAppId: githubAppIdSchema.nullish(),
+    openaiBillingPlan: openaiBillingPlanSchema.optional(),
     notes: z.string().max(2000).nullish(),
   })
   .refine((d) => Object.keys(d).length > 0, 'at least one field must be supplied')
@@ -51,7 +55,7 @@ function badRequest(detail: string): never {
 }
 
 interface CurrentRow extends Record<string, unknown> {
-  provider: string
+  provider: EnterpriseProvider
   external_id: string
 }
 
@@ -66,9 +70,6 @@ export default defineEventHandler(async (event) => {
   const has = (k: keyof typeof body) => Object.prototype.hasOwnProperty.call(body, k)
 
   return await withRequestRls(event, async (tx) => {
-    if (has('billing')) {
-      await lockGovernanceCutoverForBillingEdit(tx)
-    }
     const rows = await tx.execute<CurrentRow>(sql`
       SELECT provider, external_id FROM provider_enterprise WHERE id = ${id}::uuid LIMIT 1
     `)
@@ -85,7 +86,11 @@ export default defineEventHandler(async (event) => {
         },
       })
     }
-    const provider = cur.provider as Provider
+    const provider = cur.provider
+    const settingsError = validateEnterpriseSettings(provider, body)
+    if (settingsError) badRequest(settingsError)
+    const changesGovernance = provider !== 'openai' && has('billing')
+    if (changesGovernance) await lockGovernanceCutoverForBillingEdit(tx)
 
     if (has('githubAppId') && body.githubAppId != null && provider !== 'github') {
       badRequest('github_app_id is only valid for a github enterprise')
@@ -96,6 +101,9 @@ export default defineEventHandler(async (event) => {
       const canon = canonicaliseExternalId(provider, body.externalId!)
       if ('error' in canon) badRequest(canon.error)
       nextExternalId = canon.value
+      if (provider === 'openai' && nextExternalId !== cur.external_id) {
+        badRequest('An OpenAI workspace ID cannot change after creation')
+      }
       const dupe = await tx.execute<{ id: string }>(sql`
         SELECT id::text AS id FROM provider_enterprise
         WHERE provider = ${provider}
@@ -131,6 +139,7 @@ export default defineEventHandler(async (event) => {
     if (has('overageAllocationPolicy'))
       sets.push(sql`overage_allocation_policy = ${body.overageAllocationPolicy}`)
     if (has('githubAppId')) sets.push(sql`github_app_id = ${body.githubAppId ?? null}`)
+    if (body.openaiBillingPlan) sets.push(sql`openai_billing_plan = ${body.openaiBillingPlan}`)
     if (has('notes')) sets.push(sql`notes = ${body.notes ?? null}`)
 
     try {
@@ -144,6 +153,10 @@ export default defineEventHandler(async (event) => {
           detail: `A ${provider} enterprise with external_id '${nextExternalId}' already exists.`,
         },
       })
+    }
+
+    if (provider === 'openai' && body.reconciliationMode) {
+      await refreshOpenAiRemainders(tx, await storedOpenAiDays(tx, id))
     }
 
     await recordAuditEvent(tx, {
@@ -169,6 +182,7 @@ export default defineEventHandler(async (event) => {
             ? { overage_allocation_policy: body.overageAllocationPolicy }
             : {}),
           ...(has('githubAppId') ? { github_app_id: body.githubAppId ?? null } : {}),
+          ...(body.openaiBillingPlan ? { openai_billing_plan: body.openaiBillingPlan } : {}),
           ...(has('notes') ? { notes: body.notes ?? null } : {}),
         },
       },
@@ -176,11 +190,11 @@ export default defineEventHandler(async (event) => {
       userAgent: ua,
     })
 
-    const governanceRecompute = has('billing')
+    const governanceRecompute = changesGovernance
       ? await recomputeScopeNewestFirst(tx, { providerEnterpriseId: id })
       : { complete: true }
 
-    if (has('overageAllocationPolicy')) {
+    if (provider !== 'openai' && has('overageAllocationPolicy')) {
       const months = await tx.execute<{ month: string }>(sql`
         SELECT DISTINCT b.month::text AS month
         FROM copilot_pool_bill b

@@ -1,43 +1,26 @@
-import { defineEventHandler, createError } from 'h3'
+import { defineEventHandler } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
-import { requireRole, requireRegionScope } from '../../../../auth/rbac'
+import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
-import { isPlatformAdmin } from '../../../../../shared/auth/roles'
 import { requestClock } from '../../../../utils/request-clock'
 import { RateCardBody, assertNoDuplicateLines } from '../../../../admin/rate-card-draft'
 import { readRateCardPreview } from '../../../../admin/rate-card-preview'
+import { resolveRateCardTarget } from '../../../../admin/rate-card-target'
 import { previewMonth } from '../../../../../shared/admin/rate-card-preview'
 
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const body = await readValidated(event, RateCardBody)
-  // why(invariant): Postgres returns region ids in lower case and the preview compares them as strings, so an upper-case id must not read as another region.
-  const regionId = body.region_id?.toLowerCase() ?? null
   assertNoDuplicateLines(body.lines)
-
-  if (regionId === null) {
-    if (!isPlatformAdmin(caller.role)) {
-      throw createError({
-        statusCode: 403,
-        statusMessage: 'Forbidden',
-        data: {
-          type: 'https://tokenscope.example.com/errors/forbidden',
-          title: 'Forbidden',
-          status: 403,
-          detail: 'A global rate card requires an Admin.',
-        },
-      })
-    }
-  } else {
-    await requireRegionScope(event, regionId)
-  }
+  const { regionId, couId } = await resolveRateCardTarget(event, caller.role, body)
 
   const clock = requestClock(event)
   const month = previewMonth(clock.settledThrough)
   const draft = {
     regionId,
+    couId,
     lines: body.lines.map((l) => ({
       unit: l.unit,
       unitQty: l.unit_qty,
@@ -47,7 +30,7 @@ export default defineEventHandler(async (event) => {
   }
 
   const result = await withRequestRls(event, (tx) =>
-    readRateCardPreview(tx, { scopeKey: body.scope_key, regionId, month, draft }),
+    readRateCardPreview(tx, { scopeKey: body.scope_key, regionId, couId, month, draft }),
   )
 
   return {

@@ -21,6 +21,10 @@ export interface PoolAllocationHistory {
   initial: BudgetState
   addedAt: string | null
   addedBy: BudgetWho | null
+  // why(invariant): the row's own created_at, known even when its creating event is not; it breaks a tie between two baselines that start at the same instant.
+  createdAt?: string
+  // why(invariant): the row as it stands now; the updates are only those inside the frame read, so the last update is not always the current state, and a month's budget counts the current state as the SQL readers do.
+  current?: BudgetState
   updates: { at: string; approvedBy: string | null; state: BudgetState }[]
 }
 
@@ -55,6 +59,8 @@ export function buildBudgetHistory(rows: readonly PoolAllocationRow[], updated: 
       initial: mine[0] ? mine[0].before : { amountUsd: row.amountUsd, from: row.from, to: row.to },
       addedAt: known ? row.createdAt : null,
       addedBy: known ? (creators.get(row.createdEventId!) ?? null) : null,
+      createdAt: row.createdAt,
+      current: { amountUsd: row.amountUsd, from: row.from, to: row.to },
       updates: mine.map((u) => ({ at: u.at, approvedBy: u.approvedBy, state: u.after })),
     }
   })
@@ -65,6 +71,14 @@ function stateAt(h: PoolAllocationHistory, t: number): BudgetState | null {
   let s = h.initial
   for (const u of h.updates) if (Date.parse(u.at) <= t) s = u.state
   return s
+}
+
+// why(invariant): the allocations as they stood at instant t (each one's state then as its current state, those not yet added left out), so the month rule can be applied before and after one change.
+export function historiesAt(hs: readonly PoolAllocationHistory[], t: number): PoolAllocationHistory[] {
+  return hs.flatMap((h) => {
+    const s = stateAt(h, t)
+    return s ? [{ ...h, current: s }] : []
+  })
 }
 
 const levelAt = (hs: readonly PoolAllocationHistory[], t: number): number => {
@@ -87,7 +101,8 @@ export interface ReplayLabels {
   dayDiff: (a: string, b: string) => number
 }
 
-export function replayBudget(hs: readonly PoolAllocationHistory[], frame: ReplayFrame, labels: ReplayLabels): { startUsd: number; changes: OutlookBudgetChange[] } {
+// why(invariant): each change also carries the exact instant it happened (instants, same order), since its day alone cannot tell an end at a month's first instant from one later that day.
+export function replayBudget(hs: readonly PoolAllocationHistory[], frame: ReplayFrame, labels: ReplayLabels): { startUsd: number; changes: OutlookBudgetChange[]; instants: string[] } {
   const start = Date.parse(`${frame.from}T00:00:00Z`)
   const end = Date.parse(`${frame.to}T00:00:00Z`) + DAY_MS
   const instants = new Set<number>()
@@ -107,6 +122,7 @@ export function replayBudget(hs: readonly PoolAllocationHistory[], frame: Replay
   const startUsd = levelAt(hs, start)
   let prev = startUsd
   const changes: OutlookBudgetChange[] = []
+  const changedAt: string[] = []
   for (const t of [...instants].sort((a, b) => a - b)) {
     const level = levelAt(hs, t)
     const delta = level - prev
@@ -117,6 +133,7 @@ export function replayBudget(hs: readonly PoolAllocationHistory[], frame: Replay
     const edited = hs.flatMap((h) => h.updates).find((u) => Date.parse(u.at) === t)
     const kind: OutlookBudgetChange['kind'] = born ? (born.kind === 'top-up' ? 'top-up' : 'edit') : edited ? 'edit' : delta < 0 ? 'ended' : 'started'
     const request = born?.addedBy?.viaRequest === true
+    changedAt.push(new Date(t).toISOString())
     changes.push({
       day,
       x: labels.dayDiff(frame.from, day),
@@ -129,5 +146,5 @@ export function replayBudget(hs: readonly PoolAllocationHistory[], frame: Replay
       approved_by: born ? (born.addedBy?.approvedBy ?? null) : edited ? edited.approvedBy : null,
     })
   }
-  return { startUsd: Number(startUsd.toFixed(2)), changes }
+  return { startUsd: Number(startUsd.toFixed(2)), changes, instants: changedAt }
 }

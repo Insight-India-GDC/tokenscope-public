@@ -95,7 +95,8 @@ describe('engine credit-lane (GitHub ai-credits) — joiner credit_qty reconcile
 
     const res = await runReconcileEngine(t.db, [githubLine()], { now: NOW })
     expect(res.matched).toBe(1)
-    expect(res.recordsWritten).toBe(0)
+    // why(provider): a Copilot CLI / IDE amount that matches telemetry is stored as a matched surface row on its first pull (one write), so the day's money has its surface and nothing is untagged.
+    expect(res.recordsWritten).toBe(1)
 
     const [{ c }] = await t.client<{ c: string }[]>`
       SELECT COUNT(*)::text AS c FROM reconciliation_record

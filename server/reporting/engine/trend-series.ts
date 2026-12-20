@@ -1,3 +1,4 @@
+import { CODEX_TOOL } from '../../../shared/usage/openai-surface'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type { ActiveTrendPoint } from '../../../shared/reports/types'
@@ -12,7 +13,7 @@ type Tx = PostgresJsDatabase<Record<string, unknown>>
 
 export interface TrendPoint {
   day: string
-  key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'other'
+  key: 'claude-code' | 'copilot-cli' | 'copilot-agent' | 'm365-copilot' | 'codex' | 'other'
   value: number
 }
 
@@ -21,12 +22,13 @@ export async function fetchSpendTrend(
   scope: UsageScope,
   range: UsageWindow,
 ): Promise<{ series: TrendPoint[]; windowDays: number }> {
-  const rows = await tx.execute<{ day: string; claude: string; copilot: string; agent: string; m365: string; other: string }>(sql`
+  const rows = await tx.execute<{ day: string; claude: string; copilot: string; agent: string; m365: string; codex: string; other: string }>(sql`
     SELECT to_char(u.day, 'YYYY-MM-DD') AS day,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${CLAUDE_CODE_TOOL}), 0)::text AS claude,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${COPILOT_CLI_TOOL}), 0)::text AS copilot,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${COPILOT_AGENT_TOOL}), 0)::text AS agent,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${M365_COPILOT_TOOL}), 0)::text AS m365,
+           COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool = ${CODEX_TOOL}), 0)::text AS codex,
            COALESCE(SUM(u.cost_usd) FILTER (WHERE u.tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR u.tool IS NULL), 0)::text AS other
     FROM ${rollupFrom(scope, 'u')}
     WHERE ${scopeSql(scope)}
@@ -39,6 +41,7 @@ export async function fetchSpendTrend(
     if (Number(r.copilot) > 0) series.push({ day: r.day, key: 'copilot-cli', value: Number(r.copilot) })
     if (Number(r.agent) > 0) series.push({ day: r.day, key: 'copilot-agent', value: Number(r.agent) })
     if (Number(r.m365) > 0) series.push({ day: r.day, key: 'm365-copilot', value: Number(r.m365) })
+    if (Number(r.codex) > 0) series.push({ day: r.day, key: CODEX_TOOL, value: Number(r.codex) })
     if (Number(r.other) > 0) series.push({ day: r.day, key: 'other', value: Number(r.other) })
   }
   const windowDays = Math.round(
@@ -52,10 +55,11 @@ export async function fetchActiveTrend(
   scope: UsageScope,
   window: UsageWindow,
 ): Promise<ActiveTrendPoint[]> {
-  const rows = await tx.execute<{ day: string; claude: number; copilot: number }>(sql`
+  const rows = await tx.execute<{ day: string; claude: number; copilot: number; codex: number }>(sql`
     SELECT to_char(u.day, 'YYYY-MM-DD') AS day,
            COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${CLAUDE_CODE_TOOL})::int AS claude,
-           COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${COPILOT_CLI_TOOL})::int AS copilot
+           COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${COPILOT_CLI_TOOL})::int AS copilot,
+           COUNT(DISTINCT u.teammate_id) FILTER (WHERE u.tool = ${CODEX_TOOL})::int AS codex
     FROM ${rollupFrom(scope, 'u')}
     WHERE ${scopeSql(scope)}
       AND u.day >= ${window.startIso.slice(0, 10)}::date
@@ -65,5 +69,6 @@ export async function fetchActiveTrend(
     day: r.day,
     claudeCode: Number(r.claude),
     copilot: Number(r.copilot),
+    ...(Number(r.codex) > 0 ? { codex: Number(r.codex) } : {}),
   }))
 }

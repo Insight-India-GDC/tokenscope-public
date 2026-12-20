@@ -109,7 +109,8 @@ export async function getMyDeclaredPersonal(
   const lower = sql`GREATEST(${monthStartIso}::timestamptz, psd.declared_at)`
   const firstWholeDay = sql`(CASE WHEN ${lower} = date_trunc('day', ${lower})
                                   THEN ${lower}::date ELSE ${lower}::date + 1 END)`
-  const usage = bounds && bounds.rollupTo !== null
+  // why(perf): a month with no settled day yet (its first UTC day) is all live, and still reads the request's copy of today's rows rather than the view.
+  const settled = gate && bounds && bounds.rollupTo !== null
     ? sql`
            COALESCE((
              SELECT SUM(r.cost_usd) FROM ${rollupLive} r
@@ -122,9 +123,11 @@ export async function getMyDeclaredPersonal(
               WHERE u.teammate_id = psd.teammate_id AND u.tool = psd.tool
                 AND u.ts_event >= ${lower}
                 AND u.ts_event < LEAST(${firstWholeDay}::timestamptz, ${bounds.liveFrom}::timestamptz)
-           ), 0)
-         + COALESCE((
-             SELECT SUM(u.cost_usd) FROM ${liveOf('v_resolved_usage')} u
+           ), 0) + `
+    : sql``
+  const usage = gate && bounds
+    ? sql`${settled}COALESCE((
+             SELECT SUM(u.cost_usd) FROM ${liveRows(gate, teammateId, bounds.liveFrom, spendEndIso)} u
               WHERE u.teammate_id = psd.teammate_id AND u.tool = psd.tool
                 AND u.ts_event >= GREATEST(${lower}, ${bounds.liveFrom}::timestamptz)
                 AND u.ts_event < ${spendEndIso}::timestamptz

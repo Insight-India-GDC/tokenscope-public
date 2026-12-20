@@ -7,7 +7,8 @@ a developer's Copilot sessions emit attributable token spend to Azure Monitor.
 This is the as-built mechanism.
 
 See also: [Architecture](Architecture.md) · [Claude Code Client](Claude-Code-Client.md) ·
-[API Reference](API-Reference.md) · [Data Flow](Data-Flow.md).
+[API Reference](API-Reference.md) · [Data Flow](Data-Flow.md) ·
+[Client telemetry filtering](Client-Telemetry-Filtering.md).
 
 > **Telemetry-priced Copilot spend is indicative (tier-2 / telemetry-only).** It
 > is priced from the emitted AI-credit value (1 credit = $0.01 USD). The
@@ -55,7 +56,9 @@ extension-permission grant.
 Each batch carries resource attributes `tokenscope.instance_id`,
 `tool=copilot-cli`, `copilot.surface` (`cli` or `app`),
 `tokenscope.emitter=extension`, and, when resolved, `project.code_hash` and
-`github.org`.
+`github.org`. The [wire field list](Client-Telemetry-Filtering.md#github-copilot)
+includes the conditional activity and placement fields and the legacy
+forwarder's separate filtering step.
 
 **Windows.** Copilot CLI and the Copilot App on Windows are supported. CI runs
 the plugin unit suite on `windows-latest` under Windows PowerShell 5.1,
@@ -122,8 +125,9 @@ provision_emit { tool: 'copilot-cli' }   (MCP tool, OAuth-scoped)
          │              logs_endpoint, OAuth emit credential
          │
          ├─ write ~/.tokenscope/config.copilot-cli.json  (durable emit credential + endpoints)
-         ├─ enable enabledFeatureFlags.EXTENSIONS + extensions.mode load_only in Copilot's
-         │  settings.json (merged into plain JSON; otherwise the user is told what to change)
+         ├─ enable enabledFeatureFlags.EXTENSIONS in Copilot's settings.json (merged into
+         │  plain JSON; a load_only/disabled mode or enabled:false is never rewritten: the
+         │  user is told what to change)
          └─ remove the forwarder's per-project files and any shell-rc block an earlier setup wrote
 ```
 
@@ -233,6 +237,8 @@ project requests work by naming them in the conversation; the
 guidance for clients without skills. The same fallback applies to any gateway
 or older client.
 
+**Work detection.** The usage extension also feeds the session's `tool.execution_start` and `tool.execution_complete` events (tool name, shell `arguments.command`, `success`) to the same metadata-only rules as Claude Code (`copilot-plugin/scripts/work-rules.mjs`, engine `work-detect.mjs`, feed `work-feed.mjs`), with the device's Copilot credential. It is on unless an admin switched it off or the person opted out (`status.mjs --detection off`); a command that matches no rule sends a stretch with no activity, so a label never runs on past the work it named; the extension still registers no hooks, tools or permission handlers. Unknown event shapes are ignored.
+
 ### Enterprise-managed `telemetry` detection
 
 GitHub Copilot CLI honours an enterprise-managed `telemetry` setting
@@ -273,6 +279,21 @@ deployment" below.
    means you're done.
 
 Why: the usage extension loads only when a session starts, hence the restart.
+It also loads in prompt mode (`copilot -p`), where Copilot asks for permission to
+launch an extension: a session started with `--allow-all-tools` (as scripted runs
+are) captures usage like any other. When the extension is on, it leaves a marker
+for each session it really sends (`~/.tokenscope/copilot-capture/<session id>`);
+the legacy span forwarder skips exactly those sessions and forwards any other, so a
+session Copilot did not let the extension join is still counted when a span file
+exists.
+
+Copilot reads `extensions.mode: load_only`, which earlier setups wrote, as off and
+rewrites it to `enabled: false, mode: disabled` on the next `-p` run, so a device
+set up that way captured nothing. Setup cannot tell that from your own choice, so
+it leaves the file alone and prints the fix. In Copilot's `settings.json` set
+`"extensions": { "enabled": true }`, delete any `"mode": "load_only"` or
+`"mode": "disabled"` under `extensions`, make sure
+`"enabledFeatureFlags": { "EXTENSIONS": true }` is there, then start a new session.
 Copilot CLI has no always-on status line, so the `status` skill is the check: it
 confirms emitting, landing and attribution, and reports
 `usage_capture.enabled: false` when the extension would not load. Ingestion

@@ -9,6 +9,8 @@ export const sessionInstanceReport = pgTable(
       .notNull()
       .references(() => instanceAttestation.instanceId),
     reportedAt: timestamp('reported_at', { withTimezone: true }).notNull().defaultNow(),
+    repoFingerprint: text('repo_fingerprint'),
+    launchCodeHash: text('launch_code_hash'),
   },
   (t) => [
     primaryKey({ columns: [t.claudeSessionId, t.instanceId] }),

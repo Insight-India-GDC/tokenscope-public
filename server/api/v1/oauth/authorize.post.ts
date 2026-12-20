@@ -72,7 +72,7 @@ export default defineEventHandler(async (event) => {
     return redirectResult(event, url.toString(), { outcome: 'denied' })
   }
 
-  const granted = computeGrantedScopes(body.scope)
+  const granted = computeGrantedScopes(body.scope, session.role)
   if (granted.length === 0) {
     const url = new URL(body.redirect_uri)
     const description = `At least one valid scope is required (one of: ${INTERACTIVE_GRANTABLE_SCOPES.join(', ')})`

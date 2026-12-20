@@ -10,8 +10,8 @@ import {
 import { createMcpHandler, type AuthInfo } from '@modelcontextprotocol/server'
 import consola from 'consola'
 import { clientAddress } from '../../../utils/client-address'
-import { requireOAuthBearer } from '../../../auth/oauth-bearer'
-import { createMcpServer, MCP_READ_SCOPE } from '../../../utils/mcp'
+import { requireOAuthBearer, type BearerTeammate } from '../../../auth/oauth-bearer'
+import { createMcpServer, loadWorkInstructions, MCP_READ_SCOPE } from '../../../utils/mcp'
 import {
   getPublicRequestURL,
   isPublicOriginTrusted,
@@ -22,13 +22,16 @@ import {
 const logger = consola.withTag('api-mcp')
 
 const mcpHandler = createMcpHandler(
-  (ctx) =>
-    createMcpServer(
+  async (ctx) => {
+    const teammate = ctx.authInfo?.extra?.teammate as BearerTeammate | undefined
+    return createMcpServer(
       undefined,
       typeof ctx.authInfo?.extra?.publicOrigin === 'string'
         ? ctx.authInfo.extra.publicOrigin
         : undefined,
-    ),
+      teammate ? await loadWorkInstructions(teammate) : undefined,
+    )
+  },
   {
     legacy: 'stateless',
     onerror: (err) => logger.warn(`MCP request rejected: ${err.message}`),

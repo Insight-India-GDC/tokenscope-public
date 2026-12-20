@@ -19,6 +19,7 @@ import {
 } from '../../shared/ai-budget/unit-opening'
 import { rollupLive } from '../usage/m365-lane'
 import { periodRange } from './budget-reader'
+import { poolRowsOfMonth, utcMonthStartOf } from '../projects/pool-month'
 import { visibleProjectIds } from './unit-actions'
 import type { Session } from '../utils/auth'
 
@@ -77,11 +78,10 @@ async function readBacking(tx: Tx, a: { unitIds: string[]; from: string; to: str
          AND r.tool <> ${M365_COPILOT_TOOL}
        GROUP BY r.project_id
     ), bud AS (
-      SELECT al.scope_id AS project_id, SUM(al.budget_usd) AS budget
-        FROM allocation al
-       WHERE al.scope_type = 'project' AND al.allocation_kind IN ('baseline', 'top-up') AND al.teammate_id IS NULL
-         AND al.effective && ${a.range}::tstzrange AND al.scope_id IN (SELECT project_id FROM touched)
-       GROUP BY al.scope_id
+      SELECT tp.project_id, SUM(c.budget_usd) AS budget
+        FROM touched tp
+        CROSS JOIN LATERAL (${poolRowsOfMonth(sql`tp.project_id`, utcMonthStartOf(sql`lower(${a.range}::tstzrange)`))}) c
+       GROUP BY tp.project_id
     ), cls AS MATERIALIZED (
       SELECT per.*, COALESCE(b.budget, 0) AS budget, COALESCE(t.usd, 0) AS ptot
         FROM per LEFT JOIN bud b ON b.project_id = per.project_id LEFT JOIN tot t ON t.project_id = per.project_id

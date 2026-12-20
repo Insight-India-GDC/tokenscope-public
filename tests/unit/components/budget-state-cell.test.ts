@@ -41,6 +41,29 @@ describe('BudgetStateCell — the three-state truth table (T11)', () => {
     expect(w.find('[aria-label="not applicable"]').exists()).toBe(true)
   })
 
+  it('a lower-bound total says "at least", withholds the on-track green, and a $0 bound is an unknown share', () => {
+    const under = mount(BudgetStateCell, { props: { usd: 100, budgetUsd: 1000, lowerBound: true } })
+    const c = under.find('[data-testid="budget-state-consumed"]')
+    expect(c.text()).toBe(`at least ${mount(BudgetStateCell, { props: { usd: 100, budgetUsd: 1000 } }).find('[data-testid="budget-state-consumed"]').text()}`)
+    expect(c.classes()).not.toContain('text-rag-green')
+    const over = mount(BudgetStateCell, { props: { usd: 1200, budgetUsd: 1000, lowerBound: true } })
+    expect(over.find('[data-testid="budget-state-consumed"]').classes()).toContain('text-rag-red')
+    const none = mount(BudgetStateCell, { props: { usd: 0, budgetUsd: 1000, lowerBound: true } })
+    expect(none.find('[data-testid="budget-state-consumed"]').text()).toBe('Unknown share')
+    expect(none.text()).not.toContain('0%')
+  })
+
+  it('a lower-bound share is floored, never rounded up past what is known: 10.6% reads "at least 10%", 29% stays 29%', () => {
+    const consumed = (usd: number, lowerBound?: boolean) =>
+      mount(BudgetStateCell, { props: { usd, budgetUsd: 1000, ...(lowerBound ? { lowerBound } : {}) } }).find('[data-testid="budget-state-consumed"]').text()
+    expect(consumed(106, true)).toBe('at least 10%')
+    expect(consumed(106)).toBe('11%')
+    expect(consumed(290, true)).toBe('at least 29%')
+    expect(consumed(1009.9, true)).toBe('at least 100%')
+    const ofLarge = mount(BudgetStateCell, { props: { usd: 29_999.99, budgetUsd: 100_000, lowerBound: true } }).find('[data-testid="budget-state-consumed"]').text()
+    expect(ofLarge).toBe('at least 29%')
+  })
+
   it('a ZERO allocation reads as no budget, never an infinite consumption', () => {
     const w = mount(BudgetStateCell, { props: { usd: 40, budgetUsd: 0 } })
     expect(w.text()).toContain('no budget set')

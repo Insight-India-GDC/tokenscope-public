@@ -19,7 +19,10 @@
 # operation failed only with an Azure platform error (InternalError, a 5xx, a
 # timeout, Conflict, AnotherOperationInProgress) and none names the template
 # or its inputs: the same apply can simply be run again (the template is
-# idempotent). Also 4 when the deployment succeeded but the Front Door
+# idempotent). Also 4 when that never-started app's only failure is the
+# registry's firewall refusing Azure's image check (DENIED, not allowed
+# access): Azure checked from a public address before a private registry's
+# path was ready. Also 4 when the deployment succeeded but the Front Door
 # endpoint still does not serve the app after 30 minutes: a new Private Link
 # endpoint can answer Front Door's own 404 for longer than that (35 minutes
 # once), and running the apply again re-approves the connection and waits
@@ -172,17 +175,18 @@ failed_leaves() {
   [ "$found" = 1 ] || printf 'deployment\t%s\tfailed with no failed operation\n' "$1"
 }
 
-# The expected end of a first apply: the ONLY failure is the Container App
-# not finding its image, and that app has never had a ready revision. An app
-# that has served before and now cannot find its image is a real failure.
-first_apply_without_image() {
-  local leaves app ready
+# why(provider): on a first apply Azure checks the not-yet-pushed image, answering MANIFEST_UNKNOWN, or, before a private registry's path is ready, a firewall DENIED from a public address.
+# why(invariant): only the lone failure of an app that never had a ready revision; one that has served before and now cannot reach or find its image is a real failure.
+first_apply_image_failure() {
+  local leaves type app msg ready
   leaves=$(failed_leaves "$DEPLOYMENT")
   [ "$(printf '%s\n' "$leaves" | grep -c .)" = 1 ] || return 1
   IFS=$'\t' read -r type app msg <<< "$leaves"
-  [ "$type" = Microsoft.App/containerApps ] && [[ "$msg" == *MANIFEST_UNKNOWN* ]] || return 1
+  [ "$type" = Microsoft.App/containerApps ] || return 1
+  [[ "$msg" == *MANIFEST_UNKNOWN* || "$msg" == *"client with IP"*"is not allowed access"* ]] || return 1
   ready=$(az containerapp show -g "$RG" -n "$app" --query properties.latestReadyRevisionName -o tsv) || return 1
-  [ -z "$ready" ]
+  [ -z "$ready" ] || return 1
+  printf '%s\n' "$msg"
 }
 
 # Azure error codes that say the platform failed, not the request. Anything
@@ -367,9 +371,15 @@ while :; do
       errors=$((errors + 1))
       [ "$errors" -lt 10 ] || { echo "Giving up after repeated errors reading the deployment" >&2; exit 1; } ;;
     Failed|Canceled)
-      if [ "$s" = Failed ] && first_apply_without_image; then
-        echo "Deployment $DEPLOYMENT stopped at the Container App: the registry has no image yet (MANIFEST_UNKNOWN). Expected on the first apply. Build and roll the image, then apply again: the resources that depend on the app (alerts, worker jobs, Front Door) are created by that apply." >&2
-        exit 3
+      if [ "$s" = Failed ] && image_msg=$(first_apply_image_failure); then
+        if [[ "$image_msg" == *MANIFEST_UNKNOWN* ]]; then
+          echo "Deployment $DEPLOYMENT stopped at the Container App: the registry has no image yet (MANIFEST_UNKNOWN). Expected on the first apply. Build and roll the image, then apply again: the resources that depend on the app (alerts, worker jobs, Front Door) are created by that apply." >&2
+          exit 3
+        fi
+        echo "Deployment $DEPLOYMENT stopped at the Container App: the registry's firewall refused Azure's check of the image from a public address. On a first apply this is usually the registry's private path not being ready yet, and the app has never run, so the same apply can be run again. If it keeps failing, check the registry's private endpoint and that its private DNS zone is linked to the app's network:" >&2
+        echo "  $image_msg" >&2
+        carry
+        exit 4
       fi
       echo "Deployment $DEPLOYMENT $s:" >&2
       az deployment group show -g "$RG" -n "$DEPLOYMENT" --query properties.error -o json >&2 || true

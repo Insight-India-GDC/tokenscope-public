@@ -1,0 +1,16 @@
+{
+  "endpoint": "openai-workspace-members",
+  "provenance": "schema-derived",
+  "capturedAt": null,
+  "note": "Derived from the documented OpenAI workspace API contract and TokenScope schema in server/reconciliation/openai/wire.ts. This is not a live capture.",
+  "paths": [
+    {"path": "object", "types": ["string"], "presentRate": 1},
+    {"path": "data", "types": ["array"], "presentRate": 1},
+    {"path": "data[]", "types": ["object"], "presentRate": 1},
+    {"path": "data[].object", "types": ["string"], "presentRate": 1},
+    {"path": "has_more", "types": ["boolean"], "presentRate": 1},
+    {"path": "last_id", "types": ["string", "null"], "presentRate": 1},
+    {"path": "data[].id", "types": ["string"], "presentRate": 1},
+    {"path": "data[].email", "types": ["string", "null"], "presentRate": 1}
+  ]
+}

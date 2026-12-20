@@ -28,7 +28,7 @@ export interface ForecastMonth {
   basis: string
 }
 
-export type ForecastNoneReason = 'fewer-than-14-settled-days' | 'no-settled-days-in-window' | 'year-not-started' | 'no-bill'
+export type ForecastNoneReason = 'fewer-than-14-settled-days' | 'no-settled-days-in-window' | 'year-not-started' | 'no-bill' | 'indicative-only'
 
 export interface ToolForecast {
   tool: BudgetToolKey
@@ -74,6 +74,8 @@ export interface ToolStatus {
   budget_year_usd: number | null
   spent_usd: number
   no_bill: boolean
+  not_chargeable_note?: string | null
+  indicative?: boolean
   forecast_year_usd: number | null
   status: BudgetStatus
   over_by_usd: number | null
@@ -86,6 +88,7 @@ export interface ChartDay {
   anthropic: number
   github: number
   microsoft: number | null
+  openai: number | null
   budget_line_usd: number | null
 }
 
@@ -114,6 +117,7 @@ export interface AiBudgetSummary {
   spent: {
     billed_usd: number
     microsoft_estimated_usd: number | null
+    codex_indicative_usd: number | null
     total_usd: number
     includes_estimate: boolean
     by_tool: { tool: BudgetToolKey; label: string; usd: number; estimated: boolean }[]
@@ -126,12 +130,14 @@ export interface AiBudgetSummary {
     anthropic_usd: number | null
     github_usd: number | null
     microsoft_usd: number | null
+    openai_usd: number | null
     spent_usd: number
     forecast_usd: number | null
   }[]
   chart: { days: ChartDay[]; forecast: ForecastLine[]; notes: string[] }
   forecast: CompanyForecast
   tools: ToolStatus[]
+  codex: CodexIndicative | null
   company_status: { status: BudgetStatus; over_by_usd: number | null }
   drivers: ForecastDriver[]
   drivers_unchecked: boolean
@@ -141,13 +147,20 @@ export interface AiBudgetSummary {
   selected_tool: BudgetToolKey | null
 }
 
+export interface CodexIndicative {
+  indicative_usd: number | null
+  unpriced_months: string[]
+  note: string
+}
+
 export interface ToolPanelBase {
   tool: BudgetToolKey
   label: string
-  shape: 'metered' | 'seats-plus-credits' | 'prepaid-then-payg'
+  shape: 'metered' | 'seats-plus-credits' | 'prepaid-then-payg' | 'indicative-usage'
   budget_year_usd: number | null
   spent_year_usd: number
   no_bill: boolean
+  not_chargeable_note?: string | null
   forecast_year_usd: number | null
   status: BudgetStatus
   over_by_usd: number | null
@@ -201,12 +214,18 @@ export interface MicrosoftPanel extends ToolPanelBase {
   missing_days: string[]
 }
 
+export interface CodexPanel extends ToolPanelBase {
+  shape: 'indicative-usage'
+  indicative: true
+  codex: CodexIndicative
+}
+
 export interface AiBudgetTools {
   view: 'by-tool'
   year: number
   clock: AiBudgetClock
   selected_tool: BudgetToolKey | null
-  panels: (ClaudePanel | GithubPanel | MicrosoftPanel)[]
+  panels: (ClaudePanel | GithubPanel | MicrosoftPanel | CodexPanel)[]
   footer: {
     company_budget_usd: number | null
     tool_budgets_usd: number
@@ -217,6 +236,7 @@ export interface AiBudgetTools {
     forecast_usd: number | null
     over_by_usd: number | null
     left_out: string[]
+    not_chargeable?: { tool: BudgetToolKey; label: string; note: string }[]
   }
 }
 

@@ -1,4 +1,5 @@
 import { z } from 'zod'
+import { CodexPricingSchema } from '../usage/openai-surface'
 import { CountsTowards } from '../usage/counts-towards'
 
 export const TOKEN_TYPES = ['input', 'output', 'cache-read', 'cache-write'] as const
@@ -160,6 +161,8 @@ export const ProjectModelRow = z.object({
   cost_usd: z.string(),
   tokens: z.number(),
   gap_reason: z.string().nullable(),
+  // why(invariant): the words for what a remainder row means, from the capability table of the source it came from; present on remainder rows only.
+  note: z.string().optional(),
 })
 export type ProjectModelRow = z.infer<typeof ProjectModelRow>
 
@@ -198,10 +201,14 @@ export const SessionTypical = z.object({
 export type SessionTypical = z.infer<typeof SessionTypical>
 
 export const SessionDetail = z.object({
+  codex_pricing: CodexPricingSchema.optional(),
+  has_codex_thread_usage: z.literal(true).optional(),
+  openai_credit_estimate: z.string().optional(),
   session_id: z.string(),
   instance_id: z.string().nullable(),
   device_name: z.string().nullable(),
   tool: z.string(),
+  backfilled: z.literal(true).optional(),
   project_id: z.string().nullable(),
   project_code: z.string().nullable(),
   project_display_name: z.string().nullable(),
@@ -212,6 +219,7 @@ export const SessionDetail = z.object({
   span_count: z.number(),
   tokens: z.number(),
   cost_usd: z.string(),
+  cost_note: z.string().nullable().optional(),
   priced_per_lane: z.boolean(),
   lane_pricing: z.enum(['recorded', 'rate-card', 'credits', 'whole-session']),
   lane_pricing_note: z.string().nullable(),

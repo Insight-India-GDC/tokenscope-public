@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { InstanceState } from '#shared/schemas/device-name'
-import { fmtTimeAgo } from '../../composables/useFormat'
+import { clientMeta, fmtTimeAgo } from '../../composables/useFormat'
 import { useLoadingFromStatus } from '../../composables/useBusyAfterMount'
 import { earlyFetchOption } from '../../utils/early-fetch'
 
-type GuideKind = 'claude-desktop' | 'claude-cli' | 'copilot-cli'
+type GuideKind = 'claude-desktop' | 'claude-cli' | 'copilot-cli' | 'codex'
 
 interface StripInstance {
   instance_id: string
@@ -17,7 +17,7 @@ interface StripInstance {
 }
 
 const props = defineProps<{
-  clients: { tool: 'claude-code' | 'copilot-cli'; enabled: boolean }[]
+  clients: { tool: 'claude-code' | 'copilot-cli' | 'codex'; enabled: boolean }[]
 }>()
 
 const emit = defineEmits<{ connect: [kind: GuideKind] }>()
@@ -30,13 +30,14 @@ const { data, status: instancesStatus, error, refresh } = useLazyFetch<{ instanc
 })
 const pending = useLoadingFromStatus(instancesStatus)
 
-const NAMES: Record<string, string> = { 'claude-code': 'Claude Code', 'copilot-cli': 'Copilot CLI' }
+const NAMES: Record<string, string> = { 'claude-code': 'Claude Code', 'copilot-cli': 'Copilot CLI', codex: clientMeta('codex').name }
 const GUIDES: Record<string, { kind: GuideKind; label: string }[]> = {
   'claude-code': [
     { kind: 'claude-desktop', label: 'Connect Desktop' },
     { kind: 'claude-cli', label: 'Connect CLI' },
   ],
   'copilot-cli': [{ kind: 'copilot-cli', label: 'Connect' }],
+  codex: [{ kind: 'codex', label: 'Connect' }],
 }
 
 type LineState =

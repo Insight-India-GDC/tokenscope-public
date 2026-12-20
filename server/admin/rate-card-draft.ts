@@ -1,6 +1,7 @@
 import { createError } from 'h3'
 import { z } from 'zod'
 import { EffectiveRangeSchema, parseBound } from '../utils/allocation-validation'
+import { RATE_CARD_MAX_LINES } from '../../shared/admin/rate-card-lines'
 
 export const RateCardLineSchema = z.object({
   unit: z.string().min(1).max(64),
@@ -25,6 +26,12 @@ export const RateCardBody = z.object({
     .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
     .nullable()
     .optional(),
+  // why(invariant): a Business Unit card is priced before its region's card; its region is the unit's own, so the region may be left out
+  cou_id: z
+    .string()
+    .regex(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i)
+    .nullable()
+    .optional(),
   effective: EffectiveRangeSchema.refine((v: string) => {
     const m = /^\[([^,]+),([^)]*)\)$/.exec(v)
     if (!m) return true
@@ -43,7 +50,7 @@ export const RateCardBody = z.object({
   }, 'effective bounds must be midnight UTC (day-aligned) — the costing cache resolves cards per UTC day'),
   basis: z.enum(['list', 'negotiated', 'invoice-derived']),
   provenance: z.record(z.string(), z.unknown()),
-  lines: z.array(RateCardLineSchema).min(1).max(20),
+  lines: z.array(RateCardLineSchema).min(1).max(RATE_CARD_MAX_LINES),
 })
 
 export function badRequest(detail: string): never {

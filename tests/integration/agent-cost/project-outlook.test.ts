@@ -161,7 +161,7 @@ describe('project outlook with agent run cost', () => {
     }
     const statements = capture.drain()
     await capture.end()
-    expect(JSON.stringify(statements)).not.toMatch(/agent_project_link|agent_cost_day|activity_type/)
+    expect(JSON.stringify(statements)).not.toMatch(/agent_project_link|agent_cost_day|SELECT label, part FROM activity_type/)
     expect(o.used_usd).toBe('175.00')
     expect(o.parts).toBeUndefined()
     expect(o.agents_linked).toBeUndefined()

@@ -134,6 +134,23 @@ describe('describeAuditEvent', () => {
     expect(r.line.startsWith('The identity sync job')).toBe(true)
   })
 
+  it('words the rate lines an upgrade added to a rate card, naming the models', () => {
+    const r = describeAuditEvent({
+      eventType: 'rate-card-lines-added',
+      automatic: true,
+      actorName: null,
+      actorSystem: 'migration:0260',
+      subjectName: null,
+      payload: { models: ['claude-opus-5-5', 'claude-sonnet-5-5'], lines: [] },
+    })
+    expect(r).toEqual({
+      line: 'An upgrade added list prices for claude-opus-5-5, claude-sonnet-5-5 to a rate card',
+      area: 'Usage and spend',
+      automatic: true,
+      generic: false,
+    })
+  })
+
   it('falls back to the generic label for a type with no entry, and says so', () => {
     const r = describeAuditEvent({
       eventType: 'brand-new-thing-happened',

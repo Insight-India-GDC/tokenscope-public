@@ -7,8 +7,8 @@ import { liveOf } from './m365-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
-// why(perf): on a busy day each gated My usage reader re-read the same tens of thousands of live rows through the view; one copy per request replaces those scans.
-// why(invariant): My usage runs in REPEATABLE READ, so the copy and every reader see one snapshot, and each live arm keeps all of its own predicates.
+// why(perf): on a busy day each gated My usage and Home reader re-read the same tens of thousands of live rows through the view; one copy per request replaces those scans.
+// why(invariant): My usage and Home run in REPEATABLE READ, so the copy and every reader see one snapshot, and each live arm keeps all of its own predicates.
 
 const LIVE_VIEW = liveOf('v_resolved_usage')
 const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i

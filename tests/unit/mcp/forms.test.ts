@@ -52,18 +52,18 @@ describe('money wording', () => {
   const src = (project_id: string | null, display_name: string | null, usd: string, credits = '0') => ({ project_id, display_name, usd, credits })
   it('names every source with its amount, including spend on no project', () => {
     expect(describeMove({ to, sources: [src('p1', 'Alpha', '41.2')], moves_off_budget: true })).toBe(
-      'This moves $41.20 from Alpha to Beta. Confirm to move it.',
+      'This moves $41.20 from Alpha to Beta. Choose Move to move it.',
     )
     expect(describeMove({ to, sources: [src(null, null, '30'), src('p1', 'Alpha', '11.2')], moves_off_budget: true })).toBe(
-      'This moves $30.00 unallocated and $11.20 from Alpha to Beta. Confirm to move it.',
+      'This moves $30.00 unallocated and $11.20 from Alpha to Beta. Choose Move to move it.',
     )
     expect(describeMove({ to, sources: [src('p1', 'Alpha', '5'), src('p2', 'Gamma', '2'), src(null, null, '1')], moves_off_budget: true })).toBe(
-      'This moves $5.00 from Alpha, $2.00 from Gamma and $1.00 unallocated to Beta. Confirm to move it.',
+      'This moves $5.00 from Alpha, $2.00 from Gamma and $1.00 unallocated to Beta. Choose Move to move it.',
     )
   })
   it('words credits, and a move to no project', () => {
     expect(describeMove({ to: null, sources: [src('p1', 'Alpha', '0', '120')], moves_off_budget: true })).toBe(
-      'This moves 120 credits from Alpha to no project. Confirm to move it.',
+      'This moves 120 credits from Alpha to no project. Choose Move to move it.',
     )
   })
   it('only asks when money leaves a budget', () => {
@@ -78,10 +78,10 @@ describe('money wording', () => {
     expect(describeAmount({ amount_usd: -5, credits: 0 })).toBe('-$5.00')
     expect(describeAmount({ amount_usd: -0.001, credits: -120 })).toBe('-<$0.01 and -120 credits')
     expect(describeMove({ to, sources: [src('p1', 'Alpha', '-5')], moves_off_budget: true })).toBe(
-      'This moves -$5.00 from Alpha to Beta. Confirm to move it.',
+      'This moves -$5.00 from Alpha to Beta. Choose Move to move it.',
     )
     expect(describeMove({ to, sources: [src('p1', 'Alpha', '12'), src('p2', 'Gamma', '-2.5'), src(null, null, '0')], moves_off_budget: true })).toBe(
-      'This moves $12.00 from Alpha and -$2.50 from Gamma to Beta. Confirm to move it.',
+      'This moves $12.00 from Alpha and -$2.50 from Gamma to Beta. Choose Move to move it.',
     )
   })
   it('shows a fractional share of credits instead of rounding it away', () => {

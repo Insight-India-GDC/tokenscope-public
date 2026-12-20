@@ -1,3 +1,4 @@
+import { CODEX_TOOL } from '../../shared/usage/openai-surface'
 import { sql } from 'drizzle-orm'
 import { wholeCompanyFinance, wholeCompanyUsage } from './engine/scope'
 import { fetchKpiCore, type ReportKpiCore } from './engine/kpis'
@@ -8,7 +9,7 @@ import type { PeoplePageRequest } from './engine/people-page'
 import type { ServerClock } from '../../shared/reports/clock'
 import { fetchUsageWeeklyLanes, fetchDailyMetrics } from './engine/usage-series'
 import { fetchUsageBudgetCoverage } from './engine/usage-coverage'
-import { fetchTierExposure } from './engine/tier-exposure'
+import { codexSourceOf, fetchTierExposure } from './engine/tier-exposure'
 import {
   fetchChargebackTrend,
   fetchChargebackLaneTrend,
@@ -27,7 +28,7 @@ import {
   COPILOT_CLI_TOOL,
   COPILOT_AGENT_TOOL,
 } from '../../shared/usage/github-surface'
-import { m365Aggregates, withM365Incomplete, rollupLive, unitDailyLive } from '../usage/m365-lane'
+import { m365Aggregates, m365CreditsSql, withM365Incomplete, rollupLive, unitDailyLive } from '../usage/m365-lane'
 import { M365_COPILOT_TOOL } from '../../shared/usage/microsoft-surface'
 import {
   buildSeasonality,
@@ -120,7 +121,7 @@ export async function fetchAcrossTierExposure(
   tx: Tx,
   window: UsageWindow,
 ): Promise<TierExposure> {
-  return fetchTierExposure(tx, wholeCompanyFinance, window)
+  return fetchTierExposure(tx, wholeCompanyFinance, window, codexSourceOf(wholeCompanyUsage))
 }
 
 export async function fetchAcrossChargebackTrend(
@@ -306,6 +307,8 @@ export async function fetchProviderSplit(tx: Tx, window: UsageWindow): Promise<P
       ca_users: number
       ms_spend: string
       ms_users: number
+      codex_spend: string
+      codex_users: number
       ot_spend: string
       m365_credits: string | null
       m365_unpriced_credits: string | null
@@ -321,7 +324,9 @@ export async function fetchProviderSplit(tx: Tx, window: UsageWindow): Promise<P
         COUNT(DISTINCT teammate_id) FILTER (WHERE tool = ${COPILOT_AGENT_TOOL})::int AS ca_users,
         COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${M365_COPILOT_TOOL}), 0)::text AS ms_spend,
         COUNT(DISTINCT teammate_id) FILTER (WHERE tool = ${M365_COPILOT_TOOL})::int AS ms_users,
-        ${m365Aggregates(sql`day`, sql`credits`)},
+        ${m365Aggregates(sql`day`, m365CreditsSql(sql`tool`, sql`credits`))},
+        COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${CODEX_TOOL}), 0)::text AS codex_spend,
+        COUNT(DISTINCT teammate_id) FILTER (WHERE tool = ${CODEX_TOOL})::int AS codex_users,
         COALESCE(SUM(cost_usd) FILTER (WHERE tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR tool IS NULL), 0)::text AS ot_spend,
         COUNT(DISTINCT teammate_id) FILTER (WHERE tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR tool IS NULL)::int AS ot_users
       FROM ${rollupLive} AS usage_rollup_daily
@@ -331,6 +336,9 @@ export async function fetchProviderSplit(tx: Tx, window: UsageWindow): Promise<P
   return {
     claudeCode: { spendUsd: Number(row?.cc_spend ?? 0), activeUsers: Number(row?.cc_users ?? 0) },
     copilotCli: { spendUsd: Number(row?.cp_spend ?? 0), activeUsers: Number(row?.cp_users ?? 0) },
+    ...(Number(row?.codex_users ?? 0) > 0
+      ? { codex: { spendUsd: Number(row?.codex_spend ?? 0), activeUsers: Number(row?.codex_users ?? 0) } }
+      : {}),
     copilotAgent: { spendUsd: Number(row?.ca_spend ?? 0), activeUsers: Number(row?.ca_users ?? 0) },
     ...(Number(row?.ms_users ?? 0) > 0
       ? {
@@ -352,6 +360,7 @@ export async function fetchAcrossTrend(tx: Tx, window: UsageWindow): Promise<Acr
     copilot: string
     agent: string
     m365: string
+    codex: string
     other: string
   }>(sql`
     SELECT to_char(day, 'YYYY-MM-DD') AS day,
@@ -359,6 +368,7 @@ export async function fetchAcrossTrend(tx: Tx, window: UsageWindow): Promise<Acr
            COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${COPILOT_CLI_TOOL}), 0)::text AS copilot,
            COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${COPILOT_AGENT_TOOL}), 0)::text AS agent,
            COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${M365_COPILOT_TOOL}), 0)::text AS m365,
+           COALESCE(SUM(cost_usd) FILTER (WHERE tool = ${CODEX_TOOL}), 0)::text AS codex,
            COALESCE(SUM(cost_usd) FILTER (WHERE tool NOT IN (${laneListSql(SECTION_A_USAGE_TOOLS)}) OR tool IS NULL), 0)::text AS other
     FROM ${rollupLive} AS usage_rollup_daily
     WHERE day >= ${window.startIso.slice(0, 10)}::date
@@ -370,6 +380,7 @@ export async function fetchAcrossTrend(tx: Tx, window: UsageWindow): Promise<Acr
     if (Number(r.copilot) > 0) series.push({ day: r.day, key: 'copilot-cli', value: Number(r.copilot) })
     if (Number(r.agent) > 0) series.push({ day: r.day, key: 'copilot-agent', value: Number(r.agent) })
     if (Number(r.m365) > 0) series.push({ day: r.day, key: 'm365-copilot', value: Number(r.m365) })
+    if (Number(r.codex) > 0) series.push({ day: r.day, key: CODEX_TOOL, value: Number(r.codex) })
     if (Number(r.other) > 0) series.push({ day: r.day, key: 'other', value: Number(r.other) })
   }
   return series
@@ -442,10 +453,11 @@ export async function fetchAcrossActiveTrend(
   tx: Tx,
   window: UsageWindow,
 ): Promise<ActiveTrendPoint[]> {
-  const rows = await tx.execute<{ day: string; claude: number; copilot: number }>(sql`
+  const rows = await tx.execute<{ day: string; claude: number; copilot: number; codex: number }>(sql`
     SELECT to_char(day, 'YYYY-MM-DD') AS day,
            COUNT(DISTINCT teammate_id) FILTER (WHERE tool = 'claude-code')::int AS claude,
-           COUNT(DISTINCT teammate_id) FILTER (WHERE tool = 'copilot-cli')::int AS copilot
+           COUNT(DISTINCT teammate_id) FILTER (WHERE tool = 'copilot-cli')::int AS copilot,
+           COUNT(DISTINCT teammate_id) FILTER (WHERE tool = ${CODEX_TOOL})::int AS codex
     FROM ${rollupLive} AS usage_rollup_daily
     WHERE day >= ${window.startIso.slice(0, 10)}::date
       AND day <  ${window.endIso.slice(0, 10)}::date
@@ -454,6 +466,7 @@ export async function fetchAcrossActiveTrend(
     day: r.day,
     claudeCode: Number(r.claude),
     copilot: Number(r.copilot),
+    ...(Number(r.codex) > 0 ? { codex: Number(r.codex) } : {}),
   }))
 }
 

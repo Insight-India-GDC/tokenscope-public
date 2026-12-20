@@ -2,6 +2,7 @@
 import { describe, it, expect, beforeAll, afterAll, beforeEach, vi } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { createGithubAdapterWithClient } from '../../../server/reconciliation/adapters/github'
+import { runReconcileEngine } from '../../../server/reconciliation/engine'
 import type { UserDailyCredits } from '../../../server/reconciliation/adapters/github-client'
 import type { ResolvedCredential } from '../../../server/reconciliation/credentials'
 
@@ -105,5 +106,76 @@ describe('GithubAdapter.pull (App mode, metrics DB path)', () => {
     expect(lines[0]!.periodDate).toBe('2026-06-07')
     expect(warn).toHaveBeenCalled()
     warn.mockRestore()
+  })
+})
+
+describe('GithubAdapter.pullWithAssertions (App): which logins a report asserts (copilot-day-correction.md)', () => {
+  const DAY = '2026-06-29'
+  const report = (rows: UserDailyCredits[], complete = true) => ({
+    getUserDailyCredits: vi.fn(async () => rows),
+    getUserDailyReport: vi.fn(async () => ({ rows, complete })),
+  })
+  const pull = (client: ReturnType<typeof report>) =>
+    createGithubAdapterWithClient(t.db, { externalRef: ENT, credential: appCredential }, client).pullWithAssertions!({ startDate: DAY, endDate: DAY })
+  const assertedOn = (r: Awaited<ReturnType<typeof pull>>) => [...(r.assertions.asserted.get(DAY) ?? [])].sort()
+
+  it('7. an unreadable report asserts nobody for the day and is counted', async () => {
+    await linkLogin(RESOLVED_LOGIN)
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {})
+    const r = await pull(report([row(RESOLVED_LOGIN, 5)], false))
+    expect(assertedOn(r)).toEqual([])
+    expect(r.assertions.failed).toBe(1)
+    expect(r.lines).toHaveLength(1)
+    warn.mockRestore()
+  })
+
+  it('7. a record without a usable ai_credits_used leaves only that login unasserted', async () => {
+    await linkLogin(RESOLVED_LOGIN)
+    await linkLogin('second-login')
+    const r = await pull(report([row(RESOLVED_LOGIN, 5), { login: 'second-login', credits: Number.NaN, raw: { user_login: 'second-login' } }]))
+    expect(assertedOn(r)).toEqual([RESOLVED_LOGIN])
+    expect(r.assertions.failed).toBe(1)
+    expect([...(r.assertions.heldTeammates?.get(DAY) ?? [])]).toEqual([teammateId])
+  })
+
+  it('8. a login listed with 0 credits is asserted with no line; a login absent from the report is not asserted', async () => {
+    await linkLogin(RESOLVED_LOGIN)
+    await linkLogin('absent-login')
+    const r = await pull(report([row(RESOLVED_LOGIN, 0)]))
+    expect(assertedOn(r)).toEqual([RESOLVED_LOGIN])
+    expect(r.lines).toEqual([])
+  })
+
+  it('an entirely empty report still counts the stored groups it leaves alone', async () => {
+    await t.client`DELETE FROM reconciliation_record`
+    await linkLogin(RESOLVED_LOGIN)
+    const first = await pull(report([row(RESOLVED_LOGIN, 500)]))
+    await runReconcileEngine(t.db, first.lines, { assertions: first.assertions })
+    const empty = await pull(report([]))
+    const r = await runReconcileEngine(t.db, empty.lines, { assertions: empty.assertions })
+    expect(r.held).toBe(1)
+    expect(r.superseded).toBe(0)
+    await t.client`DELETE FROM reconciliation_record`
+  })
+
+  it('8. through the engine: a person missing from the later report keeps their row; one listed with 0 credits has it retired', async () => {
+    await t.client`DELETE FROM reconciliation_record`
+    await linkLogin(RESOLVED_LOGIN)
+    const live = async () =>
+      (await t.client<{ usd: string }[]>`
+        SELECT actual_usd::text AS usd FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid AND status = 'proposed'`).map((x) => Number(x.usd))
+    const first = await pull(report([row(RESOLVED_LOGIN, 500)]))
+    await runReconcileEngine(t.db, first.lines, { assertions: first.assertions })
+    expect(await live()).toEqual([5])
+
+    const absent = await pull(report([]))
+    await runReconcileEngine(t.db, absent.lines, { assertions: absent.assertions })
+    expect(await live()).toEqual([5])
+
+    const zero = await pull(report([row(RESOLVED_LOGIN, 0)]))
+    const r = await runReconcileEngine(t.db, zero.lines, { assertions: zero.assertions })
+    expect(r.superseded).toBe(1)
+    expect(await live()).toEqual([])
+    await t.client`DELETE FROM reconciliation_record`
   })
 })

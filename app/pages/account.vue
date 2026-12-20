@@ -53,7 +53,7 @@ const {
   refresh,
 } = useLazyFetch<{ primary: string; identities: Identity[] }>('/api/v1/me/identities', { key: 'account-identities' })
 
-const newSystem = ref<'claude-code' | 'github' | 'copilot-cli' | 'other'>('claude-code')
+const newSystem = ref<'claude-code' | 'github' | 'copilot-cli' | 'openai' | 'other'>('claude-code')
 const newKind = ref<'email' | 'username'>('email')
 const newIdentifier = ref('')
 const busy = ref(false)
@@ -565,6 +565,7 @@ const sections = computed(() => [
                 <option value="claude-code">Claude Code</option>
                 <option value="github">GitHub</option>
                 <option value="copilot-cli">Copilot</option>
+                <option value="openai">OpenAI</option>
                 <option value="other">Other</option>
               </select>
             </label>
@@ -925,7 +926,15 @@ const sections = computed(() => [
           <UiCard v-if="isClientEnabled('copilot-cli')" id="connect-copilot-cli" class="scroll-mt-6">
             <ConnectClientGuide kind="copilot-cli" :config="connectConfig" :failed="connectConfigFailed" />
           </UiCard>
+          <UiCard v-if="isClientEnabled('codex')" id="connect-codex" class="scroll-mt-6">
+            <ConnectClientGuide kind="codex" :config="connectConfig" :failed="connectConfigFailed" />
+          </UiCard>
         </section>
+
+        <UiCard id="copilot-default-project-card" class="scroll-mt-6" data-testid="copilot-default-project-card">
+          <UiEyebrow>Default Copilot project</UiEyebrow>
+          <AccountCopilotDefaultProject class="mt-2" />
+        </UiCard>
 
         <UiCard id="tag-a-repo" class="scroll-mt-6" data-testid="tag-project">
           <UiEyebrow>Tag a repo's project</UiEyebrow>

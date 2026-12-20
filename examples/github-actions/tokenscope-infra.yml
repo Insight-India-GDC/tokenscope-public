@@ -143,8 +143,8 @@ jobs:
           fi
           if [ "$rc" = 4 ]; then
             echo "retry=yes" >> "$GITHUB_OUTPUT"
-            echo "::warning::Apply attempt 1 hit an Azure platform error or Front Door was not routing yet (see above); retrying after a fresh sign-in."
-            echo "- Apply attempt 1: Azure platform error or Front Door not routing yet; retried." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Apply attempt 1 hit an Azure platform error, a registry refusal on a first apply, or Front Door was not routing yet (see above); retrying after a fresh sign-in."
+            echo "- Apply attempt 1: Azure platform error, first-apply registry refusal or Front Door not routing yet; retried." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           [ "$rc" = 0 ] || exit "$rc"
@@ -179,8 +179,8 @@ jobs:
           fi
           if [ "$rc" = 4 ]; then
             echo "retry=yes" >> "$GITHUB_OUTPUT"
-            echo "::warning::Apply attempt 2 hit an Azure platform error or Front Door was not routing yet (see above); retrying after a fresh sign-in."
-            echo "- Apply attempt 2: Azure platform error or Front Door not routing yet; retried." >> "$GITHUB_STEP_SUMMARY"
+            echo "::warning::Apply attempt 2 hit an Azure platform error, a registry refusal on a first apply, or Front Door was not routing yet (see above); retrying after a fresh sign-in."
+            echo "- Apply attempt 2: Azure platform error, first-apply registry refusal or Front Door not routing yet; retried." >> "$GITHUB_STEP_SUMMARY"
             exit 0
           fi
           [ "$rc" = 0 ] || exit "$rc"
@@ -216,7 +216,7 @@ jobs:
             exit 0
           fi
           if [ "$rc" = 4 ]; then
-            echo "::error::The apply still failed on Azure's side after 2 retries (see above)."
+            echo "::error::The apply still failed after 2 retries (see above). For a registry refusal, check the registry's private endpoint and its private DNS zone link."
             exit 4
           fi
           [ "$rc" = 0 ] || exit "$rc"

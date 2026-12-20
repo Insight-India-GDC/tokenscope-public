@@ -8,13 +8,14 @@ import type { AgentCostIncomplete } from '../agent-cost/types'
 // why(invariant): one Business Unit's opening (screen A) reads, for its sentence, chart, by-tool totals and tool changes, the usage the unit's burn is measured on (the Business Unit report's burn: usage on the unit's projects plus provider-reported usage of the people placed in it). Project and model changes and the needs are read from usage by people placed in the unit and are labelled as usage beside it. Every sentence is built on the server from the figures beside it.
 
 // why(invariant): the tools of the opening are the budget tools plus "other", the burn's own remainder, so the tools add up to the month total.
-export type UsageToolKey = BudgetToolKey | 'other'
+export type UsageToolKey = BudgetToolKey | 'openai' | 'other'
 
 export interface UnitOpeningTool {
   tool: UsageToolKey
   label: string
   usd: number
   estimated: boolean
+  basis?: 'attributed'
 }
 
 export interface UnitOpeningHead {

@@ -3,6 +3,7 @@ import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import ProviderOrgDialog from '../../../app/components/admin/ProviderOrgDialog.vue'
 import ProviderEnterpriseDialog from '../../../app/components/admin/ProviderEnterpriseDialog.vue'
+import OpenaiVerifyDialog from '../../../app/components/admin/OpenaiVerifyDialog.vue'
 
 const ENTERPRISES = [
   { id: 'e-gh', provider: 'github', externalId: 'acme-corp', displayName: 'Acme (GitHub)' },
@@ -225,5 +226,107 @@ describe('ProviderEnterpriseDialog', () => {
     expect(err.exists()).toBe(true)
     expect(err.text()).toContain('already exists')
     expect(wrapper.emitted('saved')).toBeFalsy()
+  })
+})
+
+describe('ProviderEnterpriseDialog — OpenAI coverage setup', () => {
+  const existing = {
+    id: 'workspace-row',
+    provider: 'openai' as const,
+    externalId: '9a1e0000-0000-4000-8000-000000000001',
+    displayName: 'Example workspace',
+    reconciliationMode: 'indicative',
+    billing: 'tracked',
+    credentialSecretName: null,
+    flatSeatPriceUsd: null,
+    includedAllowanceUsd: null,
+    overageAllocationPolicy: 'consumption-share',
+    githubAppId: null,
+    openaiBillingPlan: 'enterprise-credits' as const,
+  }
+
+  it('offers only supported billing modes and saves an unconfirmed workspace without a key', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ id: existing.id })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(ProviderEnterpriseDialog, { props: { open: true, target: null } })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="pe-provider"]').setValue('openai')
+    const plan = wrapper.get<HTMLSelectElement>('[data-testid="pe-openai-plan"]')
+    expect(plan.element.value).toBe('unconfirmed')
+    expect(plan.findAll('option').filter((option) => !Object.hasOwn(option.attributes(), 'disabled')).map((option) => option.attributes('value'))).toEqual([
+      'unconfirmed', 'enterprise-usd', 'enterprise-credits',
+    ])
+    expect(plan.get('option[value="business"]').attributes()).toHaveProperty('disabled')
+    expect(wrapper.find('[data-testid="pe-billing"]').exists()).toBe(false)
+    await wrapper.get('[data-testid="pe-external-id"]').setValue(existing.externalId)
+    await wrapper.get('[data-testid="pe-display-name"]').setValue(existing.displayName)
+    await wrapper.get('[data-testid="pe-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/reconciliation/enterprises', {
+      method: 'POST',
+      body: expect.objectContaining({
+        provider: 'openai',
+        reconciliationMode: 'indicative',
+        openaiBillingPlan: 'unconfirmed',
+        credentialSecretName: null,
+      }),
+    })
+    expect(wrapper.emitted('saved')).toBeTruthy()
+  })
+
+  it('edits the saved plan without changing the provider or requiring a credential', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ id: existing.id })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(ProviderEnterpriseDialog, { props: { open: true, target: existing } })
+    await flushPromises()
+
+    const plan = wrapper.get<HTMLSelectElement>('[data-testid="pe-openai-plan"]')
+    expect(plan.element.value).toBe('enterprise-credits')
+    await plan.setValue('enterprise-usd')
+    await wrapper.get('[data-testid="pe-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/reconciliation/enterprises/workspace-row', {
+      method: 'PATCH',
+      body: expect.objectContaining({ openaiBillingPlan: 'enterprise-usd', credentialSecretName: null }),
+    })
+    const [, args] = fetchMock.mock.calls[0]!
+    expect(args.body).not.toHaveProperty('provider')
+  })
+})
+
+describe('OpenAI connection verification', () => {
+  const target = { id: '9a1e0000-0000-4000-8000-000000000001', displayName: 'Example workspace' }
+
+  it('shows usage and member access independently and sends only the saved row ID', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({ usage: 'verified', members: 'denied' })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(OpenaiVerifyDialog, { props: { target } })
+    await flushPromises()
+
+    expect(fetchMock).toHaveBeenCalledWith('/api/v1/admin/reconciliation/openai/verify', {
+      method: 'POST',
+      body: { enterpriseId: target.id },
+    })
+    expect(wrapper.get('[data-testid="openai-verify-usage"]').text()).toBe('Verified')
+    expect(wrapper.get('[data-testid="openai-verify-members"]').text()).toBe('Access denied')
+    expect(wrapper.text()).toContain('Usage coverage comes from the workspace')
+  })
+
+  it('shows a safe failure and can recheck a workspace without a configured key', async () => {
+    const fetchMock = vi.fn()
+      .mockRejectedValueOnce(new Error('internal diagnostics fixture'))
+      .mockResolvedValueOnce({ usage: 'pending', members: 'pending' })
+    vi.stubGlobal('$fetch', fetchMock)
+    const wrapper = mount(OpenaiVerifyDialog, { props: { target } })
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toBe('Could not verify the OpenAI connection.')
+    expect(wrapper.text()).not.toContain('internal diagnostics fixture')
+    await wrapper.get('[data-testid="openai-verify-retry"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="openai-verify-usage"]').text()).toBe('Key pending')
+    expect(wrapper.get('[data-testid="openai-verify-members"]').text()).toBe('Key pending')
   })
 })

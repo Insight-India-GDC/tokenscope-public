@@ -66,7 +66,7 @@ export default defineEventHandler(async (event) => {
     return {
       client_name: client.clientName,
       redirect_host: new URL(q.redirect_uri).host,
-      granted_scopes: computeGrantedScopes(q.scope),
+      granted_scopes: computeGrantedScopes(q.scope, session.role),
     }
   }
 

@@ -21,6 +21,7 @@ type Raw = {
   marketplace_name: string
   claude_plugin: string
   copilot_plugin: string
+  codex_plugin: string
   enabled_clients: string[]
   support_url: string | null
   updated_by: string | null
@@ -34,6 +35,7 @@ function fromRaw(r: Raw): ClientConnectionRow {
     marketplaceName: r.marketplace_name,
     claudePlugin: r.claude_plugin,
     copilotPlugin: r.copilot_plugin,
+    codexPlugin: r.codex_plugin,
     enabledClients: CONNECT_CLIENTS.filter((c): c is ConnectClient => r.enabled_clients.includes(c)),
     supportUrl: r.support_url,
     updatedBy: r.updated_by,
@@ -43,7 +45,7 @@ function fromRaw(r: Raw): ClientConnectionRow {
 
 export async function getClientConnectionRow(db: AnyDb): Promise<ClientConnectionRow | null> {
   const rows = await db.execute<Raw>(sql`
-    SELECT marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin,
+    SELECT marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin, codex_plugin,
            enabled_clients, support_url, updated_by::text AS updated_by, updated_at::text AS updated_at
       FROM client_connection_setting
      WHERE key = 'policy'
@@ -61,6 +63,7 @@ export async function getClientConnectionPolicy(db: AnyDb): Promise<ClientConnec
     marketplaceName: row.marketplaceName,
     claudePlugin: row.claudePlugin,
     copilotPlugin: row.copilotPlugin,
+    codexPlugin: row.codexPlugin,
     enabledClients: row.enabledClients,
     supportUrl: row.supportUrl,
   }
@@ -78,22 +81,23 @@ export async function upsertClientConnectionPolicy(
   const clients = `{${p.enabledClients.join(',')}}`
   const rows = await db.execute<Raw>(sql`
     INSERT INTO client_connection_setting
-      (key, marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin,
+      (key, marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin, codex_plugin,
        enabled_clients, support_url, updated_by, updated_at)
     VALUES
       ('policy', ${p.marketplaceSource}, ${p.marketplaceRef}, ${p.marketplaceName}, ${p.claudePlugin},
-       ${p.copilotPlugin}, ${clients}::text[], ${p.supportUrl}, ${updatedBy}::uuid, NOW())
+       ${p.copilotPlugin}, ${p.codexPlugin}, ${clients}::text[], ${p.supportUrl}, ${updatedBy}::uuid, NOW())
     ON CONFLICT (key) DO UPDATE SET
       marketplace_source = EXCLUDED.marketplace_source,
       marketplace_ref    = EXCLUDED.marketplace_ref,
       marketplace_name   = EXCLUDED.marketplace_name,
       claude_plugin      = EXCLUDED.claude_plugin,
       copilot_plugin     = EXCLUDED.copilot_plugin,
+      codex_plugin       = EXCLUDED.codex_plugin,
       enabled_clients    = EXCLUDED.enabled_clients,
       support_url        = EXCLUDED.support_url,
       updated_by         = EXCLUDED.updated_by,
       updated_at         = EXCLUDED.updated_at
-    RETURNING marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin,
+    RETURNING marketplace_source, marketplace_ref, marketplace_name, claude_plugin, copilot_plugin, codex_plugin,
               enabled_clients, support_url, updated_by::text AS updated_by, updated_at::text AS updated_at
   `)
   return fromRaw([...rows][0]!)
@@ -106,6 +110,7 @@ export function toWire(p: ClientConnectionPolicy) {
     marketplace_name: p.marketplaceName,
     claude_plugin: p.claudePlugin,
     copilot_plugin: p.copilotPlugin,
+    codex_plugin: p.codexPlugin,
     enabled_clients: [...p.enabledClients],
     support_url: p.supportUrl,
   }

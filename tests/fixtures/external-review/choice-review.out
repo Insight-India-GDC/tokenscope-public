@@ -1,0 +1,21 @@
+ / Search "moves_off_budget|previewSessionMove|sources:" (server/utils/tag-session.t… 24 lines found
+
+1. **HIGH — `server/mcp/reclassify.ts:414,491`**: A decline is discarded when the group’s digest changed. If the new preview no longer requires confirmation—for example, a correction zeroes the budgeted amount while unallocated spend remains—the group is applied despite Decline. Preserve declines by group even when amounts change; test this transition.
+
+2. **HIGH — `server/mcp/reclassify.ts:413,459`**: The cap does not bound round trips. Missing responses do not increment `n`; nor do valid responses when amounts change and force another form. Either can repeat until the gateway times out. Bound every repeated form, including digest changes and missing responses, and test both at the boundary.
+
+3. **MEDIUM — `server/mcp/reclassify.ts:409,459`**: At the cap, an unchanged group becomes `unconfirmed`, but if another group’s digest changed, the next state persists only `no`. The first group is later reported and audited as **declined**, not `not_confirmed`. Carry that distinction in the signed state and test the mixed-group case.
+
+4. **MEDIUM — `plugin/commands/reclassify.md:37`**: The command instructs the assistant to report `declined` and `refused`, but omits the new `not_confirmed` outcome. Update this consumer, its source in `docs/skills/tokenscope/reclassify.md`, and generated prompts so the person is told why the group did not move.
+
+5. **LOW — `CHANGELOG.md:12`**: The text implies unreadable answers for both tools are retried and guarantees that long calls cannot time out. `tag_session` instead ends on an unreadable answer, and even bounded forms can exceed the gateway timeout. Scope the retry claim to `reclassify_sessions` and qualify the timeout claim.
+
+The new schema and cap tests are non-vacuous by inspection and would fail against the reverted implementation, but they omit the transitions above. Test and mutation execution was unavailable because command permission was denied.
+
+
+
+
+Changes    +0 -0
+AI Credits 12.21 (1m 20s)
+Tokens     ↑ 374.5k (305.1k cached, 69.4k written) • ↓ 4.0k (1.9k reasoning)
+Resume     copilot --resume=9ac4e7af-0b72-4833-9874-bdbf12878476 --allow-all-tools

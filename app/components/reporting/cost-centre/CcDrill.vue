@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { CODEX_LABEL, CODEX_TOOL } from '#shared/usage/openai-surface'
 import { computed } from 'vue'
 import InfoDot from '../../ui/InfoDot.vue'
 import DriversTable from '../DriversTable.vue'
@@ -106,6 +107,7 @@ const windowLabel = computed(() =>
 const VENDOR_BAR_COLOR: Record<string, string> = {
   'claude-code': 'var(--lane-claude)',
   'copilot-cli': 'var(--lane-copilot)',
+  [CODEX_TOOL]: 'var(--lane-openai)',
   'other': 'var(--lane-other)',
 }
 function vendorPct(value: number): number {
@@ -118,6 +120,7 @@ const vendorSlices = computed(() => {
   return [
     { name: 'Anthropic', key: 'claude-code', value: v.claudeUsd },
     { name: 'GitHub Copilot', key: 'copilot-cli', value: v.copilotUsd },
+    { name: CODEX_LABEL, key: CODEX_TOOL, value: v.codexUsd },
     { name: 'Other', key: 'other', value: v.otherUsd },
   ].filter((s) => s.value > 0)
 })

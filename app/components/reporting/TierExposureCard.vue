@@ -47,7 +47,7 @@ const contextArms = computed(() =>
   ),
 )
 
-const trendArm = computed(() => views.value.find((v) => v.arm.bandedSpendUsd > 0)?.arm ?? null)
+const trendArm = computed(() => views.value.find((v) => v.arm.bandedSpendUsd > 0 && v.arm.basis !== 'indicative')?.arm ?? null)
 const trendSeries = computed<TrendSeries[]>(() => {
   const arm = trendArm.value
   if (!arm) return []
@@ -236,8 +236,16 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
         </p>
 
         <template v-else>
+          <p
+            v-if="arm.basis === 'indicative' && (arm.unbandedSpendUsd > 0 || (arm.unbandedTokens ?? 0) > 0)"
+            class="text-[11px] text-carbon-2 mb-2"
+            :data-testid="`exposure-indicative-unbanded-${arm.provider}`"
+          >
+            Not in a tier: {{ fmtUsd(arm.unbandedSpendUsd) }} and {{ fmtTokens(arm.unbandedTokens ?? 0) }} tokens.
+            {{ arm.unbandedNote }}
+          </p>
           <div v-if="view.bars.money.length" class="mb-2">
-            <div class="text-[11px] text-carbon-3 mb-1">Billed spend</div>
+            <div class="text-[11px] text-carbon-3 mb-1">{{ arm.basis === 'indicative' ? 'Indicative spend (attributed usage, not a bill)' : 'Billed spend' }}</div>
             <div class="flex h-3 rounded overflow-hidden" :data-testid="`exposure-money-${arm.provider}`">
               <i
                 v-for="s in view.bars.money"
@@ -253,7 +261,14 @@ function consumptionLabel(arm: TierExposureArm, value: number | null): string {
             class="text-[11px] text-carbon-2 mb-2"
             :data-testid="`exposure-unbanded-${arm.provider}`"
           >
-            {{ fmtUsd(arm.unbandedSpendUsd) }} of credits, reported whole.
+            {{ fmtUsd(arm.unbandedSpendUsd) }} reported whole.
+            {{ arm.unbandedNote }}
+          </p>
+          <p
+            v-if="arm.kind === 'cost-and-tokens' && arm.basis !== 'indicative' && arm.unbandedNote"
+            class="text-[11px] text-carbon-2 mb-2"
+            :data-testid="`exposure-day-grain-note-${arm.provider}`"
+          >
             {{ arm.unbandedNote }}
           </p>
 

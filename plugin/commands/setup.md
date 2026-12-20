@@ -179,6 +179,24 @@ user, in these words or close to them (one short line each):
   shows in TokenScope about 5 minutes after you use Claude Code."
 - **Next:** "To bill a repo to a project, run the `project` prompt in that repo."
 
+Then give this notice once, in plain words, because automatic classification is on
+unless the organisation switched it off:
+
+> **What TokenScope reads and sends.** To place your work in a project and say what
+> it was for (Development, Testing, Review and so on) without you tagging anything,
+> the plugin looks at your git branch name, the subjects of the commits you make, the
+> commands you run and the paths of the files you edit, all matched on your machine (in
+> Claude Code it also reads, from the session log, only the time of the message that asked
+> for each tool call). It never
+> reads or sends code, prompts, replies or command output. It sends only labels: an
+> activity, a use case, the work item (the repository's name and an issue number from
+> the branch, such as `web-app#42`), the time the work started, and a one-way hash of
+> your repository's remote address and of `TOKENSCOPE_PROJECT` when you set it. It
+> never sends a file, path, command or remote address. Your organisation can turn this
+> off in Admin, and you can turn it off for yourself at any time.
+> To turn it off for yourself, ask `/tokenscope:status` to turn "detection" off for you (it
+> lists it with your other work settings).
+
 Background for you (do not recite it; use it to answer questions):
 
 - Telemetry config is read when a session starts, which is why the restart is

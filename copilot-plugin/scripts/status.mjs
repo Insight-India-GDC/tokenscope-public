@@ -12,6 +12,7 @@ import { detectManagedTelemetry } from './managed-telemetry.mjs'
 import { legacyForwarderActive, effectiveCopilotSettings, extensionsOn } from './copilot-emit.mjs'
 import { copilotSettingsPath } from './copilot-redeem.mjs'
 import { readUsageDrift, SPOOL_DIRNAME } from './copilot-usage.mjs'
+import { parseSourceFlags, workSourcesStatus } from './work-status.mjs'
 
 const __dirname = dirname(fileURLToPath(import.meta.url))
 
@@ -382,6 +383,11 @@ export function composeStatus({ probe, landed, attribution, sentinel, managedTel
 
 async function main() {
   const stateD = stateDir()
+  const sourceArgs = { tool: 'copilot-cli', dir: stateD, argv: process.argv.slice(2) }
+  if (parseSourceFlags(sourceArgs.argv)) {
+    console.log(JSON.stringify({ work_sources: await workSourcesStatus(sourceArgs) }, null, 2))
+    return
+  }
   const probe = probeEmissionAuth(stateD)
 
   let landedResult
@@ -411,6 +417,7 @@ async function main() {
   }
 
   const status = composeStatus({ probe, landed, attribution, sentinel, managedTelemetry, usageCapture })
+  status.work_sources = await workSourcesStatus({ ...sourceArgs, argv: [] }).catch(() => null)
   if (otherLaneFailure) {
     status.claude_lane_failure = { ...otherLaneFailure, fix: 'Run /tokenscope:setup in a Claude Code session.' }
   }

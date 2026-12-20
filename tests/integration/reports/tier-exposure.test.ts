@@ -4,9 +4,10 @@ import { sql } from 'drizzle-orm'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { buildUsageRollup } from '../helpers/usage-rollup'
 import { wholeCompanyFinance, clampedFinance, clampedUsage } from '../../../server/reporting/engine/scope'
-import { fetchTierExposure } from '../../../server/reporting/engine/tier-exposure'
+import { codexSourceOf, fetchTierExposure } from '../../../server/reporting/engine/tier-exposure'
+import { fetchCostCentreTierExposure } from '../../../server/reporting/cost-centres'
 import { fetchDailyMetrics } from '../../../server/reporting/engine/usage-series'
-import { fetchAcrossActiveTrend } from '../../../server/reporting/across-regions'
+import { fetchAcrossActiveTrend, fetchAcrossTierExposure } from '../../../server/reporting/across-regions'
 import type { TierExposure, TierBand } from '../../../shared/reports/tier-exposure'
 import { resolveServerClock } from '../../../shared/reports/clock'
 
@@ -96,7 +97,7 @@ beforeAll(async () => {
   await fact({ model: 'claude-opus-5', contextWindow: '200k+', costUsd: 60 })
   await fact({ model: 'claude-opus-5', input: 300, output: 100 })
 
-  await fact({ model: 'gemini-3-ultra', costUsd: 25 })
+  await fact({ model: 'acme-coder-xl', costUsd: 25 })
 
   await fact({ model: null, costUsd: 10 })
 
@@ -137,7 +138,7 @@ describe('fetchTierExposure — no fan-out against the REAL model_catalog seed',
     const [{ n }] = await t.client<{ n: number }[]>`
       SELECT COUNT(*)::int AS n FROM model_catalog
       WHERE is_active AND position(model_pattern IN 'gpt-5-mini') > 0`
-    expect(n).toBe(2)
+    expect(n).toBe(3)
 
     expect(band(e, 'anthropic', 'economy').spendUsd).toBeCloseTo(MINI_USD, 6)
     expect(band(e, 'anthropic', 'frontier').spendUsd).toBeCloseTo(60, 6)
@@ -253,6 +254,110 @@ describe('fetchTierExposure — `no-data-yet` is not a zero', () => {
       expect(band(e, 'github', 'mid').consumptionSharePct).toBeCloseTo(0.2, 9)
     } finally {
       await t.client`DELETE FROM provider_usage_fact WHERE provider = 'github'`
+    }
+  })
+})
+
+describe('fetchTierExposure — the OpenAI Codex block (attributed usage, indicative)', () => {
+  const codexRow = (tm: string, region: string, unit: string, day: string, model: string, usd: number, tokens: number, provenance = 'otel', unpriced = 0) =>
+    t.client`
+      INSERT INTO usage_rollup_daily (day, teammate_id, region_id, org_unit_id, cost_owning_unit_id, tool, model, usage_provenance, basis, cost_usd, tokens, unpriced_tokens, record_count)
+      VALUES (${day}::date, ${tm}::uuid, ${region}::uuid, ${unit}::uuid, ${unit}::uuid, 'codex', ${model}, ${provenance}, 'own-tag', ${usd}, ${tokens}, ${unpriced}, 1)`
+
+  const seed = async () => {
+    await codexRow(alice, regionA, unitA, '2026-06-02', 'gpt-5', 30, 3000)
+    await codexRow(alice, regionA, unitA, '2026-06-02', 'gpt-5-mini', 10, 1000)
+    await codexRow(alice, regionA, unitA, '2026-06-03', 'codex-mixed-models', 7, 500)
+    await codexRow(alice, regionA, unitA, '2026-06-03', 'unknown', 4, 300)
+    await codexRow(alice, regionA, unitA, '2026-06-03', 'gpt-5-mini', 0, 200, 'provider-usage')
+    await codexRow(bob, regionB, unitB, '2026-06-02', 'gpt-5', 100, 9000)
+  }
+  const clear = () => t.client`DELETE FROM usage_rollup_daily WHERE tool = 'codex'`
+
+  it('bands known-model priced usage and puts the mixed-model carrier, the unknown model and unpriced usage in the unbanded bucket, never a tier', async () => {
+    await seed()
+    try {
+      const e = await fetchTierExposure(t.db, wholeCompanyFinance, WINDOW, codexSourceOf(clampedUsage(sql`TRUE`)))
+      const c = arm(e, 'openai')
+      expect(c.basis).toBe('indicative')
+      expect(c.availability).toBe('ok')
+      expect(band(e, 'openai', 'frontier').spendUsd).toBeCloseTo(130, 6)
+      expect(band(e, 'openai', 'economy').spendUsd).toBeCloseTo(10, 6)
+      expect(c.bandedSpendUsd).toBeCloseTo(140, 6)
+      expect(c.unbandedSpendUsd).toBeCloseTo(11, 6)
+      expect(c.unbandedTokens).toBe(1000)
+      expect(band(e, 'openai', 'unclassified').consumption).toBeNull()
+      expect(band(e, 'openai', 'no-model').consumption).toBeNull()
+      expect(c.totalConsumption).toBe(13000)
+      expect(c.contextWindow).toBeNull()
+      expect(arm(e, 'anthropic').bandedSpendUsd).toBeGreaterThan(0)
+    } finally {
+      await clear()
+    }
+  })
+
+  it('splits a partly priced rollup row: its dollars and priced tokens band, its unpriced tokens sit unbanded', async () => {
+    await codexRow(alice, regionA, unitA, '2026-06-02', 'gpt-5-mini', 10, 1000, 'otel', 400)
+    try {
+      const e = await fetchTierExposure(t.db, wholeCompanyFinance, WINDOW, codexSourceOf(clampedUsage(sql`TRUE`)))
+      const c = arm(e, 'openai')
+      expect(band(e, 'openai', 'economy').spendUsd).toBeCloseTo(10, 6)
+      expect(band(e, 'openai', 'economy').consumption).toBe(600)
+      expect(c.unbandedSpendUsd).toBeCloseTo(0, 6)
+      expect(c.unbandedTokens).toBe(400)
+      expect(c.totalConsumption).toBe(600)
+    } finally {
+      await clear()
+    }
+  })
+
+  it('keeps the OpenAI arm for a Codex row with neither dollars nor tokens (a credit-only observation)', async () => {
+    await codexRow(alice, regionA, unitA, '2026-06-02', 'gpt-5', 0, 0)
+    try {
+      const e = await fetchTierExposure(t.db, wholeCompanyFinance, WINDOW, codexSourceOf(clampedUsage(sql`TRUE`)))
+      expect(e.providers.map((p) => p.provider)).toContain('openai')
+      expect(arm(e, 'openai').unbandedTokens).toBe(0)
+    } finally {
+      await clear()
+    }
+  })
+
+  it('threads the usage scope: region B’s Codex usage is excluded from region A', async () => {
+    await seed()
+    try {
+      const e = await fetchTierExposure(
+        t.db,
+        clampedFinance(sql`region_id = ${regionA}::uuid`),
+        WINDOW,
+        codexSourceOf(clampedUsage(sql`u.region_id = ${regionA}::uuid`)),
+      )
+      expect(band(e, 'openai', 'frontier').spendUsd).toBeCloseTo(30, 6)
+    } finally {
+      await clear()
+    }
+  })
+
+  it('is wired into the company and Business Unit entry points, each under its own scope', async () => {
+    await seed()
+    try {
+      const across = await fetchAcrossTierExposure(t.db, WINDOW)
+      expect(band(across, 'openai', 'frontier').spendUsd).toBeCloseTo(130, 6)
+      const unit = await fetchCostCentreTierExposure(t.db, unitA, WINDOW)
+      expect(band(unit, 'openai', 'frontier').spendUsd).toBeCloseTo(30, 6)
+    } finally {
+      await clear()
+    }
+  })
+
+  it('has no OpenAI arm when no Codex usage is attributed in the window, or when the caller passes no Codex source', async () => {
+    const none = await fetchTierExposure(t.db, wholeCompanyFinance, WINDOW, codexSourceOf(clampedUsage(sql`TRUE`)))
+    expect(none.providers.map((p) => p.provider)).not.toContain('openai')
+    await seed()
+    try {
+      const noSource = await fetchTierExposure(t.db, wholeCompanyFinance, WINDOW)
+      expect(noSource.providers.map((p) => p.provider)).not.toContain('openai')
+    } finally {
+      await clear()
     }
   })
 })

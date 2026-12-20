@@ -31,6 +31,7 @@ export const FALLBACK: Record<string, string> = {
   '--lane-copilot-agent': '#aa1282',
   '--lane-copilot-license': '#2e5fb7',
   '--lane-copilot-usage': '#1699bb',
+  '--lane-openai': '#526d35',
   '--lane-copilot-unclassified': '#5a4d45',
   '--lane-other': '#bdbdbd',
   '--font-sans': "'Manrope', Arial, system-ui, sans-serif",

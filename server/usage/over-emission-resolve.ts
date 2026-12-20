@@ -1,6 +1,11 @@
 import { createError } from 'h3'
 import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
+import { shiftUtcDay } from '../../shared/reports/clock'
+import { CODEX_TOOL } from '../../shared/usage/openai-surface'
+import { sessionTagXactLock } from '../db/advisory-lock'
+import { codexUncertainIntervalStartsBy } from './corroborated-otel'
+import { lockOpenAiUsageDays, refreshOpenAiRemainders } from './openai-reconciliation'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -28,11 +33,18 @@ export async function resolveFlag(
   if (decision.action === 'quarantine') {
     const conversationId = decision.conversationId
     if (!conversationId) throw createError({ statusCode: 400, statusMessage: 'Name the session that is wrong.' })
+    const priorDay = shiftUtcDay(flag.day, -1)
+    const isCodex = flag.tool === CODEX_TOOL
+    // why(invariant): a late observation can span the previous UTC day, so lock both before reading its coverage.
+    if (isCodex) {
+      await tx.execute(sessionTagXactLock(conversationId, flag.teammateId))
+      await lockOpenAiUsageDays(tx, [priorDay, flag.day])
+    }
     // why(security): a quarantine drops the whole conversation, so every record of it must sit in the flag's (UTC day, tool) cell, else it is refused
     const convRows = await tx.execute<{
       instance_id: string; region_id: string; org_unit_id: string
       ts_start: string; ts_end: string; cost_usd: string; tokens: string
-      outside_cell: string
+      outside_cell: string; affects_prior_day: boolean | null
     }>(sql`
       SELECT MAX(ar.instance_id::text) AS instance_id, MAX(ar.region_id::text) AS region_id,
              MAX(ar.org_unit_id::text) AS org_unit_id,
@@ -41,7 +53,9 @@ export async function resolveFlag(
              COUNT(*) FILTER (
                WHERE (ar.ts_event AT TIME ZONE 'UTC')::date <> ${flag.day}::date
                   OR ar.tool <> ${flag.tool}
-             )::text AS outside_cell
+             )::text AS outside_cell,
+             BOOL_OR(ar.billing_lane <> 'self-billed'
+                     AND ${codexUncertainIntervalStartsBy(sql`${priorDay}::date`)}) AS affects_prior_day
       FROM attribution_record ar
       WHERE ar.teammate_id = ${flag.teammateId}::uuid
         AND COALESCE(ar.claude_session_id, ar.instance_id::text) = ${conversationId}
@@ -78,6 +92,10 @@ export async function resolveFlag(
         instance_ts_start = EXCLUDED.instance_ts_start,
         cost_usd = EXCLUDED.cost_usd, tokens = EXCLUDED.tokens
     `)
+    if (isCodex) {
+      const days = conv.affects_prior_day ? [priorDay, flag.day] : [flag.day]
+      await refreshOpenAiRemainders(tx, days, flag.teammateId)
+    }
     await tx.execute(sql`
       INSERT INTO usage_rollup_refresh (teammate_id, requested_at)
       VALUES (${flag.teammateId}::uuid, statement_timestamp())

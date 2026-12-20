@@ -9,7 +9,7 @@ import { isMonthAlignedWindow, momPaceWindow, type UsageWindow } from '../params
 import { monthKeyUtc, monthRangeUtc, type MonthRangeUtc } from '../../utils/period'
 import { reportMonthFloor } from '../month-floor'
 import { scopeSql, type FinanceScope, type UsageScope, rollupFrom } from './scope'
-import { m365UnpricedCreditsSql, m365UnpricedMonthSql, withM365Incomplete } from '../../usage/m365-lane'
+import { m365CreditsSql, m365UnpricedCreditsSql, m365UnpricedMonthSql, withM365Incomplete } from '../../usage/m365-lane'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -61,6 +61,8 @@ export async function fetchKpiCore(
 ): Promise<ReportKpiCore> {
   const startDate = window.startIso.slice(0, 10)
   const endDate = window.endIso.slice(0, 10)
+  const credits = m365CreditsSql(sql`tool`, sql`credits`)
+  const unpricedMonth = m365UnpricedMonthSql(sql`day`, credits)
 
   // why(provider): the bill lane accrues intra-month at month grain, so the chargeback MoM is withheld until the viewed month closes.
   const now = opts.now ?? new Date()
@@ -77,10 +79,10 @@ export async function fetchKpiCore(
                SUM(cost_usd)  AS cost,
                SUM(tokens)    AS tokens,
                MAX(day)       AS as_of,
-               SUM(credits)   AS m365_credits,
-               SUM(${m365UnpricedCreditsSql(sql`day`, sql`credits`)}) AS m365_unpriced_credits,
-               array_agg(DISTINCT ${m365UnpricedMonthSql(sql`day`, sql`credits`)})
-                 FILTER (WHERE ${m365UnpricedMonthSql(sql`day`, sql`credits`)} IS NOT NULL) AS m365_unpriced_months
+               SUM(${credits}) AS m365_credits,
+               SUM(${m365UnpricedCreditsSql(sql`day`, credits)}) AS m365_unpriced_credits,
+               array_agg(DISTINCT ${unpricedMonth})
+                 FILTER (WHERE ${unpricedMonth} IS NOT NULL) AS m365_unpriced_months
         FROM ${rollupFrom(scope.usage, null)}
         WHERE ${scopeSql(scope.usage)}
           AND day >= ${startDate}::date

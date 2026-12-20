@@ -29,6 +29,7 @@ interface ProjectRow extends Record<string, unknown> {
   repo_count: number
   is_authorised: boolean
   end_date: string | null
+  activity_preset_id?: string | null
   ended: boolean
   deletable: boolean
   has_spend: boolean
@@ -239,6 +240,7 @@ function openEdit(row: ProjectRow) {
     type: row.type,
     cost_owning_unit_id: row.cost_owning_unit_id,
     is_authorised: row.is_authorised,
+    activity_preset_id: row.activity_preset_id ?? null,
   }
 }
 async function onEdited() {

@@ -96,7 +96,7 @@ interface ProviderEntry { spendUsd: number; activeUsers: number }
 interface AcrossResp {
   meta: { scope: string; month: string; range?: { from: string; to: string } }
   kpis: { genuineUsd: number; activeUsers: number; momDeltaPct: number | null }
-  providerSplit: { claudeCode: ProviderEntry; copilotCli: ProviderEntry; copilotAgent: ProviderEntry; other: ProviderEntry }
+  providerSplit: { codex?: ProviderEntry; claudeCode: ProviderEntry; copilotCli: ProviderEntry; copilotAgent: ProviderEntry; other: ProviderEntry }
   forecast: unknown | null
 }
 interface TrendResp {
@@ -182,4 +182,26 @@ describe('custom from/to range — range aggregates, month-anchored figures null
     expect(r.meta.range).toBeUndefined()
     expect(r.kpis.momDeltaPct).toBeCloseTo((65 - 15) / 15, 6)
   })
+})
+
+it('counts local Codex estimates once in their own §A lane, including an active teammate with missing rates', async () => {
+  for (const [teammate, cost] of [[alice, 12], [dave, 0]] as const) {
+    const [enrolled] = await t.client<{ id: string }[]>`
+      INSERT INTO instance_attestation (instance_id, principal_oid, teammate_id, tool, region_id, org_unit_id, attestation_state)
+      VALUES (gen_random_uuid(), 'codex-p', ${teammate}::uuid, 'codex', ${regionA}::uuid, ${unitA}::uuid, 'unassigned')
+      RETURNING instance_id::text AS id`
+    await t.client`
+      INSERT INTO attribution_record
+        (instance_id, teammate_id, region_id, org_unit_id, tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+      VALUES (${enrolled!.id}::uuid, ${teammate}::uuid, ${regionA}::uuid, ${unitA}::uuid, 'codex', 'gpt-5', 'input', 1000,
+              ${cost}, 'tier-1', 'telemetry-only', '2026-06-02T00:00:00Z', ${'codex-' + teammate})`
+  }
+  await buildUsageRollup(t.db)
+  const r = (await acrossHandler(evAll(gfo(), 'month=2026-06'))) as unknown as AcrossResp
+  expect(r.kpis.genuineUsd).toBe(27)
+  expect(r.providerSplit.codex).toEqual({ spendUsd: 12, activeUsers: 2 })
+  expect(r.providerSplit.other).toEqual({ spendUsd: 0, activeUsers: 0 })
+  const trend = (await trendHandler(evAll(gfo(), 'month=2026-06'))) as unknown as TrendResp
+  expect(trend.series).toContainEqual({ day: '2026-06-02', key: 'codex', value: 12 })
+  expect(trend.series.reduce((sum, p) => sum + p.value, 0)).toBe(27)
 })

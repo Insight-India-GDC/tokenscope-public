@@ -34,6 +34,7 @@ interface Row extends Record<string, unknown> {
   client_facing_name: string | null
   cost_owning_unit_id: string
   is_authorised: boolean
+  activity_preset_id: string | null
   deletable: boolean
   has_spend: boolean
   member_count: string
@@ -79,13 +80,14 @@ export default defineEventHandler(async (event) => {
              p.client_facing_name,
              p.cost_owning_unit_id::text AS cost_owning_unit_id,
              p.is_authorised,
+             p.activity_preset_id::text AS activity_preset_id,
              rg.display_name AS region_name,
              p.wbs_code,
              ou.display_name AS cou_display_name,
              p.is_onboarded,
              p.end_date::text AS end_date,
              ${endedProjectExpr('p')} AS ended,
-             COALESCE((SELECT COUNT(*) FROM repo_project_map WHERE project_id = p.id), 0)::text AS repo_count,
+             COALESCE((SELECT COUNT(*) FROM repo_project_map WHERE project_id = p.id AND effective_to IS NULL), 0)::text AS repo_count,
              (NOT EXISTS (SELECT 1 FROM attribution_record WHERE project_id = p.id)
               AND NOT EXISTS (SELECT 1 FROM repo_project_map WHERE project_id = p.id)) AS deletable,
              EXISTS (SELECT 1 FROM attribution_record WHERE project_id = p.id) AS has_spend,

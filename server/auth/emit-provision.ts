@@ -60,13 +60,12 @@ export async function loadProvisioningTeammate(
   }
 }
 
-export type EmitTool = 'claude-code' | 'copilot-cli'
-
-export const EMIT_TOOLS = ['claude-code', 'copilot-cli'] as const satisfies readonly EmitTool[]
+export const EMIT_TOOLS = ['claude-code', 'copilot-cli', 'codex'] as const
+export type EmitTool = (typeof EMIT_TOOLS)[number]
 
 export function requireEmitTool(stored: string | null | undefined): EmitTool {
-  const tool = stored ?? 'claude-code'
-  if ((EMIT_TOOLS as readonly string[]).includes(tool)) return tool as EmitTool
+  const tool = EMIT_TOOLS.find((tool) => tool === (stored ?? 'claude-code'))
+  if (tool) return tool
   throw createError({
     statusCode: 409,
     statusMessage: `This device is bound to an unrecognised tool, so no emit configuration can be built for it; re-run provision_emit to mint a fresh device.`,
@@ -255,12 +254,22 @@ export interface CopilotBundle {
   instance_id: string
 }
 
+export interface CodexBundle {
+  TOKENSCOPE_LOGS_ENDPOINT: string
+  TOKENSCOPE_LOGS_PROTOCOL: 'http/protobuf'
+  OTEL_RESOURCE_ATTRIBUTES: string
+}
+
 export function buildOtelBundle(
   event: H3Event,
   instanceId: string,
   projectCodeHash: string | null,
   tool: EmitTool = 'claude-code',
-): { bearerEndpoint: string; oauthTokenEndpoint: string; bundle: OtelBundle | CopilotBundle } {
+): {
+  bearerEndpoint: string
+  oauthTokenEndpoint: string
+  bundle: OtelBundle | CopilotBundle | CodexBundle
+} {
   // why(security): asserted again so a future caller cannot bake an untrusted origin into a durable credential.
   assertTrustedPublicOrigin(event)
   const origin = getPublicRequestURL(event).origin
@@ -271,13 +280,26 @@ export function buildOtelBundle(
     (process.env.NUXT_AZURE_MONITOR_ENDPOINT
       ? `${process.env.NUXT_AZURE_MONITOR_ENDPOINT}/v1/logs`
       : `${origin}/azmon-stub/v1/logs`)
+  const resourceAttrs = projectCodeHash
+    ? `tokenscope.instance_id=${instanceId},project.code_hash=${projectCodeHash},tool=${tool}`
+    : `tokenscope.instance_id=${instanceId},tool=${tool}`
+
+  if (tool === 'codex') {
+    // why(security): this endpoint belongs to the local emitter, which forwards only normalized usage fields.
+    return {
+      bearerEndpoint,
+      oauthTokenEndpoint,
+      bundle: {
+        TOKENSCOPE_LOGS_ENDPOINT: logsEndpoint,
+        TOKENSCOPE_LOGS_PROTOCOL: 'http/protobuf',
+        OTEL_RESOURCE_ATTRIBUTES: resourceAttrs,
+      } satisfies CodexBundle,
+    }
+  }
 
   if (tool === 'copilot-cli') {
     // why(provider): the server cannot know the client home; send a home-agnostic path and let the redeem helper resolve it.
     const otelFilePath = '~/.tokenscope/copilot-otel.jsonl'
-    const resourceAttrs = projectCodeHash
-      ? `tokenscope.instance_id=${instanceId},project.code_hash=${projectCodeHash},tool=copilot-cli`
-      : `tokenscope.instance_id=${instanceId},tool=copilot-cli`
     return {
       bearerEndpoint,
       oauthTokenEndpoint,
@@ -293,9 +315,6 @@ export function buildOtelBundle(
     }
   }
 
-  const resourceAttrs = projectCodeHash
-    ? `tokenscope.instance_id=${instanceId},project.code_hash=${projectCodeHash},tool=claude-code`
-    : `tokenscope.instance_id=${instanceId},tool=claude-code`
   return {
     bearerEndpoint,
     oauthTokenEndpoint,

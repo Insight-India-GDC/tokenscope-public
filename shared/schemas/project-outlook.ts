@@ -29,6 +29,8 @@ export interface OutlookBudgetChange {
   via: 'request' | 'direct'
   asked_by: string | null
   approved_by: string | null
+  // why(invariant): on a frame of several months, the UTC month (YYYY-MM) the change takes effect in, which can follow the day it happened; budget_after_usd is then that month's budget a month.
+  month?: string
 }
 
 export interface OutlookChart {
@@ -39,6 +41,8 @@ export interface OutlookChart {
   forecast: { from: { x: number; usd: number }; to: { x: number; usd: number } } | null
   budget_usd: number | null
   budget_start_usd?: number
+  // why(invariant): only on a frame of several months whose budget history rebuilds the frame budget: the running total of each month's amount, a point at each month's start (x in frame days), ending at budget_usd.
+  budget_running?: { x: number; usd: number }[]
   budget_changes?: OutlookBudgetChange[]
   labels: { start: string; today: string; end: string }
   aria_label: string

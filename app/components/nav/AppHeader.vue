@@ -133,6 +133,12 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
     { to: '/projects', label: 'My projects' },
     { to: '/usage', label: 'My usage' },
   ],
+  finops: [
+    { to: '/', label: 'Home' },
+    { to: '/projects', label: 'My projects' },
+    { to: '/usage', label: 'My usage' },
+    { to: '/finops', label: 'FinOps' },
+  ],
   admin: [
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
@@ -143,6 +149,7 @@ const NAV_BY_ROLE: Record<string, Array<{ to: string; label: string; disabled?: 
     { to: '/', label: 'Home' },
     { to: '/projects', label: 'My projects' },
     { to: '/usage', label: 'My usage' },
+    { to: '/finops', label: 'FinOps' },
     { to: '/admin', label: 'Admin' },
   ],
 }

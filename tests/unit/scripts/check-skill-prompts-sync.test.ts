@@ -12,6 +12,7 @@ const TREE = [
   'docs/skills/tokenscope',
   'server/utils/skill-prompts.gen.ts',
   'plugin/commands/setup.md',
+  'plugin/commands/reclassify.md',
   'copilot-plugin/skills/tokenscope-setup/SKILL.md',
   'copilot-plugin/skills/tag/SKILL.md',
   'copilot-plugin/skills/project/SKILL.md',

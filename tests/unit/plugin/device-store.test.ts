@@ -31,7 +31,7 @@ describe.skipIf(POSIX_ONLY)('paths are per tool and never collide', () => {
     expect(accessCachePath('copilot-cli', dir)).toBe(join(dir, 'oauth-access.copilot-cli.json'))
   })
 
-  it('gives the two lanes disjoint files, which is the whole point', () => {
+  it('gives each tool disjoint files', () => {
     const paths = TOOLS.flatMap((t) => [deviceStorePath(t, dir), accessCachePath(t, dir)])
     expect(new Set(paths).size).toBe(paths.length)
     expect(paths).not.toContain(legacyStorePath(dir))
@@ -55,6 +55,11 @@ describe.skipIf(POSIX_ONLY)('resolveStorePath — own file first, legacy only as
   it('falls back to the legacy file so an un-migrated device keeps working', () => {
     writeFileSync(legacyStorePath(dir), '{}')
     expect(resolveStorePath('copilot-cli', dir)).toBe(legacyStorePath(dir))
+  })
+
+  it('never takes a legacy credential for Codex', () => {
+    writeFileSync(legacyStorePath(dir), '{}')
+    expect(resolveStorePath('codex', dir)).toBe(deviceStorePath('codex', dir))
   })
 
   it('names this lane own path when nothing is on disk, so errors point at the right file', () => {

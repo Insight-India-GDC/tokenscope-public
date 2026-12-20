@@ -100,8 +100,14 @@ const percentileNote = computed(() => {
 
 const copilotUnavailable = computed(() => copilot.value.partialMonthUnavailable === true)
 
+// why(provider): the note is the capability's own words for a source no chargeable organisation is connected for; it is the more basic fact, so it comes before "pending validation". It describes the connection today, so a period that holds a chargeable Copilot bill does not carry it: that period's chargeable is not Anthropic only.
+const copilotBilledInPeriod = computed(() => (copilot.value.chargeableUsd ?? 0) > 0)
+const noChargeableOrg = computed(() => (copilotBilledInPeriod.value ? null : (copilot.value.noChargeableOrg ?? null)))
+
 const chargeableSub = computed(() =>
-  copilot.value.pending
+  noChargeableOrg.value
+    ? `reaches a ${BU_LABEL_LOWER} · Anthropic only, no chargeable organisation connected`
+    : copilot.value.pending
     ? `reaches a ${BU_LABEL_LOWER} · Anthropic only, Copilot pending`
     : copilotUnavailable.value
       ? `reaches a ${BU_LABEL_LOWER} · Anthropic only for a partial-month range`
@@ -125,7 +131,14 @@ const chargeableSub = computed(() =>
       </div>
 
       <p
-        v-if="isChargeback && copilot.pending"
+        v-if="isChargeback && noChargeableOrg"
+        class="mt-1.5 text-[11px] text-carbon-3 italic"
+        data-testid="scope-chargeback-no-chargeable-org-note"
+      >
+        {{ noChargeableOrg }} Chargeable is Anthropic only.
+      </p>
+      <p
+        v-else-if="isChargeback && copilot.pending"
         class="mt-1.5 text-[11px] text-carbon-3 italic"
         data-testid="scope-chargeback-pending-note"
       >
@@ -173,7 +186,7 @@ const chargeableSub = computed(() =>
         :emphasis="isChargeback"
         data-testid="scope-kpi-chargeable"
       >
-        <template v-if="copilot.pending" #footer>
+        <template v-if="copilot.pending && !noChargeableOrg" #footer>
           <UiBadge
             kind="rag-amber"
             dot="amber"

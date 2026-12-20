@@ -329,20 +329,43 @@ describe('MCP route: legacy and modern clients see one surface', () => {
         }
       })
 
-      it('lists the same tools as the 1.32 fixture: names, descriptions, argument sets, required', () => {
-        const all = surfaces.get(era.label)!.tools.tools.map(toolShape)
-        const NEWER = ['request_project', 'list_untagged', 'accept_suggestions', 'request_budget']
+      it('preserves the 1.32 tool signatures and advertises the Codex provisioning option', () => {
+        const tools = surfaces.get(era.label)!.tools.tools
+        const all = tools.map(toolShape)
+        const NEWER = ['request_project', 'list_untagged', 'accept_suggestions', 'request_budget', 'set_work', 'create_project', 'bind_repo', 'unbind_repo', 'list_recent_sessions', 'reclassify_sessions', 'explain_spend']
         for (const n of NEWER) expect(all.map((x) => x.name)).toContain(n)
         const got = all.filter((x) => !NEWER.includes(x.name))
         const want = FIXTURE.tools.map(toolShape)
         expect(got.map((x) => x.name).sort()).toEqual(want.map((x) => x.name).sort())
-        for (const w of want) expect(got.find((x) => x.name === w.name)).toEqual(w)
+        for (const w of want) {
+          const expected =
+            w.name === 'provision_emit'
+              ? {
+                  ...w,
+                  propertyDescriptions: {
+                    ...w.propertyDescriptions,
+                    tool: expect.stringContaining("'codex'"),
+                  },
+                }
+              : w.name === 'list_activity_types'
+                ? {
+                    ...w,
+                    description: expect.stringContaining(w.description.replace(/ Names and labels.*$/, '')),
+                    properties: ['project_id', 'session_id'],
+                    propertyDescriptions: { project_id: expect.any(String), session_id: expect.any(String) },
+                  }
+                : w
+          expect(got.find((x) => x.name === w.name)).toEqual(expected)
+        }
+        expect(tools.find((x) => x.name === 'provision_emit')?.inputSchema).toMatchObject({
+          properties: { tool: { default: 'claude-code', enum: ['claude-code', 'copilot-cli', 'codex'] } },
+        })
       })
 
       it('lists the same prompts as the 1.32 fixture: names, descriptions, arguments', () => {
         const every = surfaces.get(era.label)!.prompts.prompts
         expect(every.map((p) => p.name)).toContain('how-we-attribute')
-        const got = every.filter((p) => p.name !== 'how-we-attribute')
+        const got = every.filter((p) => p.name !== 'how-we-attribute' && p.name !== 'reclassify')
         expect(got.map((p) => p.name).sort()).toEqual(FIXTURE.prompts.map((p) => p.name).sort())
         for (const w of FIXTURE.prompts) {
           const g = got.find((p) => p.name === w.name)!
@@ -362,13 +385,16 @@ describe('MCP route: legacy and modern clients see one surface', () => {
     })
   }
 
-  it('the project and usage prompt texts are byte-identical to the 1.32 fixture on both eras (the setup and tag texts changed on purpose)', () => {
+  it('the usage prompt text is byte-identical to the 1.32 fixture on both eras (the setup, tag and project texts changed on purpose)', () => {
     for (const era of ERAS) {
       const gets = surfaces.get(era.label)!.gets
-      for (const name of ['project', 'usage']) {
-        const bare = gets.find((g) => g.name === name && Object.keys(g.arguments).length === 0)!
-        expect(bare.result.messages).toEqual(FIXTURE.texts[name])
-      }
+      const bare = (name: string) => gets.find((g) => g.name === name && Object.keys(g.arguments).length === 0)!
+      expect(bare('usage').result.messages).toEqual(FIXTURE.texts.usage)
+      // why(invariant): auto-classification (issue 1119) adds "bind for everyone" to the project prompt; the file path stays its other choice.
+      const project = bare('project').result.messages[0]!.content.text
+      expect(project).toContain('Bind for everyone')
+      expect(project).toContain('bind_repo')
+      expect(project).toContain('### Step 4: Write `.tokenscope`')
     }
   })
 
@@ -404,8 +430,8 @@ describe('MCP route: legacy and modern clients see one surface', () => {
 
   it('a modern client that declares form elicitation can still read every list', async () => {
     const c = await connected(tagToken, { era: 'modern', clientCapabilities: { elicitation: { form: {} } } })
-    expect((await c.listTools()).tools).toHaveLength(FIXTURE.tools.length + 4)
-    expect((await c.listPrompts()).prompts).toHaveLength(FIXTURE.prompts.length + 1)
+    expect((await c.listTools()).tools).toHaveLength(FIXTURE.tools.length + 11)
+    expect((await c.listPrompts()).prompts).toHaveLength(FIXTURE.prompts.length + 2)
   })
 
   it('a read-only token is refused by tag_session on both eras, naming the missing scope', async () => {

@@ -360,4 +360,25 @@ describe('copilot-bill-repull route', () => {
       SELECT count(*)::text AS n FROM audit_event WHERE event_type = 'copilot-bill-repull-completed' AND subject_id = ${entId}::uuid`
     expect(Number(n)).toBe(1)
   })
+
+  it('a failed re-pull names the failure class in its 502 and its audit event, never the error text', async () => {
+    const [ent] = await t.db
+      .insert(schema.providerEnterprise)
+      .values({ provider: 'github', externalId: `appnokey-${randomUUID().slice(0, 8)}`, displayName: 'App no key', reconciliationMode: 'reconciled', githubAppId: '12345' })
+      .returning({ id: schema.providerEnterprise.id })
+    const err = (await billRepullPost(
+      ev({ method: 'POST', session: finops(), params: { id: ent!.id }, body: { month: '2026-06', reason: 'test re-pull, App key missing' } }),
+    ).then(
+      () => null,
+      (e: unknown) => e,
+    )) as { statusCode: number; data: { detail: string } } | null
+    expect(err).toMatchObject({ statusCode: 502 })
+    expect(err!.data.detail).toContain('(credential MissingGithubAppKeyError)')
+    expect(err!.data.detail).not.toContain('private key')
+
+    const [audit] = await t.client<{ reasons: string | null }[]>`
+      SELECT payload->>'failureReasons' AS reasons FROM audit_event
+       WHERE event_type = 'copilot-bill-repull-failed' AND subject_id = ${ent!.id}::uuid`
+    expect(audit?.reasons).toBe('credential MissingGithubAppKeyError')
+  })
 })

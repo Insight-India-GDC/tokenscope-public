@@ -17,7 +17,6 @@ const SANCTIONED = [
   'completeProjectSpend',
   'completeOneProjectSpend',
   'completeProjectSpendByMember',
-  'completeProjectSpendByActivity',
   'completeProjectAxisSpend',
   'completeProjectAxisPopulation',
   'completeCostCentreProjectResiduals',
@@ -105,8 +104,8 @@ const PRODUCERS: {
     attributionRecord: 0,
     attributionAggregate: 0,
     completeUsage: 0,
-    usageRollup: 7,
-    why: 'the other five driver axes, each a scope-grain ranking (the teammate axis as three reads: page, page-row breakdown, export)',
+    usageRollup: 6,
+    why: 'the other four driver axes, each a scope-grain ranking (the teammate axis as three reads: page, page-row breakdown, export); the model axis reads through the spend module',
   },
   {
     file: 'server/reporting/engine/budget-axis.ts',

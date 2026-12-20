@@ -1,0 +1,21 @@
+   curl -fsSL https://unpkg.com/@modelcontextprotocol/server@2.4.0/dist/src-DdvbAHrR.mjs | sed -n '5734,5835p'; curl -fsSL https://unpkg.com/@modelcontextprotocol/server@2.4.0/dist/mcp-oHn3ureC.mjs | grep -n -C 3 'inputRequiredRoundsExceededMessage' | head -40
+
+1. **HIGH — An unticked group can still move.** `server/mcp/reclassify.ts:403-424` — Approve A while B changes, then A changes and is re-asked. If A reverts to its previously approved digest before an unticked Accept, `asked` excludes A, but the old `ok` still matches. With nothing pending, A moves despite the empty answer.
+
+2. **HIGH — “Decline to move none” can move an earlier group.** `server/mcp/reclassify.ts:405-406,437` — Approve A while B changes; the next form asks about B. Declining it leaves A in `ok`, so A moves, contrary to the new message.
+
+3. **MEDIUM — A missing required field becomes a decline.** `server/mcp/reclassify.ts:180,408-421` — For two groups, `{g0: true}` passes the record schema and records g1 as declined, even if a buggy client omitted a ticked g1. Validate the asked fields before treating omissions as “no.”
+
+4. **MEDIUM — Declines can disappear without an audit event.** `server/mcp/reclassify.ts:424-455` — If A is declined while another group’s changed digest requires another round, A’s decline exists only in request state. Abandoning that round leaves no audit record.
+
+5. **MEDIUM — Unsupported checkbox encodings cannot recover.** `server/mcp/reclassify.ts:180,409-419` — A client consistently sending `1` or `"on"` for a tick gets the same form repeatedly, then reaches its retry limit. The Dev values remain unknown; verify actual client encodings before accepting them, and provide a bounded fallback.
+
+6. **MEDIUM — The tests miss these multi-round failures.** `tests/integration/mcp/mcp-reclassify.test.ts:179-225` — They reuse the original request state rather than completing a retry, and do not cover missing fields, changed digests with declines, or audit persistence across rounds.
+
+
+
+
+Changes    +0 -0
+AI Credits 23.68 (4m 29s)
+Tokens     ↑ 1.6m (1.5m cached, 101.7k written) • ↓ 6.7k (3.2k reasoning)
+Resume     copilot --resume=ec7914f8-e9ec-4f6c-9b68-ec4f1d163790 --allow-all-tools

@@ -69,6 +69,21 @@ function cellNotCoveredSql(teammateId: string, project: SQL): SQL {
   return sql`NOT (usage_person_assigned_days(${teammateId}::uuid, ${project}, c.tool) @> c.day::date)`
 }
 
+export async function coveredDaysFor(
+  exec: Tx,
+  teammateId: string,
+  projectId: string,
+  tool: string,
+  days: readonly string[],
+): Promise<ReadonlySet<string>> {
+  if (days.length === 0) return new Set()
+  const cells = days.map((day) => ({ tool, day }))
+  const rows = await exec.execute<{ day: string }>(sql`
+    SELECT c.day FROM ${cellsSql(cells)}
+     WHERE usage_placing() AND NOT (${cellNotCoveredSql(teammateId, sql`${projectId}::uuid`)})`)
+  return new Set([...rows].map((r) => r.day))
+}
+
 // why(security): membership first and nothing about the project is read: an unknown project id and one the person has no part in meet the identical 403
 export async function assertMayTagTo(
   tx: Tx,

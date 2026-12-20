@@ -3,9 +3,11 @@ import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import type * as schema from '../../drizzle/schema'
 import { recordAuditEvent } from '../db/audit'
+import { activeProjectPredicate } from '../db/project-predicates'
 import { clearCondition } from '../alerts'
-import { budgetEndsWithNothingAfter, renewalTerms, BUDGET_END_WARN_DAYS, type BudgetEndState } from '../../shared/projects/budget-end'
+import { budgetEndsWithNothingAfter, coverEndOf, renewalTerms, renewalUntilDay, BUDGET_END_WARN_DAYS, type BudgetEndState } from '../../shared/projects/budget-end'
 import { shiftUtcDay, type ServerClock } from '../../shared/reports/clock'
+import { lastDayOf } from '../../shared/budgets/period-words'
 import type { BudgetEndAlert, BudgetEndRenewal } from '../../shared/projects/setup'
 
 type Tx = PostgresJsDatabase<typeof schema>
@@ -29,29 +31,32 @@ export const budgetEndKey = (projectId: string, lastBudgetDay: string): string =
 
 const ISO = (col: string) => sql.raw(`to_char(${col} AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"')`)
 
-// why(invariant): a budget's last day is the UTC day before its exclusive end; a baseline or top-up with no end is open-ended and never runs out, and a top-up that runs past the baseline is coverage like any other budget.
+// why(invariant): a budget is in force in full in every UTC calendar month its range touches, so its last day is the last day of the last month its exclusive end touches (a range ending exactly at a month start: the month before), the same day coverEndOf gives; a baseline or top-up with no end is open-ended and never runs out, and a top-up that runs past the baseline is coverage like any other budget.
+// why(invariant): an answer stored under an earlier day of the same final month (the day before the exclusive end) answers this same end, so it still stands.
 const SELECT_ROWS = (clock: ServerClock) => sql`
   SELECT p.id::text AS id, p.code, p.display_name, p.type, p.region_id::text AS region_id,
-         (p.end_date IS NOT NULL AND p.end_date <= ${clock.now}::timestamptz) AS ended,
+         (NOT ${activeProjectPredicate('p', clock.now)}) AS ended,
          CASE WHEN p.end_date IS NULL THEN NULL
               ELSE ((p.end_date - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text END AS project_last_day,
          CASE WHEN p.end_date IS NULL THEN NULL ELSE ${ISO('p.end_date')} END AS project_end_ts,
          COALESCE(b.open_ended, false) AS open_ended,
          b.last_day::text AS last_budget_day,
          CASE WHEN b.last_upper IS NULL THEN NULL ELSE ${ISO('b.last_upper')} END AS last_budget_ts,
-         a.budget_end_day::text AS ack_day
+         CASE WHEN EXISTS (SELECT 1 FROM project_budget_end_ack a
+                            WHERE a.project_id = p.id
+                              AND a.budget_end_day BETWEEN date_trunc('month', b.last_day)::date AND b.last_day)
+              THEN b.last_day::text END AS ack_day
     FROM project p
     LEFT JOIN LATERAL (
       SELECT bool_or(upper_inf(al.effective)) AS open_ended,
              max(CASE WHEN upper_inf(al.effective) THEN NULL ELSE upper(al.effective) END) AS last_upper,
              max(CASE WHEN upper_inf(al.effective) THEN NULL
-                      ELSE ((upper(al.effective) - interval '1 microsecond') AT TIME ZONE 'UTC')::date END) AS last_day
+                      ELSE (date_trunc('month', (upper(al.effective) - interval '1 microsecond') AT TIME ZONE 'UTC') + interval '1 month' - interval '1 day')::date END) AS last_day
         FROM allocation al
        WHERE al.scope_type = 'project' AND al.scope_id = p.id
          AND al.teammate_id IS NULL AND al.allocation_kind IN ('baseline', 'top-up')
       HAVING bool_or(al.allocation_kind = 'baseline')
-    ) b ON true
-    LEFT JOIN project_budget_end_ack a ON a.project_id = p.id AND a.budget_end_day = b.last_day`
+    ) b ON true`
 
 export function stateOfRow(r: BudgetEndRow, today: string): BudgetEndState | null {
   return budgetEndsWithNothingAfter({
@@ -76,32 +81,52 @@ export async function loadBudgetEndCandidates(tx: Tx, clock: ServerClock): Promi
     ${SELECT_ROWS(clock)}
     WHERE b.last_day IS NOT NULL AND NOT COALESCE(b.open_ended, false)
       AND b.last_day <= ${horizon}::date
-      AND p.end_date IS NOT NULL
-      AND NOT (p.end_date IS NOT NULL AND p.end_date <= ${clock.now}::timestamptz)`)
+      AND ${activeProjectPredicate('p', clock.now)}`)
   return [...rows]
 }
 
 export const RECENT_MONTHS = 3
 
-// why(invariant): renewing means the current budget again, so the amount is the last baseline budget's own monthly amount; the project's recent spend is context beside it, never the amount.
+// why(invariant): with an end date the renewal runs to that end exactly as stored and counts the project's last day in full; with none it runs for as long again as the last budget (until it covers today), from and to a UTC month start or day.
+function renewalUntil(
+  row: Pick<BudgetEndRow, 'project_end_ts'>,
+  fromTs: string,
+  state: BudgetEndState,
+  last: { fromDay: string; untilDay: string },
+  today: string,
+): { untilDay: string; until: string } | null {
+  if (state.projectLastDay !== null) {
+    return row.project_end_ts ? { untilDay: shiftUtcDay(state.projectLastDay, 1), until: row.project_end_ts } : null
+  }
+  const untilDay = renewalUntilDay(last, fromTs.slice(0, 10), today)
+  return untilDay ? { untilDay, until: `${untilDay}${fromTs.slice(10)}` } : null
+}
+
+// why(invariant): renewing means the current budget again, so the amount is the last baseline budget's own monthly amount (one-off top-ups beside it are not carried); the project's recent spend is context beside it, never the amount.
+// why(invariant): the last budget already holds its whole final month, so the renewal starts at the month start its cover ends at; a renewal that would start at or after its own end is not offered.
 export function renewalFrom(
   row: Pick<BudgetEndRow, 'last_budget_ts' | 'project_end_ts'>,
   state: BudgetEndState,
-  last: { totalUsd: number; fromDay: string; untilDay: string },
+  last: { monthlyUsd: number; fromDay: string; untilDay: string },
   recent: BudgetEndRenewal['recent'],
+  today: string,
 ): BudgetEndRenewal | null {
-  if (!row.last_budget_ts || !row.project_end_ts) return null
-  const firstDay = row.last_budget_ts.slice(0, 10)
-  const terms = renewalTerms(last, { fromDay: firstDay, untilDay: shiftUtcDay(state.projectLastDay, 1) })
+  if (!row.last_budget_ts) return null
+  const from = coverEndOf(row.last_budget_ts)
+  const firstDay = from.slice(0, 10)
+  const end = renewalUntil(row, from, state, last, today)
+  const lastDay = end ? lastDayOf(end.until) : null
+  if (!end || !lastDay || !(Date.parse(end.until) > Date.parse(from))) return null
+  const terms = renewalTerms(last.monthlyUsd, { fromDay: firstDay, untilDay: end.untilDay })
   if (!terms) return null
   return {
     monthly_usd: terms.monthlyUsd.toFixed(2),
     total_usd: terms.totalUsd.toFixed(2),
     months: Math.round(terms.months * 100) / 100,
-    from: row.last_budget_ts,
-    until: row.project_end_ts,
+    from,
+    until: end.until,
     first_day: firstDay,
-    last_day: state.projectLastDay,
+    last_day: lastDay,
     recent,
   }
 }
@@ -131,15 +156,12 @@ export async function loadBudgetEndAlert(tx: Tx, projectId: string, clock: Serve
   if (!row) return null
   const state = stateOfRow(row, clock.today)
   if (!state) return null
-  // why(invariant): the last budget is the baseline that ends last; its total counts the top-ups that overlap it, and its months run from its own start (or the project's creation when it has none) to its end.
+  // why(invariant): the last budget is the baseline that ends last; its amount is its own monthly budget, and its months run from its own start (or the project's creation when it has none) to the UTC day of its exact end (at least one day), so a period that starts and ends at noon is as many months as one at midnight and one inside a single day still renews.
   const last = [
-    ...(await tx.execute<{ total: string; from_day: string; last_day: string }>(sql`
-      SELECT (b.budget_usd + COALESCE((
-                SELECT sum(t.budget_usd) FROM allocation t
-                 WHERE t.scope_type = 'project' AND t.scope_id = b.scope_id AND t.teammate_id IS NULL
-                   AND t.allocation_kind = 'top-up' AND t.effective && b.effective), 0))::text AS total,
+    ...(await tx.execute<{ monthly: string; from_day: string; until_day: string }>(sql`
+      SELECT b.budget_usd::text AS monthly,
              (COALESCE(lower(b.effective), p.created_at) AT TIME ZONE 'UTC')::date::text AS from_day,
-             ((upper(b.effective) - interval '1 microsecond') AT TIME ZONE 'UTC')::date::text AS last_day
+             (upper(b.effective) AT TIME ZONE 'UTC')::date::text AS until_day
         FROM allocation b
         JOIN project p ON p.id = b.scope_id
        WHERE b.scope_type = 'project' AND b.scope_id = ${projectId}::uuid
@@ -149,8 +171,8 @@ export async function loadBudgetEndAlert(tx: Tx, projectId: string, clock: Serve
   ][0]
   if (!last) return null
   const recent = await recentAverage(tx, projectId, clock.settledThrough)
-  const renewal = renewalFrom(row, state, { totalUsd: Number(last.total), fromDay: last.from_day, untilDay: shiftUtcDay(last.last_day, 1) }, recent)
-  if (!renewal) return null
+  // why(invariant): the alert stands whenever the worker would raise its Inbox item, renewal or not, so a $0 budget still offers "It is meant to end".
+  const renewal = renewalFrom(row, state, { monthlyUsd: Number(last.monthly), fromDay: last.from_day, untilDay: last.until_day === last.from_day ? shiftUtcDay(last.from_day, 1) : last.until_day }, recent, clock.today)
   return {
     last_budget_day: state.lastBudgetDay,
     project_last_day: state.projectLastDay,

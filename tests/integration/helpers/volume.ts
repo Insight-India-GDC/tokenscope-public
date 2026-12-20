@@ -1,3 +1,4 @@
+import { resolveServerClock, shiftUtcDay } from '../../../shared/reports/clock'
 import { sql } from 'drizzle-orm'
 import { drizzle } from 'drizzle-orm/postgres-js'
 import type { TestDb } from './db'
@@ -60,6 +61,87 @@ export interface VolumeFixture {
   alertManager?: Session
   assignedPerson?: Session
   assigned?: { assignmentId: string; projectId: string; fromDay: string }
+  campaignId?: string
+}
+
+// why(invariant): one snapshot row per active person and one per project they spent on in the last usage day, and 90 finished days of history, written in bulk as the worker would, so the FinOps reads are measured at the estate's full size.
+export async function seedFinopsSnapshot(t: VolumeTarget): Promise<{ cleanup: () => Promise<void> }> {
+  const day = resolveServerClock(new Date()).settledThrough
+  await t.client`
+    INSERT INTO finops_lever_day
+      (day, teammate_id, project_id, spend_usd, r1_low_usd, r1_high_usd, r2_low_usd, r2_high_usd, r9_low_usd, r9_high_usd,
+       combined_low_usd, combined_high_usd, practice_levers, prompt_tokens, cache_read_tokens, classified_usd, frontier_usd,
+       active_days, day_spends_usd, anomaly_usd)
+    SELECT ${day}::date, t.id, NULL, 100 + (n % 400), n % 40, 2 * (n % 40), n % 15, 2 * (n % 15), n % 9, 2 * (n % 9),
+           n % 45, 2 * (n % 45), ARRAY['R1', 'R2'], 1000000 + n, 400000 + n, 90 + (n % 300), 60 + (n % 200),
+           1 + (n % 20), ARRAY[10, 12, 40]::numeric[], CASE WHEN n % 50 = 0 THEN 40 ELSE 0 END
+      FROM (SELECT id, row_number() OVER (ORDER BY id) AS n FROM teammate WHERE is_active AND NOT provisional) t`
+  await t.client`
+    INSERT INTO finops_lever_day (day, teammate_id, project_id, spend_usd, r1_low_usd, r1_high_usd, combined_low_usd, combined_high_usd)
+    SELECT ${day}::date, u.teammate_id, u.project_id, sum(u.cost_usd), 1, 2, 1, 2
+      FROM usage_rollup_daily u
+      JOIN finops_lever_day f ON f.day = ${day}::date AND f.teammate_id = u.teammate_id AND f.project_id IS NULL
+     WHERE u.project_id IS NOT NULL
+       AND u.day = (SELECT max(day) FROM usage_rollup_daily)
+     GROUP BY u.teammate_id, u.project_id`
+  await t.client`
+    INSERT INTO finops_lever_run (day, people, history)
+    SELECT d::date, 14000,
+           jsonb_build_object('total', 500000, 'regions', (SELECT jsonb_object_agg(r.id::text, 150000) FROM region r))
+      FROM generate_series(${day}::date - 89, ${day}::date, interval '1 day') d`
+  await t.client.unsafe('ANALYZE finops_lever_day')
+  return {
+    cleanup: async () => {
+      await t.client`DELETE FROM finops_lever_day`
+      await t.client`DELETE FROM finops_lever_run`
+    },
+  }
+}
+
+// why(invariant): one organisation-wide campaign that started 34 days ago, with no stored result, so the list reads its audience and the page works its result out over every person at the estate's full size; beside it two region, two Business Unit, two project and one reporting-line campaign, none with a stored result, so the list is measured reading many live audiences at once.
+export async function seedFinopsCampaign(
+  t: VolumeTarget,
+  fx: VolumeFixture,
+): Promise<{ id: string; cleanup: () => Promise<void> }> {
+  const today = resolveServerClock(new Date()).today
+  const start = shiftUtcDay(today, -34)
+  const decision = shiftUtcDay(start, 90)
+  const owner = fx.sessions.platformAdmin.teammateId
+  const [row] = await t.client<{ id: string }[]>`
+    INSERT INTO finops_campaign (name, ask, owner_teammate_id, lever, measure, target_value, target_day,
+                                 start_day, decision_day, audience_kind, created_by)
+    VALUES ('Volume campaign', 'Route routine work to a cheaper model.', ${owner}::uuid, 'R1', 'frontier-share', 0.4, 60,
+            ${start}::date, ${decision}::date, 'organisation', ${owner}::uuid)
+    RETURNING id::text AS id`
+  await t.client`
+    INSERT INTO finops_campaign (name, ask, owner_teammate_id, lever, measure, target_value, target_day, start_day, decision_day,
+                                 audience_kind, audience_region_id, audience_unit_id, audience_project_id, audience_group_oid, created_by)
+    SELECT 'Volume ' || a.kind || ' campaign ' || a.n, 'Route routine work to a cheaper model.', ${owner}::uuid, 'R1', 'frontier-share',
+           0.4, 60, ${start}::date, ${decision}::date, a.kind, a.region_id, a.unit_id, a.project_id, a.group_oid, ${owner}::uuid
+      FROM (SELECT 'region' AS kind, row_number() OVER (ORDER BY r.code) AS n, r.id AS region_id, NULL::uuid AS unit_id,
+                   NULL::uuid AS project_id, NULL::text AS group_oid
+              FROM (SELECT id, code FROM region ORDER BY code LIMIT 2) r
+            UNION ALL
+            SELECT 'unit', u.n, NULL, u.id, NULL, NULL
+              FROM unnest(ARRAY[${fx.largestUnit.id}::uuid, ${fx.midUnit.id}::uuid]) WITH ORDINALITY u(id, n)
+            UNION ALL
+            SELECT 'project', row_number() OVER (ORDER BY p.code), NULL, NULL, p.id, NULL
+              FROM (SELECT id, code FROM project ORDER BY code LIMIT 2) p
+            UNION ALL
+            SELECT 'group', 1, NULL, NULL, NULL, l.oid
+              FROM (SELECT oid FROM reporting_line ORDER BY oid LIMIT 1) l) a`
+  await t.client`
+    INSERT INTO finops_annotation (day, title, campaign_id, created_by)
+    VALUES (${shiftUtcDay(start, 7)}::date, 'Volume note', ${row!.id}::uuid, ${owner}::uuid),
+           (${shiftUtcDay(start, 14)}::date, 'Volume note for every campaign', NULL, ${owner}::uuid)`
+  return {
+    id: row!.id,
+    cleanup: async () => {
+      await t.client`DELETE FROM finops_annotation`
+      await t.client`DELETE FROM finops_campaign_result`
+      await t.client`DELETE FROM finops_campaign`
+    },
+  }
 }
 
 export async function seedAlertVolume(t: VolumeTarget, fx: VolumeFixture): Promise<{ manager: Session; cleanup: () => Promise<void> }> {

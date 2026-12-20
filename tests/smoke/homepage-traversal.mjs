@@ -45,6 +45,7 @@ try {
     'claude-desktop': 'connect-claude-desktop',
     'claude-cli': 'connect-claude-code',
     'copilot-cli': 'connect-copilot-cli',
+    codex: 'connect-codex',
   }
   for (const [kind, guide] of Object.entries(guideFor)) {
     const btn = await page.$(`[data-testid="home-tool-connect-${kind}"]`)

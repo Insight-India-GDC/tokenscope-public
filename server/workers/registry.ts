@@ -6,6 +6,7 @@ import type * as schema from '../../drizzle/schema'
 import { runAggregateRollup } from './aggregate-rollup'
 import { runUsageRollup } from './usage-rollup'
 import { advanceCacheReadsHandoff } from '../usage/cache-reads-handoff'
+import { advanceUnpricedTokensHandoff } from '../usage/unpriced-tokens-handoff'
 import { runArchiveLedger } from './archive-ledger'
 import { runArchiveProviderLane } from './archive-provider-lane'
 import { runAnalyticsPollReconciledOrgs, sourceForOrg } from './analytics-poller'
@@ -33,9 +34,11 @@ import { runHeartbeatCoverage } from './heartbeat-coverage'
 import { runAttributionGap } from './attribution-gap'
 import { runMitigationQuery } from './mitigation-query'
 import { runReconciliation } from './reconciliation'
-import { runCopilotPoolBill } from './copilot-pool-bill'
+import { runCopilotPoolBill, failIfNothingRead } from './copilot-pool-bill'
 import { runReconciliationGap } from './reconciliation-gap'
 import { runReconciliationSync } from './reconciliation-sync'
+import { failIfNoOpenAiWorkspaceRead, runOpenAiWorkspaceSync } from './openai-workspace-sync'
+import { reconcileOpenAiClosedDays } from '../usage/openai-reconciliation'
 import { runReconciliationBackfill } from './reconciliation-backfill'
 import { runTelemetryRecovery } from './telemetry-recovery'
 import { runIdentitySync } from './identity-sync'
@@ -43,6 +46,7 @@ import { runUsageReconciliation } from './usage-reconciliation'
 import { runSessionGc } from './session-gc'
 import { runSoftPurge } from './soft-purge'
 import { runVelocityWatch } from './velocity-watch'
+import { runFinopsLevers } from '../finops/snapshot'
 import { runWentSilent } from './went-silent'
 import { runAlertMail } from '../alerts/mail/run'
 import { runReadPathHealth } from './read-path-health'
@@ -313,6 +317,14 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
       'Pull vendor billing via the registered adapters (Anthropic, GitHub) and reconcile into reconciliation_record, for every org or enterprise with a credential',
   },
   {
+    name: 'openai-workspace-sync',
+    run: async (db, ctx) => failIfNoOpenAiWorkspaceRead(
+      await runOpenAiWorkspaceSync(db, { ...ctx?.opts, afterPersist: reconcileOpenAiClosedDays }),
+    ),
+    recommendedCron: '15 */2 * * *',
+    description: 'Refresh bounded closed days of OpenAI workspace usage and map provider members to teammates',
+  },
+  {
     name: 'identity-sync',
     run: (db) => runIdentitySync(db),
     recommendedCron: '0 3 * * *',
@@ -342,7 +354,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
   },
   {
     name: 'copilot-pool-bill',
-    run: (db) => runCopilotPoolBill(db),
+    run: async (db) => failIfNothingRead(await runCopilotPoolBill(db)),
     recommendedCron: '0 5 * * *',
     description:
       'Read the enterprise billing usage report → write the POOLED Copilot chargeback (copilot_pool_bill), homed org→CoU. A reader, not a calculator (provider-billing-attribution-model.md §B).',
@@ -406,6 +418,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     name: 'usage-rollup',
     run: async (db) => {
       await advanceCacheReadsHandoff(db)
+      await advanceUnpricedTokensHandoff(db)
       return runUsageRollup(db)
     },
     recommendedCron: '7,22,37,52 * * * *',
@@ -417,6 +430,12 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     run: (db) => runVelocityWatch(db),
     recommendedCron: '50 23 * * 0',
     description: 'Detect per-teammate weekly velocity above 25% over 4-week trailing mean',
+  },
+  {
+    name: 'finops-levers',
+    run: (db) => runFinopsLevers(db),
+    recommendedCron: '20 * * * *',
+    description: 'Snapshot each person\'s savings levers for the last settled day, resumable within the dispatch budget',
   },
   {
     name: 'connector-health',
@@ -509,7 +528,7 @@ export const WORKERS: ReadonlyArray<WorkerEntry> = [
     run: (db) => runOpsAlert(db),
     recommendedCron: '9,24,39,54 * * * *',
     description:
-      'Evaluate the ops conditions (telemetry-read table probe, attribution stall, worker fleet, private-link network sweep, admin inbox aging) and page the operator on the external ntfy channel — every severity two-run damped, 6h reminders, recovery notices; each observation records WHY it fired into this run\'s result; inbox + audit parity per condition (docs/design/ops-alerting.md A2/A3/A5, alert-diagnosability.md D1-D4)',
+      'Evaluate the ops conditions (telemetry-read table probe, attribution stall, worker fleet, private-link network sweep, admin inbox aging) push critical ones to the ntfy channel when one is configured — every severity two-run damped, 6h reminders, recovery notices; each observation records WHY it fired into this run\'s result; inbox + audit parity per condition (docs/design/ops-alerting.md A2/A3/A5, alert-diagnosability.md D1-D4)',
   },
 ]
 

@@ -199,7 +199,10 @@ interface Accumulator {
   withheld?: ValuesWithheldReason
 }
 
-export function summariseShape(body: unknown, opts: { itemsPath: string }): ShapeSummary {
+export function summariseShape(
+  body: unknown,
+  opts: { itemsPath: string; publicPaths?: ReadonlySet<string> },
+): ShapeSummary {
   const stats = new Map<string, Accumulator>()
   const containerVisits = new Map<string, number>()
 
@@ -266,6 +269,7 @@ export function summariseShape(body: unknown, opts: { itemsPath: string }): Shap
       return
     }
     if (t === 'string') {
+      if (opts.publicPaths) return
       acc.sawString = true
       collectValue(acc, path, value as string)
       return
@@ -279,7 +283,11 @@ export function summariseShape(body: unknown, opts: { itemsPath: string }): Shap
     if (t === 'object') {
       containerVisits.set(path, (containerVisits.get(path) ?? 0) + 1)
       for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-        const seg = segmentFor(k)
+        const candidate = path === '' ? k : `${path}.${k}`
+        const seg =
+          opts.publicPaths && (!/^[a-z_][a-z0-9_]*$/.test(k) || !opts.publicPaths.has(candidate))
+            ? REDACTED_KEY_SEGMENT
+            : segmentFor(k)
         walk(path === '' ? seg : `${path}.${seg}`, v)
       }
     }

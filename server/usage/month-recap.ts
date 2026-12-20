@@ -195,7 +195,7 @@ export async function buildMonthRecap(tx: Tx, teammateId: string, clock: ServerC
     fetchInsightCellsFromWindow(tx, teammateId, { startIso: prevWindow.startIso, endIso: window.endIso }),
     fetchSignalCells(tx, teammateId, window),
     fetchCatalog(tx),
-    fetchRateLines(tx),
+    fetchRateLines(tx, { teammateId }),
   ])
   const monthCells = cells.filter((c) => utcMonthOf(c.day) === month)
   const prevCells = cells.filter((c) => utcMonthOf(c.day) !== month)

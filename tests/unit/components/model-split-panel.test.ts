@@ -107,6 +107,25 @@ describe('the coverage footer (D6) prices the named models and each remainder re
     expect(named).toContain('of attributed spend')
   })
 
+  it('the footer tooltip is the capability copy the row carries, and each gap keeps its own', () => {
+    const w = mountPanel({
+      rows: [
+        row({ usd: 60 }),
+        { ...remainder('provider-day-grain', 30), note: 'day-grain copy from the capability' },
+        { ...remainder('awaiting-provider-detail', 10), note: 'awaiting copy from the capability' },
+      ],
+      denominatorUsd: 100,
+      lane: 'attributed',
+    })
+    expect(w.find('[data-testid="model-split-footer-day-grain"]').attributes('title')).toBe('day-grain copy from the capability')
+    expect(w.find('[data-testid="model-split-footer-awaiting"]').attributes('title')).toBe('awaiting copy from the capability')
+  })
+
+  it('a row with no day-grain gap never shows the day-grain footer', () => {
+    const w = mountPanel({ rows: [row({ usd: 60 }), remainder('unmodelled-provider-cost', 30)], denominatorUsd: 90, lane: 'attributed' })
+    expect(w.find('[data-testid="model-split-footer-day-grain"]').exists()).toBe(false)
+  })
+
   it('segments day-grain Copilot money with its own wording and tooltip', () => {
     const w = mountPanel({
       rows: [row({ usd: 60 }), remainder('provider-day-grain', 30)],
@@ -116,7 +135,7 @@ describe('the coverage footer (D6) prices the named models and each remainder re
     const seg = w.find('[data-testid="model-split-footer-day-grain"]')
     expect(seg.exists()).toBe(true)
     expect(seg.text().replace(/\s+/g, ' ')).toContain(
-      '$30.00 Copilot money is day-grain (provider reports no per-model dollars)',
+      '$30.00 is day-grain money (the source for these days has no per-model dollars)',
     )
     expect(seg.attributes('title')).toBe(
       modelBucketNote(modelDriverKey(null, 'api-reconciled', 'provider-day-grain')),

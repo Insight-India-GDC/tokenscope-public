@@ -151,3 +151,13 @@ describe('the card publishes ONLY `refresh` — it answers no onboarding questio
     expect(vm.hasRows).toBeUndefined()
   })
 })
+
+describe('the tool pill names each Copilot tool (issue 1110)', () => {
+  it('a coding agent day wears the Copilot coding agent pill, a CLI day the Copilot CLI pill', async () => {
+    const agent: ActivityRow = { ...PROVIDER_DAY, id: '33333333-3333-4333-8333-333333333333', tool: 'copilot-agent', cursor: 'cur-agent' }
+    const { wrapper } = mountCard([PROVIDER_DAY, agent])
+    await flushPromises()
+    const pills = wrapper.findAll('ui-tool-pill-stub').map((p) => p.attributes('tool'))
+    expect(pills).toEqual(['Cop', 'CopAgent'])
+  })
+})

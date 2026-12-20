@@ -1,9 +1,12 @@
 import { createError, defineEventHandler, getRouterParam } from 'h3'
+import { CODEX_THREAD_QUERY_SOURCE, CODEX_TOOL } from '../../../../../../shared/usage/openai-surface'
+import { codexCreditEstimate, codexEstimatedUsd, codexMissingRate, codexNativeUsd, codexPricing } from '../../../../../usage/codex-pricing'
 import { sql } from 'drizzle-orm'
 import { z } from 'zod'
 import { requireAuth } from '../../../../../auth/rbac'
 import { withRequestRls } from '../../../../../db/request-rls'
-import { conversationKeyExpr } from '../../../../../db/conversation-key'
+import { conversationKeyMatchSql } from '../../../../../db/conversation-key'
+import { timePhase } from '../../../../../observability/request-timing'
 import type { SessionDetail } from '../../../../../../shared/schemas/usage'
 import { ownDeviceNames } from '../../../../../utils/device-names'
 import { fetchRateLinesDuring } from '../../../../../usage/insights'
@@ -18,6 +21,8 @@ import {
   fetchQuerySourceSplit,
   fidelitySplit,
   pivotByModel,
+  repricesFromRateCard,
+  sessionCostNote,
   sessionLaneView,
 } from '../../../../../usage/breakdowns'
 
@@ -26,6 +31,8 @@ interface HeaderRow extends Record<string, unknown> {
   tool: string
   region_id: string | null
   region_count: string
+  org_unit_id: string | null
+  bu_count: string
   project_id: string | null
   project_code: string | null
   project_display_name: string | null
@@ -38,6 +45,13 @@ interface HeaderRow extends Record<string, unknown> {
   span_count: string
   tokens: string
   cost_usd: string
+  codex_estimated: boolean
+  codex_missing: boolean
+  codex_native_usd: boolean
+  codex_estimated_usd: boolean
+  codex_credits: string | null
+  has_codex_thread_usage: boolean
+  backfilled: boolean
 }
 
 export default defineEventHandler(async (event): Promise<SessionDetail> => {
@@ -50,12 +64,14 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
 
   // why(invariant): the header, the month cost and the rollup gate are one snapshot, so a rollup tick between them cannot pair a gate with figures it did not judge.
   return await withRequestRls(event, async (tx) => {
-    const headerRows = await tx.execute<HeaderRow>(sql`
+    const headerRows = await timePhase('s-header', () => tx.execute<HeaderRow>(sql`
       SELECT
         MAX(ar.instance_id::text) AS instance_id,
         MAX(ar.tool) AS tool,
         MIN(ar.region_id::text) AS region_id,
         COUNT(DISTINCT ar.region_id)::text AS region_count,
+        MIN(ar.org_unit_id::text) AS org_unit_id,
+        COUNT(DISTINCT COALESCE(bu.cost_owning_unit_id::text, '-'))::text AS bu_count,
         MAX(ar.project_id::text) AS project_id,
         MAX(p.code) AS project_code,
         MAX(p.display_name) AS project_display_name,
@@ -67,12 +83,20 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
         COUNT(*)::text AS record_count,
         COUNT(DISTINCT (ar.ts_event, COALESCE(ar.source_run_id, '')))::text AS span_count,
         SUM(ar.tokens)::text AS tokens,
-        SUM(ar.cost_usd)::text AS cost_usd
+        SUM(ar.cost_usd)::text AS cost_usd,
+        bool_or(ar.rate_card_id IS NOT NULL) AS codex_estimated,
+        bool_or(${codexMissingRate}) AS codex_missing,
+        bool_or(${codexNativeUsd}) AS codex_native_usd,
+        bool_or(${codexEstimatedUsd}) AS codex_estimated_usd,
+        ${codexCreditEstimate} AS codex_credits,
+        bool_or(ar.query_source = ${CODEX_THREAD_QUERY_SOURCE}) AS has_codex_thread_usage,
+        COALESCE(bool_or(ar.metadata->>'backfill' = 'true'), FALSE) AS backfilled
       FROM attribution_record ar
       LEFT JOIN project p ON p.id = ar.project_id
+      LEFT JOIN v_org_unit_cost_owner bu ON bu.org_unit_id = ar.org_unit_id
       WHERE ar.teammate_id = ${session.teammateId}::uuid
-        AND ${conversationKeyExpr('ar')} = ${conversationId}
-    `)
+        AND ${conversationKeyMatchSql(conversationId)}
+    `))
     const header = [...headerRows][0]
     if (!header || header.record_count === '0' || Number(header.record_count) === 0) {
       throw createError({
@@ -87,11 +111,11 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       })
     }
 
-    const cells = await fetchBreakdownCells(tx, session.teammateId, [conversationId])
-    const byQuerySource = await fetchQuerySourceSplit(tx, session.teammateId, conversationId)
+    const cells = await timePhase('s-cells', () => fetchBreakdownCells(tx, session.teammateId, [conversationId]))
+    const byQuerySource = await timePhase('s-query-source', () => fetchQuerySourceSplit(tx, session.teammateId, conversationId))
     const rateLines =
-      header.tool === 'claude-code' && Number(header.region_count) === 1
-        ? await fetchRateLinesDuring(tx, header.ts_start, header.ts_last, header.region_id)
+      repricesFromRateCard(header.tool) && Number(header.region_count) === 1 && Number(header.bu_count) === 1
+        ? await fetchRateLinesDuring(tx, header.ts_start, header.ts_last, header.region_id, header.org_unit_id)
         : []
     const lanes = sessionLaneView(cells, { tool: header.tool, rateLines })
     const names = await ownDeviceNames(tx, session.teammateId, [header.instance_id])
@@ -111,32 +135,39 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
     const spansMonths = header.spans_months === true
     let monthCostUsd = lifetimeCostUsd
     if (spansMonths) {
-      const inMonthRows = await tx.execute<{ cost_usd: string | null }>(sql`
+      const inMonthRows = await timePhase('s-month-cost', () => tx.execute<{ cost_usd: string | null }>(sql`
         SELECT SUM(ar.cost_usd)::text AS cost_usd
           FROM attribution_record ar
          WHERE ar.teammate_id = ${session.teammateId}::uuid
-           AND ${conversationKeyExpr('ar')} = ${conversationId}
+           AND ${conversationKeyMatchSql(conversationId)}
            AND ar.ts_event >= ${window.startIso}::timestamptz
-           AND ar.ts_event <  ${window.endIso}::timestamptz`)
+           AND ar.ts_event <  ${window.endIso}::timestamptz`))
       monthCostUsd = Math.min(Number([...inMonthRows][0]?.cost_usd ?? 0), lifetimeCostUsd)
     }
     const cacheWrite = lanes.by_token_type.find((l) => l.token_type === 'cache-write')
-    const typical = await sessionTypical(tx, session.teammateId, {
+    const gate = await timePhase('s-gate', () => resolveRollupGate(tx, window, nowIso, session.teammateId))
+    const typical = await timePhase('s-typical', () => sessionTypical(tx, session.teammateId, {
       month: header.month_start.slice(0, 7),
       window,
-      gate: await resolveRollupGate(tx, window, nowIso, session.teammateId),
+      gate,
       costUsd: monthCostUsd,
       spansMonths,
       lifetimeCostUsd,
       tool: header.tool,
       cacheWriteUsd: cacheWrite?.cost_usd == null ? null : Number(cacheWrite.cost_usd),
-    })
+    }))
 
     return {
       session_id: conversationId,
       instance_id: header.instance_id,
       device_name: header.instance_id ? (names.get(header.instance_id) ?? null) : null,
       tool: header.tool,
+      ...(header.backfilled ? { backfilled: true as const } : {}),
+      ...(header.tool === CODEX_TOOL ? {
+        codex_pricing: codexPricing(header.codex_estimated, header.codex_missing, header.codex_native_usd, header.codex_estimated_usd),
+        ...(header.has_codex_thread_usage ? { has_codex_thread_usage: true as const } : {}),
+        ...(header.codex_credits === null ? {} : { openai_credit_estimate: header.codex_credits }),
+      } : {}),
       project_id: header.project_id,
       project_code: header.project_code,
       project_display_name: header.project_display_name,
@@ -147,6 +178,7 @@ export default defineEventHandler(async (event): Promise<SessionDetail> => {
       span_count: Number(header.span_count),
       tokens: Number(header.tokens),
       cost_usd: Number(header.cost_usd).toFixed(2),
+      cost_note: sessionCostNote(header.tool, Number(header.cost_usd)),
       priced_per_lane: lanes.priced_per_lane,
       lane_pricing: lanes.lane_pricing,
       lane_pricing_note: lanes.lane_pricing_note,

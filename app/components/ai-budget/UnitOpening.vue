@@ -175,7 +175,10 @@ const remind = () => act('remind', `${base.value}/remind`, undefined, (r: Remind
           <h3 class="text-[13px] font-semibold m-0 mb-1" data-testid="unit-by-tool-heading">So far this month{{ head.settledThrough ? `, to ${dayMonth(head.settledThrough)}` : '' }}, by tool</h3>
           <ul class="list-none p-0 m-0 text-[13px] grid gap-1">
             <li v-for="t in head.byTool" :key="t.tool" class="flex justify-between gap-3">
-              <span>{{ t.label }}<span v-if="t.estimated" class="text-carbon-2"> (estimated)</span></span>
+              <span>
+                {{ t.label }}<span v-if="t.basis === 'attributed'" class="text-carbon-2"> (attributed usage)</span>
+                <span v-else-if="t.estimated" class="text-carbon-2"> (estimated)</span>
+              </span>
               <span>{{ usd0(t.usd) }}</span>
             </li>
             <li v-if="head.byTool.length === 0" class="text-carbon-2">No settled spend yet this month.</li>

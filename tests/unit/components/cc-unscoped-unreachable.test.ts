@@ -120,7 +120,7 @@ describe('the drill crumb is a trail, not a door out', () => {
           meta: { month: '2026-07', range: null },
           burnUsd: 0,
           allocationUsd: 0,
-          vendor: { claudeUsd: 0, copilotUsd: 0, otherUsd: 0 },
+          vendor: { claudeUsd: 0, copilotUsd: 0, codexUsd: 0, otherUsd: 0 },
           axis: 'project',
           headlineUsd: 0,
           denominatorLabel: '',

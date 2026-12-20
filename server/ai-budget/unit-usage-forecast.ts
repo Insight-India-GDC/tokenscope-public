@@ -11,6 +11,7 @@ import { sql } from 'drizzle-orm'
 import type { PostgresJsDatabase } from 'drizzle-orm/postgres-js'
 import { BUDGET_TOOLS } from '../../shared/schemas/ai-budget'
 import { shiftUtcDay, utcDaysInMonth, type ServerClock } from '../../shared/reports/clock'
+import { CODEX_TOOL, OPENAI_LANE } from '../../shared/usage/openai-surface'
 import { M365_COPILOT_TOOL, m365IncompleteNote } from '../../shared/usage/microsoft-surface'
 import type { UnitForecastDay } from '../../shared/ai-budget/unit-forecast'
 import type { UnitOpeningTool, UsageToolKey } from '../../shared/ai-budget/unit-opening'
@@ -18,6 +19,7 @@ import { ccRollupClamp, ccRollupFrom, fetchCostCentreAllocation } from '../repor
 import { CLAUDE_TOOLS, GITHUB_TOOLS } from '../reporting/vendor-split'
 import { m365UnpricedCreditsSql } from '../usage/m365-lane'
 import { addMonths } from './forecast-loader'
+import { calendarMonthWindow } from '../utils/period'
 
 type Tx = PostgresJsDatabase<Record<string, unknown>>
 
@@ -50,10 +52,10 @@ const round2 = (n: number): number => Math.round(n * 100) / 100
 const pad = (n: number): string => String(n).padStart(2, '0')
 const dayNumber = (d: string): number => Number(d.slice(8, 10))
 
-const TOOL_ORDER: readonly { key: UsageToolKey; label: string }[] = [...BUDGET_TOOLS.map((b) => ({ key: b.key as UsageToolKey, label: b.label })), { key: 'other', label: 'Other' }]
+const TOOL_ORDER: readonly { key: UsageToolKey; label: string }[] = [...BUDGET_TOOLS.map((b) => ({ key: b.key, label: b.label })), { key: 'other', label: 'Other' }]
 
-// why(invariant): Claude and GitHub Copilot are the burn panel's own vendor split (vendor-split.ts); Microsoft 365 Copilot is split out of the burn's "other"; every other tool is "other". Every dollar of the burn lands in exactly one tool.
-export const usageToolCase = sql`CASE WHEN u.tool IN (${CLAUDE_TOOLS}) THEN 'anthropic' WHEN u.tool IN (${GITHUB_TOOLS}) THEN 'github' WHEN u.tool = ${M365_COPILOT_TOOL} THEN 'microsoft' ELSE 'other' END`
+// why(invariant): Claude, GitHub Copilot and Codex are the burn panel's own vendor split (vendor-split.ts); Microsoft 365 Copilot is split out of the burn's "other"; every other tool is "other". Every dollar of the burn lands in exactly one tool.
+export const usageToolCase = sql`CASE WHEN u.tool IN (${CLAUDE_TOOLS}) THEN 'anthropic' WHEN u.tool IN (${GITHUB_TOOLS}) THEN 'github' WHEN u.tool = ${M365_COPILOT_TOOL} THEN 'microsoft' WHEN u.tool = ${CODEX_TOOL} THEN ${OPENAI_LANE} ELSE 'other' END`
 
 // why(rbac): one unit id, written into the SQL by the burn's own clamp.
 export async function readUnitUsageDays(tx: Tx, unitId: string, w: { from: string; to: string }): Promise<UsageDay[]> {
@@ -142,11 +144,12 @@ export function buildUsageMonth(a: { clock: ServerClock; rows: readonly UsageDay
     lastMonthCumulative.push({ dayOfMonth: n, cumulativeUsd: round2(prevRun) })
   }
 
-  const byTool: UnitOpeningTool[] = TOOL_ORDER.filter((t) => tools.get(t.key)?.inMonth).map((t) => ({
+  const byTool = TOOL_ORDER.filter((t) => tools.get(t.key)?.inMonth).map<UnitOpeningTool>((t) => ({
     tool: t.key,
     label: t.label,
     usd: round2(tools.get(t.key)!.spent),
     estimated: t.key === 'microsoft',
+    ...(t.key === OPENAI_LANE ? { basis: 'attributed' } : {}),
   }))
 
   return { month: cur, settledThrough: sT > 0 ? st : null, spentUsd, forecastUsd, passesBudgetOn, days, lastMonthCumulative, lastMonthLowerBound: lastMonthNote !== null, lastMonthThrough: prevLimit > 0 && prevLimit < prevLen ? `${prev}-${pad(prevLimit)}` : null, byTool, incomplete, notes: lastMonthNote ? [...incomplete, `The grey last-month line is a lower bound (${lastMonthNote}).`] : incomplete, m365Incomplete }
@@ -163,7 +166,7 @@ export function usageReadFrom(clock: ServerClock): string {
 export async function loadUnitUsageMonth(tx: Tx, args: { unitId: string; clock: ServerClock }): Promise<UsageMonth & { budgetUsd: number | null }> {
   const { unitId, clock } = args
   const w = { from: usageReadFrom(clock), to: shiftUtcDay(clock.settledThrough, 1) }
-  const [rows, allocation] = await Promise.all([readUnitUsageDays(tx, unitId, w), fetchCostCentreAllocation(tx, unitId)])
+  const [rows, allocation] = await Promise.all([readUnitUsageDays(tx, unitId, w), fetchCostCentreAllocation(tx, unitId, calendarMonthWindow(new Date(clock.now)))])
   const budgetUsd = allocation > 0 ? allocation : null
   return { ...buildUsageMonth({ clock, rows, budgetUsd }), budgetUsd }
 }

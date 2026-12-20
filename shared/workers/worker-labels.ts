@@ -64,6 +64,10 @@ export const WORKER_LABELS: Readonly<Record<string, WorkerLabel>> = Object.freez
     title: 'Provider bills',
     summary: 'Pulls the bill from each connected provider (Anthropic and GitHub) and records it for reconciling.',
   },
+  'openai-workspace-sync': {
+    title: 'OpenAI workspace usage',
+    summary: 'Refreshes recent closed days of OpenAI usage and matches workspace members to TokenScope teammates.',
+  },
   'identity-sync': {
     title: 'Provider seats and people',
     summary: 'Matches provider accounts (GitHub today) to people in the directory.',
@@ -135,6 +139,10 @@ export const WORKER_LABELS: Readonly<Record<string, WorkerLabel>> = Object.freez
   'alert-mail': {
     title: 'Alert emails',
     summary: 'Sends the alert emails people opted into. Sends nothing when mail is not set up.',
+  },
+  'finops-levers': {
+    title: 'FinOps savings snapshot',
+    summary: 'Records what each person and project could save, by lever, for the last settled day.',
   },
   'went-silent': {
     title: 'Silent device check',

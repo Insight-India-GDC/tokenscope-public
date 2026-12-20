@@ -30,10 +30,23 @@ describe('modelDisplay', () => {
     })
   })
 
+  it('drops a Vertex @date suffix, so claude-sonnet-4-6@20250929 reads as Sonnet 4.6', () => {
+    expect(modelDisplay('claude-sonnet-4-6@20250929')).toEqual({ label: 'Sonnet 4.6', family: 'sonnet' })
+    expect(modelDisplay('claude-opus-4-1@20250805')).toEqual({ label: 'Opus 4.1', family: 'opus' })
+    expect(modelDisplay('claude-3-7-sonnet@20250219')).toEqual({ label: 'Sonnet 3.7', family: 'sonnet' })
+  })
+
   it('maps GPT ids for the Copilot lane', () => {
     expect(modelDisplay('gpt-5.1')).toEqual({ label: 'GPT-5.1', family: 'gpt' })
     expect(modelDisplay('gpt-5-1')).toEqual({ label: 'GPT-5.1', family: 'gpt' })
     expect(modelDisplay('gpt-4o')).toEqual({ label: 'GPT-4o', family: 'gpt' })
+    expect(modelDisplay('gpt-6.1-terra')).toEqual({ label: 'GPT-6.1 Terra', family: 'gpt' })
+    expect(modelDisplay('gpt-6-luna')).toEqual({ label: 'GPT-6 Luna', family: 'gpt' })
+    expect(modelDisplay('gpt-6.2-sol')).toEqual({ label: 'GPT-6.2 Sol', family: 'gpt' })
+    expect(modelDisplay('gpt-4.1-mini-2025-04-14')).toEqual({ label: 'GPT-4.1 Mini', family: 'gpt' })
+  })
+  it('names the Copilot code review bucket, not its key', () => {
+    expect(modelDisplay('copilot-code-review')).toEqual({ label: 'Copilot code review', family: 'other' })
   })
 
   it('unknown ids fall back to the raw id, never throw', () => {

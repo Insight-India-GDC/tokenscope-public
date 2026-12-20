@@ -1,8 +1,9 @@
-// why(provider): Claude Code never sends `main`; it sends internal tokens such as repl_main_thread and agent:custom.
+import { CODEX_THREAD_QUERY_SOURCE } from './openai-surface'
 
+// why(provider): Claude Code never sends `main`; it sends internal tokens such as repl_main_thread and agent:custom.
 export type QuerySourceClass = 'main' | 'aux' | 'unknown'
 
-export const MAIN_EXACT: ReadonlySet<string> = new Set(['main', 'sdk', 'hook_agent'])
+export const MAIN_EXACT: ReadonlySet<string> = new Set(['main', 'sdk', 'hook_agent', CODEX_THREAD_QUERY_SOURCE])
 
 // why(provider): repl_main_thread carries an output-style suffix when one is active, so it is matched by prefix.
 export const MAIN_PREFIXES: readonly string[] = ['repl_main_thread', 'agent:']
@@ -29,6 +30,7 @@ const EXACT_LABELS: Readonly<Record<string, string>> = {
   hook_agent: 'Hooks',
   hook_prompt: 'Hooks',
   side_question: 'Side questions',
+  [CODEX_THREAD_QUERY_SOURCE]: 'Codex thread usage',
   web_search_tool: 'Web search and fetch',
   web_fetch_apply: 'Web search and fetch',
 }

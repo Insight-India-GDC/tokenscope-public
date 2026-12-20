@@ -21,6 +21,7 @@ interface PolicyResp {
   marketplace_name: string
   claude_plugin: string
   copilot_plugin: string
+  codex_plugin: string
   enabled_clients: ConnectClient[]
   support_url: string | null
   updated_at: string | null
@@ -39,6 +40,7 @@ const { data: connect } = useLazyFetch<ConnectConfig | null>('/api/v1/connect/co
 const CLIENT_NAMES: Record<ConnectClient, string> = {
   'claude-code': 'Claude Code (Desktop and CLI)',
   'copilot-cli': 'Copilot CLI',
+  codex: 'OpenAI Codex',
 }
 
 const managedSettings = computed(() =>
@@ -50,6 +52,7 @@ const pinnedRef = ref('')
 const marketplaceName = ref('')
 const claudePlugin = ref('')
 const copilotPlugin = ref('')
+const codexPlugin = ref('')
 const clients = ref<ConnectClient[]>([])
 const supportUrl = ref('')
 watch(
@@ -61,6 +64,7 @@ watch(
     marketplaceName.value = v.marketplace_name
     claudePlugin.value = v.claude_plugin
     copilotPlugin.value = v.copilot_plugin
+    codexPlugin.value = v.codex_plugin
     clients.value = [...v.enabled_clients]
     supportUrl.value = v.support_url ?? ''
   },
@@ -82,6 +86,7 @@ async function save() {
         marketplace_name: marketplaceName.value,
         claude_plugin: claudePlugin.value,
         copilot_plugin: copilotPlugin.value,
+        codex_plugin: codexPlugin.value,
         enabled_clients: clients.value,
         support_url: supportUrl.value || null,
       },
@@ -148,7 +153,7 @@ const inputClass =
             <label for="cc-mname" class="text-[12px] font-semibold text-carbon">Plugin list name, as the plugin list itself calls it</label>
             <input id="cc-mname" v-model.trim="marketplaceName" type="text" :class="inputClass" data-testid="admin-client-connection-marketplace-name">
           </div>
-          <div class="grid grid-cols-2 gap-3">
+          <div class="grid grid-cols-3 gap-3">
             <div>
               <label for="cc-claude" class="text-[12px] font-semibold text-carbon">Claude Code plugin</label>
               <input id="cc-claude" v-model.trim="claudePlugin" type="text" :class="inputClass" data-testid="admin-client-connection-claude-plugin">
@@ -156,6 +161,10 @@ const inputClass =
             <div>
               <label for="cc-copilot" class="text-[12px] font-semibold text-carbon">Copilot CLI plugin</label>
               <input id="cc-copilot" v-model.trim="copilotPlugin" type="text" :class="inputClass" data-testid="admin-client-connection-copilot-plugin">
+            </div>
+            <div>
+              <label for="cc-codex" class="text-[12px] font-semibold text-carbon">Codex plugin</label>
+              <input id="cc-codex" v-model.trim="codexPlugin" type="text" :class="inputClass" data-testid="admin-client-connection-codex-plugin">
             </div>
           </div>
           <p class="text-[11px] text-carbon-3">

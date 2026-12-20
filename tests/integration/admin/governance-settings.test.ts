@@ -10,6 +10,9 @@ import {
   GOV_RECONCILIATION_GAP_THRESHOLD,
   GOV_RECONCILIATION_EPSILON_USD,
   GOV_RECONCILIATION_LAG_BUFFER_HOURS,
+  GOV_WORK_ASSISTANT_SOURCE,
+  GOV_WORK_DETECTION_SOURCE,
+  GOV_FINOPS_NAMED_PEOPLE,
   GOVERNANCE_SETTING_KEYS,
   resolveGovernanceSetting,
   resolveGovernanceSettings,
@@ -287,7 +290,7 @@ describe('projects.pm_own_region_only — a platform-only switch (A4)', () => {
 
   it('the admin GET marks it as a platform-only switch', async () => {
     const got = (await adminGet(ev({ method: 'GET', session: finops() }))) as { switch_keys: string[]; platform_only_keys: string[] }
-    expect(got.switch_keys).toEqual([KEY])
+    expect([...got.switch_keys].sort()).toEqual([KEY, GOV_WORK_ASSISTANT_SOURCE, GOV_WORK_DETECTION_SOURCE, GOV_FINOPS_NAMED_PEOPLE].sort())
     expect(got.platform_only_keys).toContain(KEY)
   })
 })
@@ -355,5 +358,50 @@ describe('read endpoints', () => {
       region_id: regionId,
       value: 0.5,
     })
+  })
+})
+
+describe('the two work-source switches (issue 1109): off, 0 or 1, and a region may turn one on', () => {
+  const KEYS = [GOV_WORK_ASSISTANT_SOURCE, GOV_WORK_DETECTION_SOURCE]
+
+  it('are seeded (the assistant off, detection on by default, issue 1119) and accept exactly 0 or 1', async () => {
+    expect(await resolveGovernanceSetting(t.db, GOV_WORK_ASSISTANT_SOURCE)).toBe(0)
+    expect(await resolveGovernanceSetting(t.db, GOV_WORK_DETECTION_SOURCE)).toBe(1)
+    for (const key of KEYS) {
+      await expect(
+        adminPut(ev({ method: 'PUT', body: { key, scope_type: 'platform', value: 0.5 }, session: finops() })),
+      ).rejects.toMatchObject({ statusCode: 400 })
+      await expect(
+        adminPut(ev({ method: 'PUT', body: { key, scope_type: 'platform', value: 2 }, session: finops() })),
+      ).rejects.toMatchObject({ statusCode: 400 })
+    }
+  })
+
+  it('a region admin turns one on for their own region only; the company default stays off', async () => {
+    await adminPut(ev({ method: 'PUT', body: { key: GOV_WORK_DETECTION_SOURCE, scope_type: 'platform', value: 0 }, session: finops() }))
+    for (const key of KEYS) {
+      await adminPut(ev({ method: 'PUT', body: { key, scope_type: 'region', region_id: regionId, value: 1 }, session: admin() }))
+      expect(await resolveGovernanceSetting(t.db, key, regionId)).toBe(1)
+      expect(await resolveGovernanceSetting(t.db, key, otherRegionId)).toBe(0)
+      expect(await resolveGovernanceSetting(t.db, key)).toBe(0)
+      await expect(
+        adminPut(ev({ method: 'PUT', body: { key, scope_type: 'region', region_id: otherRegionId, value: 1 }, session: admin() })),
+      ).rejects.toMatchObject({ statusCode: 403 })
+      await expect(
+        adminPut(ev({ method: 'PUT', body: { key, scope_type: 'platform', value: 1 }, session: admin() })),
+      ).rejects.toMatchObject({ statusCode: 403 })
+    }
+  })
+
+  it('a platform admin turns one on for the company; the admin GET lists them as switches, not platform-only', async () => {
+    await adminPut(ev({ method: 'PUT', body: { key: GOV_WORK_DETECTION_SOURCE, scope_type: 'platform', value: 1 }, session: finops() }))
+    expect(await resolveGovernanceSetting(t.db, GOV_WORK_DETECTION_SOURCE, otherRegionId)).toBe(1)
+    const got = (await adminGet(ev({ method: 'GET', session: finops() }))) as { switch_keys: string[]; platform_only_keys: string[] }
+    for (const key of KEYS) {
+      expect(got.switch_keys).toContain(key)
+      expect(got.platform_only_keys).not.toContain(key)
+    }
+    await adminPut(ev({ method: 'PUT', body: { key: GOV_WORK_DETECTION_SOURCE, scope_type: 'platform', value: 0 }, session: finops() }))
+    await t.client`DELETE FROM governance_setting WHERE key LIKE 'work.%' AND scope_type = 'region'`
   })
 })

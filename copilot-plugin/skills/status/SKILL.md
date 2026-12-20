@@ -228,6 +228,31 @@ sub-check rather than guess (see `mcp_authed_note`). To confirm the **query** si
 call the **`my_usage`** MCP tool: data back = authed; "Not authenticated" = run the
 `tokenscope-setup` skill to complete the OAuth consent.
 
+### Step 4: Automatic work sources (`work_sources`)
+
+Two optional sources say what the work is without any effort from the developer:
+`detection` (the plugin reads the git branch, commit subjects, file names and
+command names from the session's tool events, never code or prompts, and uses no
+model) and `assistant` (the chat's model is asked to report changes of work). Each
+is switched on or off for the organisation by an admin (detection starts on for new installs). Quote
+`work_sources.detection.message` and `work_sources.assistant.message` (org on or
+off, whether the developer opted out, the effective result). `known: false` means
+TokenScope could not be asked.
+
+To change the developer's own choice when they ask (it cannot turn on what the
+organisation has off), run the same status script with one of
+`--detection off`, `--detection on`, `--assistant off` or `--assistant on`, for
+example (the same lookup as Step 1, ending with the flag):
+
+```bash
+sh -c 's=$(ls -d "$HOME"/.copilot/installed-plugins/*/tokenscope-copilot/scripts/status.mjs 2>/dev/null | grep -v "/installed-plugins/_direct/" | sort -V | tail -n1); [ -n "$s" ] || s=$(for d in "$HOME"/.copilot/installed-plugins/_direct/*/; do [ -f "${d}scripts/status.mjs" ] && node -e "try{process.exit(JSON.parse(require(\"fs\").readFileSync(process.argv[1],\"utf8\")).name===\"tokenscope\"?0:1)}catch(e){process.exit(1)}" "${d}plugin.json" 2>/dev/null && echo "${d}scripts/status.mjs"; done | sort -V | tail -n1);
+  [ -n "$s" ] || { echo "status.mjs not found — is the tokenscope plugin installed?" >&2; exit 1; }
+  exec node "$s" --detection off'
+```
+
+It prints only `work_sources` with `changed: true`; confirm the new state in one line.
+An `error` means the choice was not saved. The change applies from the next tool call. Anything set with the `activity` skill always wins over both sources.
+
 ## Troubleshooting
 
 | Problem                                                                       | Solution                                                                                                                                                                                                |

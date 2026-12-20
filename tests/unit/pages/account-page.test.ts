@@ -88,6 +88,7 @@ describe('My account — the page head and section list (#581)', () => {
     expect(w.find('#your-devices').exists()).toBe(true)
     expect(w.find('#personal-subscription').exists()).toBe(true)
     expect(w.find('#connect-copilot-cli').exists()).toBe(true)
+    expect(w.find('#connect-codex').exists()).toBe(true)
   })
 
   it('shows the head and the section list while every read is still loading', async () => {

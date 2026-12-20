@@ -7,6 +7,8 @@ import { WATERMARK_LOOKBACK_MS, type TelemetryReader, type UsageRecord } from '.
 
 type TagTx = Parameters<typeof tagSessionTx>[0]
 
+const PAST_FIRST_LOCK_WAIT_MS = 17_000
+
 let t: TestDb
 
 class StubReader {
@@ -195,6 +197,37 @@ describe('folder default activity (#475)', () => {
     expect(await activityOf('a8-first')).toBe('Documentation')
     expect(await activityOf('a8-second')).toBe('Documentation')
   })
+
+  it('a lock held past the first timeout is waited for, never written around', async () => {
+    const conv = 'conv-a9'
+    await join(INST_A, [span({ conv, runId: 'a9-first', ts: '2026-07-07T09:00:00Z', activity: 'research' })])
+
+    let tagged!: () => void
+    const tagApplied = new Promise<void>((r) => (tagged = r))
+    let release!: () => void
+    const released = new Promise<void>((r) => (release = r))
+    const tagTx = t.db.transaction(async (tx) => {
+      await tagSessionTx(
+        tx as unknown as TagTx,
+        DEV_A,
+        conv,
+        { setProject: false, projectVal: null, setActivity: true, activityVal: 'Documentation' },
+        { actorSystem: 'test' },
+      )
+      tagged()
+      await released
+    })
+    await tagApplied
+
+    const joinDone = join(INST_A, [span({ conv, runId: 'a9-second', ts: '2026-07-07T09:10:00Z', activity: 'research' })])
+    await new Promise((res) => setTimeout(res, PAST_FIRST_LOCK_WAIT_MS))
+    release()
+    await tagTx
+    const result = await joinDone
+
+    expect(result.errors).toBe(0)
+    expect(await activityOf('a9-second')).toBe('Documentation')
+  }, 60_000)
 })
 
 async function waitForAdvisoryWaiter(poll: { stop: boolean }): Promise<'blocked' | 'timed-out'> {

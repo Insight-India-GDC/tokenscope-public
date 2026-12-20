@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import { CODEX_PRICING_LABEL, type CodexPricing, type CodexProviderRemainder } from '#shared/usage/openai-surface'
 import { computed, ref } from 'vue'
 import UsageDayPanel from '../../components/usage/DayPanel.vue'
 import { useDayPanel } from '../../composables/useDayPanel'
@@ -7,6 +8,7 @@ import { useActivityFirstPage } from '../../composables/useActivityFirstPage'
 import { useProjectSuggestions } from '../../composables/useProjectSuggestions'
 import { useMyProjects } from '../../composables/useMyProjects'
 import { provideReportStateKeys, WINDOW_STATE_KEYS } from '../../composables/useReportState'
+import { fmtProviderDayAmount, fmtTokens } from '../../composables/useFormat'
 import { modelDisplay } from '../../composables/useModelDisplay'
 import { projectedMonthEnd } from '../../composables/useRagState'
 import ReportSkeleton from '../../components/reporting/ReportSkeleton.vue'
@@ -24,7 +26,8 @@ import M365MyUsageCard from '../../components/m365/MyUsageCard.vue'
 import MyAiCards from '../../components/ai-budget/MyAiCards.vue'
 import ReportingLineCard from '../../components/reporting/ReportingLineCard.vue'
 import { useMyAiBudget } from '../../composables/useMyAiBudget'
-import { AI_TOOL_LABEL, type AiToolClass } from '#shared/usage/me-ai-budget'
+import { AI_TOOL_LABEL, type AiToolClass, type MyAiProjectRow } from '#shared/usage/me-ai-budget'
+import { rowAmountText, splitHasUnpriced, toolAmountText } from '../../components/ai-budget/view-state'
 import type { MeHeroTileWire, MeHeroWindowWire } from '../../components/me/MeHeroTiles.vue'
 import type { LensDisclosureData } from '../../components/me/LensDisclosure.vue'
 import type { WorklistDay, WorklistM365Session, WorklistResponse, WorklistSession } from '#shared/schemas/worklist'
@@ -119,9 +122,21 @@ interface CopilotEngagementLeg {
   models: { model: string; sharePct: number }[] | null
   harnesses: { harness: string; sharePct: number }[] | null
   ideActivityExcluded: boolean
+  surfaces?:
+    | { mode: 'money'; items: { surface: string; label: string; usd: string }[] }
+    | { mode: 'labels'; items: { surface: string; label: string }[] }
+    | null
 }
 
 interface ConsumptionResp {
+  codex?: {
+    tokens: number
+    estimated_usd: string | null
+    attributed_usd?: string | null
+    openai_credit_estimate?: string | null
+    pricing?: CodexPricing
+  }
+  codex_provider?: CodexProviderRemainder
   headline: Headline
   disclosure: LensDisclosureData
   month: {
@@ -151,6 +166,7 @@ interface ConsumptionResp {
   fidelity: { window_cost_usd: string; advisory_cost_usd: string }
   insights: Finding[]
   trials?: InsightTrial[]
+  finops_sees_insights?: boolean
   freshness_minutes_ago: number | null
   aggregate_refreshed_minutes_ago: number | null
   hero_tiles?: { window: MeHeroWindowWire; tiles: MeHeroTileWire[] }
@@ -180,7 +196,7 @@ interface ConsumptionResp {
     }
     rows: WhereItWentRow[]
   }
-  engagement?: { claude: ClaudeEngagementLeg | null; copilot: CopilotEngagementLeg | null }
+  engagement?: { claude: ClaudeEngagementLeg | null; copilot: CopilotEngagementLeg | null; codex?: { sessions: number; active_days: number } | null }
 }
 
 const { session, ensure } = useSession()
@@ -224,17 +240,20 @@ const aiQuota = computed(() => {
   return m ? { total_usd: m.quota_usd, base_allowance_usd: m.base_allowance_usd, allocation_usd: m.allocation_usd } : null
 })
 const AI_COLOUR: Record<AiToolClass, string> = {
+  codex: 'var(--lane-openai)',
   claude: 'var(--lane-claude)',
   'github-copilot': 'var(--lane-copilot)',
   'm365-copilot': 'var(--lane-m365)',
   other: 'var(--lane-claude-other)',
 }
-const aiSplit = computed(() => {
-  const out = new Map<string, Array<{ tool: AiToolClass; usd: string }>>()
-  for (const r of ai.data.value?.where_it_went ?? []) out.set(r.project_id ?? '', r.by_tool)
+const aiRows = computed(() => {
+  const out = new Map<string, MyAiProjectRow>()
+  for (const r of ai.data.value?.where_it_went ?? []) out.set(r.project_id ?? '', r)
   return out
 })
-const splitFor = (projectId: string | null) => (ai.on.value ? (aiSplit.value.get(projectId ?? '') ?? []) : [])
+const splitFor = (projectId: string | null) => (ai.on.value ? (aiRows.value.get(projectId ?? '')?.by_tool ?? []) : [])
+const splitTotalFor = (projectId: string | null) => (ai.on.value ? (aiRows.value.get(projectId ?? '')?.total_usd ?? null) : null)
+const rowUnpriced = (projectId: string | null) => splitHasUnpriced(splitFor(projectId))
 
 const headline = computed(() => data.value?.headline ?? null)
 const quota = computed(() => headline.value?.quota ?? null)
@@ -393,6 +412,7 @@ function rowBudgetUsd(r: WhereItWentRow): number | null | undefined {
 
 const claudeEng = computed(() => data.value?.engagement?.claude ?? null)
 const copilotEng = computed(() => data.value?.engagement?.copilot ?? null)
+const codexEng = computed(() => data.value?.engagement?.codex ?? null)
 const SURFACE_COLOURS = ['bg-brand-hunger', 'bg-lane-claude-ai', 'bg-brand-zeal', 'bg-calm-2']
 const claudeSurfaces = computed(() => {
   const c = claudeEng.value
@@ -428,7 +448,8 @@ const copilotHasDetail = computed(() => {
     (c.locDeleted != null && c.locSuggestedToDelete != null) ||
     copilotLanguages.value.length > 0 ||
     copilotHarnesses.value.length > 0 ||
-    c.ideActivityExcluded
+    c.ideActivityExcluded ||
+    (c.surfaces?.items.length ?? 0) > 0
   )
 })
 const copilotNoSuggestions = computed(() => {
@@ -563,12 +584,13 @@ function openTagM365(m: WorklistM365Session) {
     credits: m.credits,
   }
 }
-function openTagBulk(sel: { sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number }) {
+function openTagBulk(sel: { sessions: string[]; unaccounted: string[]; m365_sessions: string[]; count: number; cost_usd: number; openai_credits?: number }) {
   tagSession.value = {
     session_id: '',
     instance_id: null,
     tool: 'claude-code',
     cost_usd: sel.cost_usd,
+    openai_credits: sel.openai_credits,
     tokens: 0,
     last_event: '',
     project_id: null,
@@ -594,6 +616,7 @@ function openTagUnaccounted(u: WorklistDay) {
     assign_url: `/api/v1/me/unaccounted/${u.id}/assign`,
     subject_kind: 'day',
     subject_label: u.day,
+    openai_credits: u.openai_credits,
   }
 }
 const tagSavedNote = ref<string | null>(null)
@@ -665,6 +688,25 @@ async function onAssignmentsChanged() {
         >Copilot usage may be incomplete</UiBadge>
       </div>
 
+      <p v-if="data.codex && resolvedLane === 'usage'" class="text-xs text-carbon-3" data-testid="my-codex-usage">
+        OpenAI Codex · {{ fmtTokens(data.codex.tokens) }} tokens ·
+        <template v-if="(data.codex.attributed_usd ?? data.codex.estimated_usd) !== null">
+          {{ fmtUsd(data.codex.attributed_usd ?? data.codex.estimated_usd) }} ·
+        </template>
+        {{ CODEX_PRICING_LABEL[data.codex.pricing ?? 'rate-unavailable'] }}.
+        <template v-if="data.codex.openai_credit_estimate != null">
+          Estimated {{ fmtProviderDayAmount(0, data.codex.openai_credit_estimate) }}.
+        </template>
+        Provider reconciliation pending.
+      </p>
+      <p v-if="data.codex_provider && resolvedLane === 'usage'" class="text-xs text-carbon-3" data-testid="my-codex-provider">
+        OpenAI Codex · Provider-recorded remainder
+        <template v-if="data.codex_provider.cost_usd !== null || data.codex_provider.credits !== null">
+          · {{ fmtProviderDayAmount(data.codex_provider.cost_usd ?? 0, data.codex_provider.credits ?? undefined) }}
+        </template>
+        <template v-if="data.codex_provider.tokens !== null"> · {{ fmtTokens(data.codex_provider.tokens) }} tokens</template>
+      </p>
+
       <MyAiCards
         v-if="ai.on.value"
         :data="ai.data.value"
@@ -717,7 +759,7 @@ async function onAssignmentsChanged() {
       <UiCard data-testid="trend-card">
         <div class="flex items-center justify-between mb-2">
           <UiEyebrow>
-            Daily spend · attributed telemetry · last {{ windowDays }}d
+            Daily spend · attributed · last {{ windowDays }}d
             <InfoDot label="About the daily spend window">
               Rolls with the days, independent of the month presets above.
               <NuxtLink to="/help#utc-days" class="underline" data-testid="help-link-utc">Days are UTC</NuxtLink>
@@ -756,7 +798,7 @@ async function onAssignmentsChanged() {
             :open-day="openDay"
             offer-table
             selectable
-            empty-label="No telemetry-observed spend in this window: provider-recorded days are listed below, not charted here."
+            empty-label="No attributed spend in this window."
             @select-day="openDayPanel"
           />
         </div>
@@ -907,13 +949,27 @@ async function onAssignmentsChanged() {
 
         <div class="space-y-4">
           <InsightTrials v-if="data.trials?.length" :trials="data.trials" :stopping="trying" @stop="stopTrial" />
+          <UsageMyCampaigns />
+          <p
+            v-if="data.finops_sees_insights"
+            class="text-[12px] text-carbon-2 bg-brand-vision-sheer border border-brand-vision/30 rounded-md px-3 py-2"
+            data-testid="finops-sees-insights"
+          >
+            Your organisation's FinOps team can see your practice insights.
+          </p>
           <UiCard v-if="data.insights.length" accent="vision" data-testid="insights-card">
             <UiEyebrow>Observed in your usage</UiEyebrow>
             <p class="text-[11px] text-carbon-3 mt-1 mb-3">
               Patterns from your own last 28 days
               <InfoDot label="About these insights">
-                Entirely optional and dismissible, and never visible to anyone else. Insights stay
-                self-visible; manager depth never sees behavioural findings.
+                <template v-if="data.finops_sees_insights">
+                  Entirely optional and dismissible. Your organisation's FinOps team can see your practice
+                  insights, and each time they open them it is recorded; managers never see them.
+                </template>
+                <template v-else>
+                  Entirely optional and dismissible, and never visible to anyone else. Insights stay
+                  self-visible; manager depth never sees behavioural findings.
+                </template>
               </InfoDot>
             </p>
             <div class="space-y-3">
@@ -1043,8 +1099,8 @@ async function onAssignmentsChanged() {
                 :style="{ width: `${(Number(r.mine_usd) / whereMax) * 100}%` }"
               />
             </span>
-            <span class="flex-none w-[90px] text-right text-[13px] font-bold text-carbon" style="font-variant-numeric: tabular-nums">
-              {{ fmtUsd(r.mine_usd) }}
+            <span class="flex-none w-[90px] text-right text-[13px] font-bold text-carbon" style="font-variant-numeric: tabular-nums" :data-testid="`where-amount-${r.code}`">
+              {{ rowAmountText(r.mine_usd, splitFor(r.project_id), splitTotalFor(r.project_id)) }}
             </span>
             <span class="flex-none w-[170px] text-right">
               <TotalsFreshnessChip v-if="!r.assigned" :freshness="r.totals_freshness" class="justify-end mb-0.5" />
@@ -1052,14 +1108,15 @@ async function onAssignmentsChanged() {
                 v-if="!r.assigned"
                 :usd="Number(r.project_total_usd)"
                 :budget-usd="rowBudgetUsd(r)"
-                :projected-usd="rowProjection(r)"
+                :projected-usd="rowUnpriced(r.project_id) ? null : rowProjection(r)"
                 :month-end="monthEndLabel"
+                :lower-bound="rowUnpriced(r.project_id)"
               />
             </span>
             <ul v-if="splitFor(r.project_id).length" class="w-full flex flex-wrap gap-x-3 text-[11.5px] text-carbon-2" data-testid="where-tools">
               <li v-for="t in splitFor(r.project_id)" :key="t.tool" class="inline-flex items-center gap-1">
                 <span class="inline-block w-2 h-2 rounded-full" :style="{ background: AI_COLOUR[t.tool] }" aria-hidden="true" />
-                {{ AI_TOOL_LABEL[t.tool] }} {{ fmtUsd(t.usd) }}
+                {{ AI_TOOL_LABEL[t.tool] }} {{ toolAmountText(t) }}
               </li>
             </ul>
           </div>
@@ -1094,8 +1151,8 @@ async function onAssignmentsChanged() {
                 :style="{ width: `${(Number(whereItWent.untagged_usd) / whereMax) * 100}%` }"
               />
             </span>
-            <span class="flex-none w-[90px] text-right text-[13px] font-bold text-carbon" style="font-variant-numeric: tabular-nums">
-              {{ fmtUsd(whereItWent.untagged_usd) }}
+            <span class="flex-none w-[90px] text-right text-[13px] font-bold text-carbon" style="font-variant-numeric: tabular-nums" data-testid="where-amount-untagged">
+              {{ rowAmountText(whereItWent.untagged_usd, splitFor(null), splitTotalFor(null)) }}
             </span>
             <span class="flex-none w-[170px] text-right">
               <BudgetStateCell :usd="Number(whereItWent.untagged_usd)" />
@@ -1103,7 +1160,7 @@ async function onAssignmentsChanged() {
             <ul v-if="splitFor(null).length" class="w-full flex flex-wrap gap-x-3 text-[11.5px] text-carbon-2" data-testid="where-tools">
               <li v-for="t in splitFor(null)" :key="t.tool" class="inline-flex items-center gap-1">
                 <span class="inline-block w-2 h-2 rounded-full" :style="{ background: AI_COLOUR[t.tool] }" aria-hidden="true" />
-                {{ AI_TOOL_LABEL[t.tool] }} {{ fmtUsd(t.usd) }}
+                {{ AI_TOOL_LABEL[t.tool] }} {{ toolAmountText(t) }}
               </li>
             </ul>
           </div>
@@ -1214,6 +1271,25 @@ async function onAssignmentsChanged() {
             >
               IDE activity reported on a different measure
             </p>
+            <p
+              v-if="copilotEng.surfaces?.mode === 'money'"
+              class="text-[11px] text-carbon-2 mt-3"
+              data-testid="engagement-copilot-surfaces"
+            >
+              <span class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 mr-2">Where it was spent</span>
+              <span v-for="(s, i) in copilotEng.surfaces.items" :key="s.surface" :data-testid="`engagement-copilot-surface-${s.surface}`">
+                <template v-if="i > 0"> · </template>{{ s.label }} {{ fmtUsd(s.usd) }}
+              </span>
+            </p>
+            <p
+              v-else-if="copilotEng.surfaces?.mode === 'labels'"
+              class="text-[11px] text-carbon-2 mt-3"
+              data-testid="engagement-copilot-surfaces"
+            >
+              <span class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 mr-2">Used</span>
+              {{ copilotEng.surfaces.items.map((s) => s.label).join(', ') }}
+              <span class="text-carbon-3">(GitHub prices the person, not each surface)</span>
+            </p>
             <template v-if="copilotLanguages.length">
               <div class="flex items-center gap-2 mt-3">
                 <span class="text-[10px] font-bold uppercase tracking-wide text-carbon-3 w-[64px]">Languages</span>
@@ -1244,6 +1320,14 @@ async function onAssignmentsChanged() {
           </p>
           <p v-else class="text-xs text-carbon-3 italic py-6 text-center" data-testid="engagement-copilot-empty">
             No Copilot activity in this window.
+          </p>
+        </UiCard>
+
+        <UiCard v-if="codexEng" data-testid="engagement-codex">
+          <UiEyebrow>Codex: what the spend was</UiEyebrow>
+          <p class="text-sm text-carbon-2 mt-2" data-testid="engagement-codex-lede">
+            {{ codexEng.sessions }} session{{ codexEng.sessions === 1 ? '' : 's' }} ·
+            {{ codexEng.active_days }} active day{{ codexEng.active_days === 1 ? '' : 's' }}
           </p>
         </UiCard>
       </div>

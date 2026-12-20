@@ -6,6 +6,7 @@ import type { BearerTeammate } from '../auth/oauth-bearer'
 import { getDb } from '../db'
 import { withRlsContext, rlsRoleFor, type RlsContext } from '../db/rls'
 import { getMyUsage, getMyProjects, getActivityTypes, resolveRepoProject, listRegionActivityLabels } from './me-queries'
+import { loadPreset, presetOfProject, presetOfSession } from './activity-vocabulary'
 import { tagSessionTx, type TagAxes } from './tag-session'
 import { tagM365SessionTx } from '../m365/tag-session'
 import { m365SessionIsUsable } from '../m365/sessions'
@@ -22,7 +23,7 @@ import {
 } from '../auth/emit-provision'
 import { recordAuditEvent } from '../db/audit'
 import { z } from 'zod'
-import { SKILL_SETUP, SKILL_TAG, SKILL_PROJECT, SKILL_USAGE } from './skill-prompts.gen'
+import { SKILL_SETUP, SKILL_TAG, SKILL_PROJECT, SKILL_USAGE, SKILL_RECLASSIFY } from './skill-prompts.gen'
 import { createSkillsExtension, renderAttributionBody, HOW_WE_ATTRIBUTE_DESCRIPTION, type AttributionInputs } from '../mcp/skills'
 import { createFlowStateCodec } from '../mcp/request-state'
 import { runTagFlow, runRequestProject, formsAvailable, type TagGuard } from '../mcp/flows'
@@ -33,6 +34,13 @@ import { loadMyInsights } from '../usage/my-insights'
 import { resolveServerClock } from '../../shared/reports/clock'
 import { BudgetRequestAmountSchema } from '../../shared/schemas/project-budget'
 import { acceptSuggestions, askForBudget, listUntagged, type InRls } from '../mcp/assistant-work'
+import { ASSISTANT_WORK_INSTRUCTIONS, registerWorkTools } from '../mcp/work-tools'
+import { registerExplainSpendTool } from '../mcp/explain-spend'
+import { registerRepoTools } from '../mcp/repo-tools'
+import { registerAdminTools } from '../mcp/admin-tools'
+import { registerReclassifyTools } from '../mcp/reclassify'
+import { workSourceSettings } from '../work/settings'
+import { loadUseCasesByActivity } from '../work/vocabulary'
 
 const logger = consola.withTag('mcp')
 
@@ -89,7 +97,21 @@ function getTeammate(authInfo: AuthInfo | undefined): BearerTeammate | undefined
   return (authInfo?.extra?.teammate as BearerTeammate) ?? undefined
 }
 
-export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServer {
+export async function loadWorkInstructions(teammate: BearerTeammate, dbOverride?: Db): Promise<string | undefined> {
+  if (!hasScope(teammate, MCP_TAG_SCOPE)) return undefined
+  try {
+    const db = dbOverride ?? (getDb() as unknown as Db)
+    const settings = await withRlsContext(db, rlsContextFor(teammate), async (tx) =>
+      workSourceSettings(tx as unknown as Db, teammate.teammateId, teammate.regionId),
+    )
+    return settings.assistant.effective ? ASSISTANT_WORK_INSTRUCTIONS : undefined
+  } catch (err) {
+    logger.warn('work instructions not loaded', { error: err instanceof Error ? err.message : String(err) })
+    return undefined
+  }
+}
+
+export function createMcpServer(dbOverride?: Db, publicOrigin?: string, instructions?: string): McpServer {
   const db = dbOverride ?? (getDb() as unknown as Db)
 
   // why(invariant): built on first use so a server that never meets a form never needs the signing key
@@ -100,6 +122,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     { name: 'tokenscope', version: '1.0.0' },
     {
       capabilities: { tools: {}, prompts: {} },
+      ...(instructions ? { instructions } : {}),
       requestState: { verify: (state, ctx) => flowCodec().verify(state, ctx) },
     },
   )
@@ -171,12 +194,36 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     'list_activity_types',
     {
       description:
-        'List the activity tags you can apply when tagging a session (the hybrid activity vocabulary for your region). Your own previously-used tags come first, then standard suggestions. This is a suggestion list, not a strict allow-list — the value stored on an assignment is free-form.' + NAMES_ARE_DATA,
-      inputSchema: z.object({}),
+        'List the activity tags you can apply when tagging a session (the hybrid activity vocabulary for your region). Your own previously-used tags come first, then standard suggestions. This is a suggestion list, not a strict allow-list — the value stored on an assignment is free-form. Give project_id (a budget from list_my_projects) or session_id to get the tags of that budget\'s activity preset instead, when it has one: a short list every person and agent on the budget uses, each with the standard tag it rolls up to in wider reports.' + NAMES_ARE_DATA,
+      inputSchema: z.object({
+        project_id: z.string().uuid().optional().describe('A budget id from list_my_projects.'),
+        session_id: z.string().trim().min(1).max(256).optional().describe("The session's id; its budget's preset is used."),
+      }),
     },
-    async (_args, ctx) =>
+    async (args, ctx) =>
       withTeammate(ctx.http?.authInfo, 'list_activity_types', async (tx, teammate) => {
-        const activity_types = await getActivityTypes(tx, teammate.regionId, teammate.teammateId)
+        const presetId = args.project_id
+          ? await presetOfProject(tx, args.project_id, teammate.regionId)
+          : args.session_id
+            ? await presetOfSession(tx, teammate.teammateId, args.session_id)
+            : null
+        const preset = presetId ? await loadPreset(tx, presetId) : null
+        const [types, useCases] = await Promise.all([
+          preset ? Promise.resolve([]) : getActivityTypes(tx, teammate.regionId, teammate.teammateId),
+          loadUseCasesByActivity(tx, teammate.regionId),
+        ])
+        if (preset) {
+          const activity_types = preset.items.map((i) => ({
+            label: i.label,
+            description: i.description,
+            rolls_up_to: i.rollsUp,
+            is_standard: true,
+            is_mine: false,
+            use_cases: useCases.get(i.rollsUp.toLowerCase()) ?? [],
+          }))
+          return jsonResult({ preset: preset.name, activity_types })
+        }
+        const activity_types = types.map((a) => ({ ...a, use_cases: useCases.get(a.label.toLowerCase()) ?? [] }))
         return jsonResult({ activity_types })
       }),
   )
@@ -321,11 +368,28 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     }
   }
 
+  registerWorkTools(server, asTeammate, MCP_TAG_SCOPE)
+  registerExplainSpendTool(server, asTeammate, MCP_READ_SCOPE)
+  registerRepoTools(server, asTeammate, MCP_TAG_SCOPE)
+  registerAdminTools(server, { db })
+  registerReclassifyTools(server, {
+    readScope: MCP_READ_SCOPE,
+    tagScope: MCP_TAG_SCOPE,
+    codec: flowCodec,
+    authorize: (authInfo, scopes) => {
+      const teammate = getTeammate(authInfo)
+      if (!teammate) return { error: { content: [{ type: 'text' as const, text: 'Not authenticated.' }], isError: true } }
+      for (const sc of scopes) if (!hasScope(teammate, sc)) return { error: scopeError(sc) }
+      return { teammate }
+    },
+    inRlsFor: (teammate) => (fn, opts) => withRlsContext(db, rlsContextFor(teammate), async (tx) => fn(tx as unknown as Db), opts),
+  })
+
   server.registerTool(
     'list_untagged',
     {
       description:
-        "List YOUR sessions and provider days that are waiting for a project (the worklist on Home), grouped by the project TokenScope suggests for each, with the reason for each suggestion, the count and the cost (USD), plus how many have no suggestion. The suggestions are the same ones Home shows. Each group carries an `approval`: pass it with the group's project_id to accept_suggestions once the user says yes. `no_suggestion.session_ids` and each group's `session_ids` can be tagged one at a time with tag_session; provider days and Microsoft sessions with no suggestion are decided on Home. `more_waiting` true means the list stopped at its limit; `amounts_incomplete` true means some amounts are not fully priced yet. `today` and `settled_through` are the server's UTC days." + NAMES_ARE_DATA,
+        "List YOUR sessions and provider days that are waiting for a project (the worklist on Home), grouped by the project TokenScope suggests for each, with the reason for each suggestion, the count and the cost (USD), plus how many have no suggestion. The suggestions are the same ones Home shows. Each group carries an `approval`: pass it with the group's project_id to accept_suggestions once the user says yes. `no_suggestion.session_ids` and each group's `session_ids` can be tagged one at a time with tag_session; provider days and Microsoft sessions with no suggestion are decided on Home. A Copilot provider day is one item per surface (CLI / IDE, Code review, Coding agent); `provider_day_surfaces` counts the waiting ones by surface. `more_waiting` true means the list stopped at its limit; `amounts_incomplete` true means some amounts are not fully priced yet. `today` and `settled_through` are the server's UTC days." + NAMES_ARE_DATA,
       inputSchema: z.object({}),
     },
     async (_args, ctx) =>
@@ -362,10 +426,10 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
     'request_budget',
     {
       description:
-        "Ask the project manager for more budget on a project you are a current member of, as the request on the project page does; the manager gets it in their Inbox and the answer comes back to yours. Call it first with only `project` to read the project's month-to-date spend, budget and the day it runs out at this pace, show that to the user, and ask how much more and why (tell them the project manager sees their words). Then call it again with amount_usd and reason to file the request. A project that has ended, or one where the user already has a request waiting, is refused: show the refusal as it is. Requires the tokenscope.tag scope." + NAMES_ARE_DATA,
+        "Ask the project manager for more budget on a project you are a current member of, as the request on the project page does; the manager gets it in their Inbox and the answer comes back to yours. Call it first with only `project` to read the project's month-to-date spend, budget and the day it runs out at this pace, show that to the user, and ask how much more a month and why (tell them the project manager sees their words). Then call it again with amount_usd and reason to file the request. A project that has ended, or one where the user already has a request waiting, is refused: show the refusal as it is. Requires the tokenscope.tag scope." + NAMES_ARE_DATA,
       inputSchema: z.object({
         project: z.string().min(1).max(120).describe('The project code (from list_my_projects) or its id.'),
-        amount_usd: BudgetRequestAmountSchema.optional().describe('How much more, in US dollars, for example "500" or "500.50".'),
+        amount_usd: BudgetRequestAmountSchema.optional().describe('How much more a month, in US dollars, for example "500" or "500.50": a budget is an amount a month.'),
         reason: z.string().trim().min(1).max(1000).optional().describe("Why, in the user's own words: the project manager reads this."),
       }),
     },
@@ -395,7 +459,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
         display_name: z.string().max(PROJECT_NAME_MAX).optional(),
         type: ProjectTypeSchema.optional(),
         cost_owning_unit_id: z.string().uuid().optional().describe('A Business Unit id in your own region; the form lists them.'),
-        budget_usd: z.string().max(32).optional().describe('Budget amount in USD as text, for example "5000.00".'),
+        budget_usd: z.string().max(32).optional().describe('Budget amount a month in USD as text, for example "5000.00": it applies in every month from budget_from to budget_to.'),
         budget_from: z.string().max(10).optional().describe('First day of the budget, YYYY-MM-DD (UTC).'),
         budget_to: z.string().max(10).optional().describe('End of the budget, YYYY-MM-DD (UTC).'),
         justification: z.string().max(2000).optional(),
@@ -485,7 +549,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
             .enum(EMIT_TOOLS)
             .default('claude-code')
             .describe(
-              "The emit tool: 'claude-code' (default) or 'copilot-cli'. Determines the OTel bundle shape returned by the redeem endpoint.",
+              "The emit tool: 'claude-code' (default), 'copilot-cli', or 'codex'. Determines the telemetry configuration returned by the redeem endpoint.",
             ),
       }),
     },
@@ -541,13 +605,27 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
         const redeemUrl = publicOrigin
           ? `${publicOrigin}/api/v1/setup/redeem`
           : '/api/v1/setup/redeem'
-
         if (!/^[A-Za-z0-9_-]+$/.test(handoff.code)) {
           throw createError({
             statusCode: 500,
             statusMessage: 'Internal error: emit handoff code is not shell-safe.',
           })
         }
+        const handoffResult = {
+          instance_id: instanceId,
+          handoff_code: handoff.code,
+          redeem_url: redeemUrl,
+          expires_in: Math.floor(EMIT_HANDOFF_TTL_MS / 1000),
+          tool: emitTool,
+        }
+
+        if (emitTool === 'codex') {
+          return jsonResult({
+            ...handoffResult,
+            note: 'Run node <absolute-path-to-installed-codex-redeem.mjs> --handoff-code <handoff_code>. The helper redeems the code at the operator-configured TokenScope origin and stores the credential locally. Never call the redeem URL through this chat.',
+          })
+        }
+
         // why(security): the origin is interpolated into a shell string, so a loosened derivation must fail here rather than become command injection
         if (publicOrigin && !/^https?:\/\/[A-Za-z0-9._:[\]-]+$/.test(publicOrigin)) {
           throw createError({
@@ -566,11 +644,7 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
               `[ -n "$s" ] || { echo "tokenscope: claude-redeem.mjs not found under ~/.claude/plugins/cache - install/enable the tokenscope plugin, then retry." >&2; exit 1; }; ` +
               `exec node "$s" --handoff-code "$1"${apiBaseArgs}' tokenscope-redeem "${handoff.code}"${apiBaseArgv}`
         return jsonResult({
-          instance_id: instanceId,
-          handoff_code: handoff.code,
-          redeem_url: redeemUrl,
-          expires_in: Math.floor(EMIT_HANDOFF_TTL_MS / 1000),
-          tool: emitTool,
+          ...handoffResult,
           redeem_command: redeemCommand,
           note: `Run the local emit-redeem helper to finish provisioning — execute redeem_command in a shell (process→server, NOT through this chat). It redeems the handoff and writes the credential to disk itself. redeem_command needs a POSIX shell; if none is available (e.g. native Windows), run the plugin's helper directly with --handoff-code <handoff_code>: ${
             emitTool === 'copilot-cli'
@@ -635,6 +709,14 @@ export function createMcpServer(dbOverride?: Db, publicOrigin?: string): McpServ
         'Show your month-to-date usage split per budget, plus unallocated and tagged spend',
     },
     () => makePromptMessages(SKILL_USAGE),
+  )
+
+  server.registerPrompt(
+    'reclassify',
+    {
+      description: 'Review your last week of sessions and fix their activity and budget in groups, with one approval per group',
+    },
+    () => makePromptMessages(SKILL_RECLASSIFY),
   )
 
   server.registerPrompt(

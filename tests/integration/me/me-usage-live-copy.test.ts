@@ -17,7 +17,7 @@ import { liveOf } from '../../../server/usage/m365-lane'
 import { completeProjectSpend, completeTeammateModelMix, projectTotalsBasis } from '../../../server/usage/complete-spend'
 import { myToolProjectSpend } from '../../../server/usage/me-tool-spend'
 import { getMyUsage } from '../../../server/utils/me-queries'
-import { getMyToolGaps } from '../../../server/utils/me-lens'
+import { getMyDeclaredPersonal, getMyToolGaps } from '../../../server/utils/me-lens'
 
 let t: TestDb
 let ids: KnownOutcomeIds
@@ -48,6 +48,7 @@ async function readAll(db: Db, mtdGate: RollupGate, pageGate: RollupGate, page: 
     toolSpend: await myToolProjectSpend(db, ids.alice, MTD, mtdGate, { withM365: false }),
     usage: await getMyUsage(db, ids.alice, KO_NOW, mtdGate),
     toolGaps: await getMyToolGaps(db, ids.alice, KO_NOW, mtdGate),
+    declared: await getMyDeclaredPersonal(db, ids.alice, KO_NOW, mtdGate),
     projectTotals: [...(await completeProjectSpend(db, page, {
       projectIds: [ids.projScholarship, ids.projDeliveryx],
       rollup: await projectTotalsBasis(db, NOW_ISO, page),
@@ -86,6 +87,9 @@ beforeAll(async () => {
     VALUES (${bobInst!.id}::uuid, ${ids.bob}::uuid, ${ids.regionApac}::uuid, ${ids.uApacDelivery}::uuid,
             ${ids.uApacDelivery}::uuid, ${ids.projDeliveryx}::uuid, 'claude-code', 'claude-sonnet-4-6',
             'input', 1000, 7, 'tier-1', 'estimated', ${`${TODAY}T05:30:00Z`}::timestamptz, 'conv-live-copy-other')`
+  await t.client`INSERT INTO personal_subscription_declaration
+      (teammate_id, tool, subscription_type, monthly_cost_usd, declared_at)
+    VALUES (${ids.alice}::uuid, 'claude-code', 'max', 200, ${`${shift(TODAY, -3)}T00:15:00Z`}::timestamptz)`
   await buildUsageRollup(t.db)
 }, 300_000)
 
@@ -111,6 +115,8 @@ describe('My usage live copy (issue 814)', () => {
           expect(viaView.projectTotals.map(([id]) => id)).toEqual([ids.projScholarship, ids.projDeliveryx].sort())
           expect(viaView.daily.totalUsd).toBeGreaterThan(0)
           expect(viaView.claude.activeDays).toBeGreaterThan(0)
+          expect(viaView.declared.map((d) => d.tool)).toEqual(['claude-code'])
+          expect(Number(viaView.declared[0]!.usage_mtd_usd)).toBeGreaterThan(0)
         })
       })
     }
@@ -129,6 +135,37 @@ describe('My usage live copy (issue 814)', () => {
     expect(claude.activeDays).toBeGreaterThan(0)
     const byTool = Object.fromEntries(direct.filter((r) => r.tool !== null).map((r) => [r.tool, Number(r.usd)]))
     expect(Object.fromEntries(claude.surfaces.map((x) => [x.tool, x.usd]))).toEqual(byTool)
+  })
+
+  // why(invariant): on the first UTC day of a month nothing is settled inside the month, so the whole month is live and must still read the copy.
+  const DECLARED_GATES: Record<string, RollupGate> = {
+    'settled days and a live today': GATES['today live']!,
+    'a month with no settled day yet': { settledThrough: shift(MONTH_START.slice(0, 10), -1), todayUtc: TODAY },
+  }
+  it.each(Object.entries(DECLARED_GATES))("the declared-personal usage reads today's rows from the copy when the request holds one: %s", async (_name, gate) => {
+    await t.db.transaction(async (txIn) => {
+      const tx = txIn as unknown as Db
+      await tx.execute(sql`SET TRANSACTION ISOLATION LEVEL REPEATABLE READ`)
+      const [g] = await withLiveCopy(tx, ids.alice, [gate], [MTD])
+      expect(g?.live).toBeDefined()
+      const before = await getMyDeclaredPersonal(tx, ids.alice, KO_NOW, g!)
+      const [inst] = [...(await tx.execute<{ id: string }>(sql`
+        SELECT instance_id::text AS id FROM attribution_record WHERE teammate_id = ${ids.alice}::uuid LIMIT 1`))]
+      await tx.execute(sql`
+        INSERT INTO attribution_record
+          (instance_id, teammate_id, region_id, org_unit_id, cost_owning_unit_id, project_id,
+           tool, model, token_type, tokens, cost_usd, fidelity_tier, cost_basis, ts_event, claude_session_id)
+        VALUES (${inst!.id}::uuid, ${ids.alice}::uuid, ${ids.regionApac}::uuid, ${ids.uApacCto}::uuid,
+                ${ids.uApacCto}::uuid, NULL, 'claude-code', 'claude-sonnet-4-6',
+                'input', 1000, 17, 'tier-1', 'estimated', ${`${TODAY}T06:30:00Z`}::timestamptz, 'conv-live-copy-after')`)
+      try {
+        expect(await getMyDeclaredPersonal(tx, ids.alice, KO_NOW, g!), 'the copy was taken before the write').toEqual(before)
+        const viaView = await getMyDeclaredPersonal(tx, ids.alice, KO_NOW, gate)
+        expect(Number(viaView[0]!.usage_mtd_usd)).toBeCloseTo(Number(before[0]!.usage_mtd_usd) + 17, 2)
+      } finally {
+        await tx.execute(sql`DELETE FROM attribution_record WHERE claude_session_id = 'conv-live-copy-after'`)
+      }
+    })
   })
 
   it('the copy holds exactly the view rows of that person over its range', async () => {

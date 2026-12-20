@@ -20,6 +20,7 @@ const LANED: Array<[tool: string, lane: Vendor]> = [
   ['copilot-app', 'copilot'],
   ['copilot-agent', 'copilot-agent'],
   ['m365-copilot', 'microsoft'],
+  ['codex', 'openai'],
   ...NON_CODE_CLAUDE_TOOLS.map((t): [string, Vendor] => [t, t]),
 ]
 

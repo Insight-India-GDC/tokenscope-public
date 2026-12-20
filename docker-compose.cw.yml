@@ -16,6 +16,8 @@ services:
     ports: !reset []
   synthetic-anthropic-api:
     ports: !reset []
+  synthetic-openai-api:
+    ports: !reset []
 
 networks:
   default:

@@ -1,0 +1,993 @@
+{
+  "files": {
+    "app/pages/admin/policies/provider-governance.vue": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "money": 2,
+        "triggerRepull": 4
+      }
+    },
+    "server/admin/adoption.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/admin/overview.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/ai-budget/forecast-loader.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/ai-budget/unit-forecast.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/alerts/base-allowance.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/api/v1/admin/diagnostics/costing.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "rungRows": 1
+      }
+    },
+    "server/api/v1/admin/diagnostics/governance-unresolved.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "(module)": 4,
+        "bySource": 3
+      }
+    },
+    "server/api/v1/admin/diagnostics/index.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "rows": 1
+      }
+    },
+    "server/api/v1/admin/diagnostics/instance-telemetry.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "ledgerRows": 1
+      }
+    },
+    "server/api/v1/admin/governance/personal-subscriptions.get.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/api/v1/admin/projects.get.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/api/v1/admin/projects/[id].delete.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "refs": 1
+      }
+    },
+    "server/api/v1/admin/rate-cards/index.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/admin/reconciliation/enterprises/[id].patch.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "months": 1
+      }
+    },
+    "server/api/v1/admin/reconciliation/records.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "countRows": 1,
+        "dataRows": 1,
+        "summaryRows": 1,
+        "teammateClause": 1
+      }
+    },
+    "server/api/v1/admin/regions/[id].delete.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "counts": 1
+      }
+    },
+    "server/api/v1/admin/teammates.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/admin/usage-flags.get.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "sessions": 1
+      }
+    },
+    "server/api/v1/instances/[instanceId]/health.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/me/ai-budget.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/me/home.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/me/over-emission.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/me/provisional-instances.get.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/api/v1/me/sessions/[sid]/index.get.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/api/v1/me/tag-projects.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/me/usage.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/reports/cost-centres/[ccId]/reporting-lines.get.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/api/v1/reports/meta.get.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/auth/confirm-instance.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "moved": 1,
+        "retired": 1
+      }
+    },
+    "server/auth/first-use.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "makeDaysTaggable": 1
+      }
+    },
+    "server/billed/billed-series.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/billed/billed-settled.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/billed/billed-unit-reader.ts": {
+      "class": "to-migrate",
+      "count": 6
+    },
+    "server/billed/billed-unit-writer.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "line": 1,
+        "markBilledPlacementMoves": 1,
+        "rebuildBillMonth": 6,
+        "rebuildMicrosoftMonth": 2,
+        "rows": 1
+      }
+    },
+    "server/db/advisory-lock.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "LOCK_NAMESPACE": 1
+      }
+    },
+    "server/db/conversation-key.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "conversationKeyExpr": 1,
+        "unallocatedConversationSpendExpr": 1
+      }
+    },
+    "server/db/person-facts.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "m365OnlyPersonSql": 1
+      }
+    },
+    "server/diagnostics/provider-wire-probe.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "rows": 4,
+        "scan": 3
+      }
+    },
+    "server/finops/campaign-data.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/finops/detail.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/finops/snapshot.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/governance/copilot-overage-allocation.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "month": 1,
+        "rows": 2
+      }
+    },
+    "server/governance/recompute.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "candidates": 1,
+        "left": 1,
+        "periods": 1,
+        "rows": 1,
+        "values": 1
+      }
+    },
+    "server/governance/recording-readiness.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/governance/rehome-spend.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "plannedMonths": 1,
+        "rows": 1
+      }
+    },
+    "server/governance/reporting-snapshot.ts": {
+      "class": "to-migrate",
+      "count": 6
+    },
+    "server/identity/personal-removal.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "removalConditions": 6
+      }
+    },
+    "server/m365/microsoft-page.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/m365/people.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "afterCreditPriceChange": 1,
+        "dropM365Rollup": 1,
+        "writeRestOfDaySql": 1
+      }
+    },
+    "server/mcp/reclassify.ts": {
+      "class": "to-migrate",
+      "count": 5
+    },
+    "server/projects/budget-end.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/projects/budget-suggestion.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/projects/close-out.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/projects/getting-started-load.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/reconciliation/adapters/github-app-billing.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 1
+      }
+    },
+    "server/reconciliation/engine.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "historyKey": 1,
+        "known": 1,
+        "oneLine": 1,
+        "retired": 4,
+        "rows": 19,
+        "same": 1,
+        "stored": 1,
+        "telemetryFilter": 1,
+        "updated": 1,
+        "writeLineAlone": 1
+      }
+    },
+    "server/reconciliation/placement-bulk.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "dims": 1
+      }
+    },
+    "server/reconciliation/placement-check-read.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "firewall": 1
+      }
+    },
+    "server/reconciliation/placement-store.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "verdict": 1
+      }
+    },
+    "server/reporting/across-regions.ts": {
+      "class": "to-migrate",
+      "count": 9
+    },
+    "server/reporting/cost-centres.ts": {
+      "class": "to-migrate",
+      "count": 13
+    },
+    "server/reporting/engine/billed-axis.ts": {
+      "class": "to-migrate",
+      "count": 5
+    },
+    "server/reporting/engine/chargeback-series.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/reporting/engine/drivers.ts": {
+      "class": "to-migrate",
+      "count": 6
+    },
+    "server/reporting/engine/kpis.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/reporting/engine/pooled-chargeback-axis.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/reporting/engine/reporting-line-axis.ts": {
+      "class": "to-migrate",
+      "count": 7
+    },
+    "server/reporting/engine/scope.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "rollupFrom": 3
+      }
+    },
+    "server/reporting/finance-trust.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/reporting/finance.ts": {
+      "class": "to-migrate",
+      "count": 11
+    },
+    "server/reporting/month-floor.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/reporting/project-chargeback.ts": {
+      "class": "to-migrate",
+      "count": 7
+    },
+    "server/reporting/project-depth.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/reporting/regional.ts": {
+      "class": "to-migrate",
+      "count": 8
+    },
+    "server/reporting/teammate-freshness.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/reporting/teammate.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/usage/ab-decomposition.ts": {
+      "class": "admin-diag",
+      "reason": "admin diagnostic: shows raw rows to an operator, not a spend figure",
+      "labels": {
+        "codingAgentRaw": 2,
+        "computeAbDecomposition": 2,
+        "copilotUsageGap": 1,
+        "firewallTools": 1,
+        "homingLoss": 2,
+        "licenceLanes": 4,
+        "nonCodeSurfaces": 3,
+        "nonCodeSurfacesRaw": 1,
+        "nonCodeToolsList": 2,
+        "quarantine": 1,
+        "sectionAReachingExclusions": 1
+      }
+    },
+    "server/usage/activity-detail.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/usage/activity-list.ts": {
+      "class": "to-migrate",
+      "count": 9
+    },
+    "server/usage/archive-guard.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "rows": 2
+      }
+    },
+    "server/usage/breakdowns.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/usage/budget-spend-lines.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/usage/cache-reads-handoff.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "save": 1,
+        "since": 2
+      }
+    },
+    "server/usage/complete-spend.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "(module)": 14,
+        "insideSweep": 1,
+        "LANE": 1,
+        "LANE_CURRENT": 2,
+        "num": 1,
+        "ROLLUP": 1,
+        "rollupCurrentLive": 1
+      }
+    },
+    "server/usage/consumption.ts": {
+      "class": "to-migrate",
+      "count": 7
+    },
+    "server/usage/context-residency.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/copilot-engagement.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/corroborated-otel.ts": {
+      "class": "to-migrate",
+      "count": 6
+    },
+    "server/usage/counts-towards.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/usage/freshness.ts": {
+      "class": "to-migrate",
+      "count": 3
+    },
+    "server/usage/insights.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/instance-import.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "joined": 1,
+        "stored": 1
+      }
+    },
+    "server/usage/m365-lane.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "rollupLive": 1
+      }
+    },
+    "server/usage/me-live-copy.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "LIVE_VIEW": 1,
+        "made": 1
+      }
+    },
+    "server/usage/me-tool-spend.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/me-usage-window.ts": {
+      "class": "to-migrate",
+      "count": 6
+    },
+    "server/usage/openai-reconciliation.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "changed": 6,
+        "reconcileOpenAiClosedDays": 1
+      }
+    },
+    "server/usage/over-emission-detection.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/usage/over-emission-resolve.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "convRows": 1
+      }
+    },
+    "server/usage/own-choice.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "cells": 1,
+        "changed": 2,
+        "markDaysNotOnProject": 1,
+        "markSessionsNotOnProject": 2,
+        "rebuildSessionsWhereAssigned": 1,
+        "releaseSessionsToLadder": 1,
+        "rows": 2
+      }
+    },
+    "server/usage/project-detail.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/project-outlook-reads.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/project-suggestions.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/provider-day-detail.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/usage/provider-lane-probes.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "e": 8,
+        "found": 2,
+        "out": 1,
+        "records": 1
+      }
+    },
+    "server/usage/provider-lane-readers.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "PROVIDER_LANE_READERS": 17
+      }
+    },
+    "server/usage/rollup-gate.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/usage/session-rows.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/usage/source-writes.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "eventRange": 5,
+        "SOURCE_WRITE_TABLES": 5
+      }
+    },
+    "server/usage/spend/activity.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "who": 2
+      }
+    },
+    "server/usage/spend/surface.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "day": 1,
+        "projectId": 1,
+        "rows": 1,
+        "w": 2
+      }
+    },
+    "server/usage/spend/tier.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "windowEnd": 3
+      }
+    },
+    "server/usage/unaccounted-reconciliation.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "(module)": 2,
+        "LEGACY_VIEW_EXCLUDED_TOOLS": 2,
+        "orphanScope": 5,
+        "parentScope": 1,
+        "placed": 1,
+        "regions": 1,
+        "released": 1,
+        "row": 2,
+        "rows": 1,
+        "surfaceScope": 12,
+        "upserted": 8
+      }
+    },
+    "server/usage/unhomed-causes.ts": {
+      "class": "to-migrate",
+      "count": 5
+    },
+    "server/usage/unpriced-tokens-handoff.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "save": 1
+      }
+    },
+    "server/usage/untagged-worklist.ts": {
+      "class": "to-migrate",
+      "count": 2
+    },
+    "server/usage/usage-unit-daily.ts": {
+      "class": "to-migrate",
+      "count": 4
+    },
+    "server/utils/activity-vocabulary.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/utils/instance-projection.ts": {
+      "class": "to-migrate",
+      "count": 5
+    },
+    "server/utils/me-lens.ts": {
+      "class": "to-migrate",
+      "count": 7
+    },
+    "server/utils/me-queries.ts": {
+      "class": "to-migrate",
+      "count": 12
+    },
+    "server/utils/stale-dismissals.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "archivedSession": 1,
+        "unaccounted": 1
+      }
+    },
+    "server/utils/tag-session.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "cells": 1,
+        "currentActivity": 1,
+        "m365": 1,
+        "notFrozen": 1,
+        "tagSessionTx": 1,
+        "useCase": 1
+      }
+    },
+    "server/utils/tag-unaccounted.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "owned": 1,
+        "sets": 1
+      }
+    },
+    "server/utils/telemetry-verdict.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "server/utils/worklist-bulk.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "frozen": 1,
+        "owned": 2,
+        "restored": 1
+      }
+    },
+    "server/work/place.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 1
+      }
+    },
+    "server/work/relabel.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "cutoff": 1,
+        "rows": 1
+      }
+    },
+    "server/workers/aggregate-rollup.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "dayRows": 2,
+        "ins": 2,
+        "insR": 1,
+        "insS": 1,
+        "written": 1
+      }
+    },
+    "server/workers/analytics-poller.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "deleted": 2,
+        "result": 10,
+        "stale": 1
+      }
+    },
+    "server/workers/archive-ledger.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "eligible": 1,
+        "monthStart": 1,
+        "ref": 1
+      }
+    },
+    "server/workers/archive-provider-lane.ts": {
+      "class": "archive",
+      "reason": "archive, retention or removal proof: reads the tables it moves or deletes",
+      "labels": {
+        "coveredMonths": 7,
+        "end": 1,
+        "g": 1,
+        "leaves": 1,
+        "out": 1,
+        "RETIREMENT_LOCK_ORDER": 8
+      }
+    },
+    "server/workers/attribution-gap.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "regionClause": 1,
+        "reported": 1
+      }
+    },
+    "server/workers/azure-monitor-reader.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "applyManualActivity": 1,
+        "assertProjectFallbackCurrent": 1,
+        "fillEmittingIdentity": 1,
+        "ins": 2,
+        "rb": 1,
+        "rows": 2,
+        "spanKey": 1,
+        "updated": 5,
+        "wmRows": 1
+      }
+    },
+    "server/workers/copilot-bill.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "pruned": 10,
+        "result": 9
+      }
+    },
+    "server/workers/copilot-pool-bill.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "insertRow": 1,
+        "residualFinal": 2
+      }
+    },
+    "server/workers/governance-key-backfill.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "actualSpendCandidates": 1,
+        "actualSpendResolved": 1,
+        "GOVERNANCE_KEY_BACKFILL_BATCH": 2,
+        "idList": 2,
+        "pendingPlacementResolved": 2,
+        "reconciliationRecordResolved": 2,
+        "reconRecordCandidates": 1,
+        "reconRecordEnterpriseResolved": 2,
+        "reconRecordGithubMarked": 2,
+        "reconRecordOrgResolved": 1
+      }
+    },
+    "server/workers/heartbeat-coverage.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 2
+      }
+    },
+    "server/workers/m365-people-pull.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "removed": 2
+      }
+    },
+    "server/workers/mitigation-query.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "gaps": 1
+      }
+    },
+    "server/workers/privileged-identity-cleanup.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "safety": 1
+      }
+    },
+    "server/workers/provider-fact.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "(module)": 6,
+        "rows": 17
+      }
+    },
+    "server/workers/provider-transform-github.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "(module)": 15,
+        "COPILOT_CREDITS_COST_TYPE": 1,
+        "copilotToolForCategory": 3,
+        "isGithubConsumptionSource": 1,
+        "rows": 2
+      }
+    },
+    "server/workers/provider-transform.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "(module)": 18,
+        "anthropic": 1,
+        "days": 1,
+        "deriveMs": 1,
+        "payload": 2,
+        "PRE_226_COST_TYPE": 6,
+        "rows": 1,
+        "trimmed": 1
+      }
+    },
+    "server/workers/reconciliation-gap.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 2
+      }
+    },
+    "server/workers/reconciliation.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 2
+      }
+    },
+    "server/workers/registry.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "joined": 10,
+        "window": 3
+      }
+    },
+    "server/workers/session-gc.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "gone": 1
+      }
+    },
+    "server/workers/usage-rollup.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "cellsSelect": 1,
+        "gone": 1,
+        "lane": 1,
+        "probe": 1,
+        "rebuildSliceSql": 9,
+        "registerTools": 1,
+        "rows": 2,
+        "sessionCellsSelect": 1,
+        "standIns": 1,
+        "upsertFromCells": 1
+      }
+    },
+    "server/workers/velocity-watch.ts": {
+      "class": "writer",
+      "reason": "writes the spend tables (or the pipeline that feeds them); a reader added here is a new statement label and fails",
+      "labels": {
+        "rows": 1
+      }
+    },
+    "shared/reports/provider-measure.ts": {
+      "class": "to-migrate",
+      "count": 1
+    },
+    "shared/reports/types.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "isLegacyReportScope": 2
+      }
+    },
+    "shared/workers/run-field-labels.ts": {
+      "class": "incidental",
+      "reason": "names a table in a lock key, a label, a comment or a relation alias; reads no spend",
+      "labels": {
+        "RUN_FIELD_LABELS": 2
+      }
+    },
+    "server/usage/spend/basis.ts": {
+      "class": "module",
+      "reason": "the spend read layer itself",
+      "labels": {
+        "rows": 1,
+        "placementBasisLateral": 1
+      }
+    }
+  }
+}

@@ -1,4 +1,6 @@
 // @vitest-environment node
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 import { describe, it, expect, beforeAll, afterAll } from 'vitest'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import * as schema from '../../../drizzle/schema'
@@ -375,5 +377,99 @@ describe('tagging guidance (per region, issue 902)', () => {
     const dev = (): Session => ({ teammateId: devAId, email: 'at-dev@x.test', displayName: 'Dev', role: 'developer', regionId: regionA, orgPath: 'ata.svc', issuedAt: new Date().toISOString() })
     await expect(guidanceGet(ev({ method: 'GET', session: dev() }))).rejects.toMatchObject({ statusCode: 403 })
     await expect(guidancePut(ev({ method: 'PUT', body: { body: 'x' }, session: dev() }))).rejects.toMatchObject({ statusCode: 403 })
+  })
+})
+
+describe('a region tag named like a standard activity gives way (issue 1130)', () => {
+  const regionC = '9a1e0000-0000-4000-8000-0000000011c0'
+  const MIGRATION = join(__dirname, '../../../drizzle/migrations/0245_region_activity_gives_way.sql')
+  interface UcRow { label: string; is_active: boolean; activity: string; scope: string | null }
+
+  const names = async () =>
+    ((await listHandler(ev({ method: 'GET', query: `region_id=${regionC}`, session: platformAdmin() }))) as ListResp).activity_types.map(
+      (r) => r.label.trim().toLowerCase(),
+    )
+
+  beforeAll(async () => {
+    await t.client`INSERT INTO region (id, code, display_name) VALUES (${regionC}::uuid, 'at-c', 'AT C')`
+    await t.client`INSERT INTO activity_type (region_id, label, is_standard) VALUES
+      (${regionC}::uuid, 'REVIEW ', FALSE), (${regionC}::uuid, 'design', FALSE), (${regionC}::uuid, 'Firmware', FALSE)`
+    await t.client`INSERT INTO activity_type (region_id, label, is_standard, is_active) VALUES (${regionC}::uuid, 'Rework', FALSE, FALSE)`
+    await t.client`
+      INSERT INTO activity_use_case (activity_type_id, region_id, label, is_standard, is_active)
+      SELECT id, NULL, 'Inactive twin', TRUE, FALSE FROM activity_type WHERE region_id IS NULL AND lower(btrim(label)) = 'review'`
+    const [twin] = await t.client<{ n: number }[]>`
+      SELECT count(*)::int AS n FROM activity_use_case WHERE region_id IS NULL AND label = 'Inactive twin' AND is_active = FALSE`
+    expect(twin!.n).toBe(1)
+    await t.client`
+      INSERT INTO activity_use_case (activity_type_id, region_id, label, is_standard)
+      SELECT id, ${regionC}::uuid, v.label, FALSE
+        FROM activity_type, (VALUES ('PR review'), ('Peer pairing'), ('Inactive twin')) AS v(label)
+       WHERE region_id = ${regionC}::uuid AND lower(btrim(activity_type.label)) = 'review'`
+    await t.client`
+      INSERT INTO activity_use_case (activity_type_id, region_id, label, is_standard)
+      SELECT id, ${regionC}::uuid, 'Board bring-up', FALSE FROM activity_type WHERE region_id = ${regionC}::uuid AND label = 'Firmware'`
+  })
+
+  it('before the migration the colliding names list twice', async () => {
+    const n = await names()
+    expect(n.filter((x) => x === 'review')).toHaveLength(2)
+    expect(n.filter((x) => x === 'design')).toHaveLength(2)
+  })
+
+  it('retires the colliding region tags, moves their use cases, leaves other names alone, and is safe to run again', async () => {
+    const sqlText = readFileSync(MIGRATION, 'utf8')
+    await t.client.unsafe(sqlText)
+    await t.client.unsafe(sqlText)
+
+    const n = await names()
+    expect(n.filter((x) => x === 'review')).toHaveLength(1)
+    expect(n.filter((x) => x === 'design')).toHaveLength(1)
+    expect(n).toContain('firmware')
+    expect(n.filter((x) => x === 'rework')).toHaveLength(2)
+
+    const ucs = await t.client<UcRow[]>`
+      SELECT uc.label, uc.is_active, lower(btrim(a.label)) AS activity, a.region_id::text AS scope
+        FROM activity_use_case uc JOIN activity_type a ON a.id = uc.activity_type_id
+       WHERE uc.region_id = ${regionC}::uuid ORDER BY uc.label`
+    const byLabel = Object.fromEntries(ucs.map((u) => [u.label, u]))
+    expect(byLabel['Peer pairing']).toMatchObject({ activity: 'review', scope: null, is_active: true })
+    expect(byLabel['Inactive twin']).toMatchObject({ activity: 'review', scope: null, is_active: true })
+    expect(byLabel['PR review']).toMatchObject({ scope: regionC, is_active: false })
+    expect(byLabel['Board bring-up']).toMatchObject({ activity: 'firmware', scope: regionC, is_active: true })
+
+    const retired = await t.client`SELECT is_active FROM activity_type WHERE region_id = ${regionC}::uuid AND lower(btrim(label)) IN ('review', 'design')`
+    expect(retired).toHaveLength(2)
+    expect(retired.every((r) => r.is_active === false)).toBe(true)
+  })
+
+  it('a region cannot add or rename a tag to a standard activity name, any spelling (409)', async () => {
+    await expect(
+      createHandler(ev({ method: 'POST', body: { region_id: regionA, label: 'rEWORK' }, session: adminA() })),
+    ).rejects.toMatchObject({ statusCode: 409 })
+    const own = (await createHandler(ev({ method: 'POST', body: { region_id: regionA, label: 'own-name-1130' }, session: adminA() }))) as TagRow
+    await expect(
+      patchHandler(ev({ method: 'PATCH', id: own.id, body: { label: 'Coordination' }, session: adminA() })),
+    ).rejects.toMatchObject({ statusCode: 409 })
+  })
+
+  it('a retired region tag cannot be switched back on', async () => {
+    const [row] = await t.client<{ id: string }[]>`SELECT id::text AS id FROM activity_type WHERE region_id = ${regionC}::uuid AND lower(btrim(label)) = 'design'`
+    await expect(
+      patchHandler(ev({ method: 'PATCH', id: row!.id, body: { is_active: true }, session: platformAdmin() })),
+    ).rejects.toMatchObject({ statusCode: 409 })
+  })
+})
+
+describe('a standard activity cannot be added over an active region tag (issue 1130)', () => {
+  it('create and rename to a name an active region tag has are refused (409)', async () => {
+    await createHandler(ev({ method: 'POST', body: { region_id: regionA, label: 'Zebra stripes' }, session: adminA() }))
+    await expect(
+      createHandler(ev({ method: 'POST', body: { region_id: null, label: 'zebra STRIPES' }, session: platformAdmin() })),
+    ).rejects.toMatchObject({ statusCode: 409 })
+    const g = (await createHandler(ev({ method: 'POST', body: { region_id: null, label: 'zebra-free' }, session: platformAdmin() }))) as TagRow
+    await expect(
+      patchHandler(ev({ method: 'PATCH', id: g.id, body: { label: 'Zebra Stripes' }, session: platformAdmin() })),
+    ).rejects.toMatchObject({ statusCode: 409 })
   })
 })

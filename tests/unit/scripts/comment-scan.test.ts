@@ -28,6 +28,7 @@ describe('countUntaggedComments', () => {
     ['a lint directive', `${DISABLE}\nconsole.log(1)\n`],
     ['a tracked marker', `// ${TAG}(#806): build it\nconst x = 1\n`],
     ['a shebang', '#!/usr/bin/env node\nconst x = 1\n'],
+    ['the sync note the plugin sync check reads', '// SYNC NOTE: Auto-generated copy for standalone copilot-plugin distribution. Source: plugin/scripts/a.mjs.\nconst x = 1\n'],
     ['a test-environment pragma', '// @vitest-environment happy-dom\nconst x = 1\n'],
     ['// inside a string or a regex', "const u = 'http://x'\nconst r = /\\/\\//\n"],
     ['a SQL why block of three lines', 'const q = sql`\n  -- why(perf): a\n  -- b\n  -- c\n  select 1\n`\n'],

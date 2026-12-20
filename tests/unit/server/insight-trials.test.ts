@@ -9,6 +9,13 @@ const CATALOG = [
   { model_pattern: 'sonnet', tier: 'balanced' },
 ] as unknown as CatalogEntry[]
 
+const OPUS_AT_TWICE_SONNET = [
+  { unit: 'input', model: 'claude-opus-4', unit_qty: 1_000_000, unit_cost_usd: 10 },
+  { unit: 'output', model: 'claude-opus-4', unit_qty: 1_000_000, unit_cost_usd: 50 },
+  { unit: 'input', model: 'claude-sonnet', unit_qty: 1_000_000, unit_cost_usd: 5 },
+  { unit: 'output', model: 'claude-sonnet', unit_qty: 1_000_000, unit_cost_usd: 25 },
+]
+
 const cell = (day: string, model: string, cost: number, extra: Partial<InsightCell> = {}): InsightCell => ({
   day,
   tool: 'claude-code',
@@ -67,11 +74,24 @@ describe('buildTrial', () => {
       cell('2026-11-20', 'claude-opus-4', 40),
       cell('2026-11-20', 'claude-sonnet-4', 60),
     ]
-    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, [])
+    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, OPUS_AT_TWICE_SONNET)
     expect(t.ready).toBe(true)
     expect(t.measure).toMatchObject({ before: 0.9, after: 0.4, better: 'down' })
     expect(t.verdict).toBe('working')
     expect(Number(t.saved_usd)).toBeGreaterThan(0)
+  })
+
+  it('claims no saving when no frontier model the person used has a rate line of its own', () => {
+    const settled = addUtcDays(start, TRIAL_DAYS - 1)
+    const cells = [
+      cell('2026-11-05', 'claude-opus-4', 90),
+      cell('2026-11-05', 'claude-sonnet-4', 10),
+      cell('2026-11-20', 'claude-opus-4', 40),
+      cell('2026-11-20', 'claude-sonnet-4', 60),
+    ]
+    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, [])
+    expect(t.verdict).toBe('working')
+    expect(t.saved_usd).toBeNull()
   })
 
   it('a habit that did not move gets no saving', () => {
@@ -117,16 +137,54 @@ describe('trial measures follow their insight', () => {
   })
 
   it('a frontier saving is priced from the model used before, even when none is used after', () => {
-    const lines = [
-      { unit: 'input', model: 'claude-opus-4', unit_qty: 1_000_000, unit_cost_usd: 10 },
-      { unit: 'output', model: 'claude-opus-4', unit_qty: 1_000_000, unit_cost_usd: 50 },
-      { unit: 'input', model: 'claude-sonnet', unit_qty: 1_000_000, unit_cost_usd: 5 },
-      { unit: 'output', model: 'claude-sonnet', unit_qty: 1_000_000, unit_cost_usd: 25 },
-    ]
     const cells = [cell('2026-11-05', 'claude-opus-4', 100), cell('2026-11-20', 'claude-sonnet-4', 100)]
-    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, lines)
+    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, OPUS_AT_TWICE_SONNET)
     expect(t.verdict).toBe('working')
     expect(t.saved_usd).toBe('50.00')
+  })
+
+  it('a frontier model with no rate line of its own saves nothing, so a mixed fortnight saves only on the priced part', () => {
+    const cells = [
+      cell('2026-11-05', 'claude-opus-4', 50),
+      cell('2026-11-05', 'claude-opus-9', 50),
+      cell('2026-11-20', 'claude-sonnet-4', 100),
+    ]
+    const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, OPUS_AT_TWICE_SONNET)
+    expect(t.verdict).toBe('working')
+    expect(t.saved_usd).toBe('25.00')
+  })
+
+  it('prices each frontier model at its own gap, so replacing only unpriced work saves nothing', () => {
+    const own = (model: string, input: number, output: number, cacheRead: number) => [
+      { unit: 'input', model, unit_qty: 1_000_000, unit_cost_usd: input },
+      { unit: 'output', model, unit_qty: 1_000_000, unit_cost_usd: output },
+      { unit: 'cache-read', model, unit_qty: 1_000_000, unit_cost_usd: cacheRead },
+    ]
+    const fortyPercentGap = [...own('claude-opus-4-8', 5, 25, 0.5), ...own('claude-sonnet-4-6', 3, 15, 0.3)]
+    const before = [cell('2026-11-05', 'claude-opus-4-8', 50), cell('2026-11-05', 'claude-opus-9', 50)]
+    for (const [moved, saved] of [['claude-opus-9', null], ['claude-opus-4-8', '20.00']] as const) {
+      const kept = moved === 'claude-opus-9' ? 'claude-opus-4-8' : 'claude-opus-9'
+      const cells = [...before, cell('2026-11-20', kept, 50), cell('2026-11-20', 'claude-sonnet-4-6', 50)]
+      const t = buildTrial({ finding_id: 'frontier-overreliance', started_on: start }, settled, cells, [], CATALOG, fortyPercentGap)
+      expect(t.measure, moved).toMatchObject({ before: 1, after: 0.5 })
+      expect(t.verdict, moved).toBe('working')
+      expect(t.saved_usd, moved).toBe(saved)
+    }
+  })
+
+  it('prices a subagent trial per model too, from subagent work only', () => {
+    const sub = { query_source: 'agent:Explore' }
+    const cells = [
+      cell('2026-11-05', 'claude-opus-4', 50, sub),
+      cell('2026-11-05', 'claude-opus-9', 50, sub),
+      cell('2026-11-20', 'claude-opus-4', 50, sub),
+      cell('2026-11-20', 'claude-sonnet-4', 50, sub),
+      cell('2026-11-20', 'claude-opus-4', 900),
+    ]
+    const t = buildTrial({ finding_id: 'subagents-on-frontier', started_on: start }, settled, cells, [], CATALOG, OPUS_AT_TWICE_SONNET)
+    expect(t.measure).toMatchObject({ before: 1, after: 0.5 })
+    expect(t.verdict).toBe('working')
+    expect(t.saved_usd).toBeNull()
   })
 
   it('the thinking trial reads your own conversation only, not subagents', () => {

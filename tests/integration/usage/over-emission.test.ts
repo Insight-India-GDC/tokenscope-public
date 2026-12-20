@@ -1,6 +1,6 @@
 // @vitest-environment node
 import { describe, it, expect, beforeAll, afterAll, beforeEach } from 'vitest'
-import { randomUUID } from 'node:crypto'
+import { createHash, randomUUID } from 'node:crypto'
 import { startTestDb, stopTestDb, type TestDb } from '../helpers/db'
 import { injectTestSession, type Session } from '../../helpers/auth'
 import * as schema from '../../../drizzle/schema'
@@ -84,6 +84,121 @@ beforeEach(async () => {
 })
 
 describe('over-emission (§A integrity)', () => {
+  it('keeps material Codex estimates out of integrity checks before provider reconciliation', async () => {
+    const codexInstanceId = randomUUID()
+    await t.db.insert(schema.instanceAttestation).values({
+      instanceId: codexInstanceId, principalOid: 'oid-oe', teammateId, tool: 'codex',
+      attestationState: 'unassigned',
+      tsStart: new Date('2026-06-01T00:00:00Z'), regionId, orgUnitId,
+    })
+    await t.db.insert(schema.attributionRecord).values({
+      instanceId: codexInstanceId, claudeSessionId: randomUUID(), teammateId, regionId, orgUnitId,
+      tool: 'codex', model: 'codex-test', tokenType: 'output', tokens: 1000n, costUsd: '500.00',
+      fidelityTier: 'tier-2', costBasis: 'telemetry-only', tsEvent: new Date(`${DAY}T12:00:00.000Z`),
+      sourceRunId: randomUUID(),
+    })
+    await otelSession('claude-no-bill', '500.00')
+
+    const result = await detectOverEmission(t.db, WINDOW)
+    const rows = await t.client<{ tool: string; reason: string }[]>`
+      SELECT tool, reason FROM over_emission WHERE teammate_id = ${teammateId}::uuid`
+
+    expect(result.flagged).toBe(0)
+    expect(rows).toEqual([{ tool: 'claude-code', reason: 'no-bill-to-corroborate' }])
+  })
+
+  it('compares a covered Codex Enterprise USD day within the matching workspace only', async () => {
+    const workspace = randomUUID()
+    const connection = randomUUID()
+    const codexInstanceId = randomUUID()
+    const hash = (id: string) => createHash('sha256').update(`tokenscope:openai-workspace:${id}`).digest('hex')
+    await t.client`INSERT INTO provider_enterprise
+      (id, provider, external_id, display_name, reconciliation_mode, openai_billing_plan)
+      VALUES (${connection}, 'openai', ${workspace}, 'OpenAI integrity', 'reconciled', 'enterprise-usd')`
+    await t.db.insert(schema.instanceAttestation).values({
+      instanceId: codexInstanceId, principalOid: 'oid-oe', teammateId, tool: 'codex',
+      attestationState: 'unassigned', tsStart: new Date('2026-06-01T00:00:00Z'), regionId, orgUnitId,
+    })
+    const local = async (
+      costUsd: string,
+      workspaceId: string | null,
+      billingLane: 'provider-billed' | 'self-billed' | 'unknown',
+      unpriced = false,
+    ) => {
+      const [row] = await t.db.insert(schema.attributionRecord).values({
+        instanceId: codexInstanceId, claudeSessionId: randomUUID(), teammateId, regionId, orgUnitId,
+        tool: 'codex', model: 'codex-test', tokenType: 'output', tokens: 1000n, costUsd,
+        fidelityTier: 'tier-2', costBasis: 'telemetry-only', tsEvent: new Date(`${DAY}T12:00:00.000Z`),
+        sourceRunId: randomUUID(), billingLane,
+        emittingOrgId: billingLane === 'provider-billed' ? workspaceId : null,
+        metadata: {
+          ...(workspaceId ? { openai_workspace_hash: hash(workspaceId) } : {}),
+          ...(unpriced ? { cost_availability: 'rate-unavailable' } : {}),
+        },
+      }).returning({ sourceRunId: schema.attributionRecord.sourceRunId })
+      return row!.sourceRunId
+    }
+    const getFlag = async () => {
+      const [flag] = await t.client<{ reason: string; estimated: string; provider: string; over: string }[]>`
+        SELECT reason, otel_usd::text AS estimated, api_usd::text AS provider, over_usd::text AS over
+        FROM over_emission WHERE teammate_id = ${teammateId}::uuid AND tool = 'codex'`
+      return flag
+    }
+    const compare = () => detectOverEmission(t.db, { ...WINDOW, teammateId })
+    try {
+      await local('500.00', workspace, 'provider-billed')
+      await local('600.00', randomUUID(), 'provider-billed')
+      await local('700.00', randomUUID(), 'self-billed')
+      await local('800.00', randomUUID(), 'unknown')
+
+      await t.client`INSERT INTO openai_workspace_user
+        (connection_id, provider_user_id, teammate_id, active_member, last_seen_at)
+        VALUES (${connection}, 'usage-fixture-user', ${teammateId}, true, now())`
+      await t.client`INSERT INTO openai_workspace_usage_day (connection_id, usage_day, billing_plan, pulled_at)
+        VALUES (${connection}, ${DAY}, 'enterprise-usd', now())`
+      await t.client`INSERT INTO openai_workspace_daily_usage (connection_id, usage_day, provider_user_id, client_id, cost_usd)
+        VALUES (${connection}, ${DAY}, '', 'CODEX_CLI', 0),
+               (${connection}, ${DAY}, 'usage-fixture-user', 'CHAT_WEB', 900)`
+      await compare()
+      expect(await getFlag()).toBeUndefined()
+
+      await t.client`INSERT INTO openai_workspace_daily_usage (connection_id, usage_day, provider_user_id, client_id, cost_usd)
+        VALUES (${connection}, ${DAY}, 'usage-fixture-user', 'CODEX_CLI', 50)`
+      await compare()
+      expect(await getFlag()).toEqual({
+        reason: 'api-uncorroborated', estimated: '500.000000', provider: '50.000000', over: '450.000000',
+      })
+
+      const modifyUserAmount = (amount: number | null) => t.client`
+        UPDATE openai_workspace_daily_usage SET cost_usd = ${amount}
+        WHERE connection_id = ${connection} AND provider_user_id = 'usage-fixture-user' AND client_id = 'CODEX_CLI'`
+      await modifyUserAmount(null)
+      await compare()
+      expect((await getFlag())?.over).toBe('0.000000')
+      await modifyUserAmount(0)
+      await compare()
+      expect(await getFlag()).toEqual({
+        reason: 'no-bill-to-corroborate', estimated: '500.000000', provider: '0.000000', over: '500.000000',
+      })
+
+      const unknown = await local('0.00', null, 'unknown')
+      await compare()
+      expect((await getFlag())?.over).toBe('0.000000')
+      await t.client`DELETE FROM attribution_record WHERE source_run_id = ${unknown}`
+      const unpriced = await local('0.00', workspace, 'provider-billed', true)
+      await compare()
+      expect((await getFlag())?.over).toBe('0.000000')
+      await t.client`DELETE FROM attribution_record WHERE source_run_id = ${unpriced}`
+
+      await t.client`UPDATE openai_workspace_usage_day SET billing_plan = 'enterprise-credits'
+        WHERE connection_id = ${connection}`
+      await compare()
+      expect((await getFlag())?.over).toBe('0.000000')
+    } finally {
+      await t.client`DELETE FROM provider_enterprise WHERE id = ${connection}`
+    }
+  })
+
   it('flags a material over-emission (API $50, OTel $500 → $450 uncorroborated)', async () => {
     await bill('50.00')
     await otelSession('sess-big', '450.00')
@@ -93,6 +208,30 @@ describe('over-emission (§A integrity)', () => {
     expect(res.totalOverUsd).toBeCloseTo(450, 2)
     const [row] = await t.client<{ reason: string }[]>`SELECT reason FROM over_emission WHERE teammate_id = ${teammateId}::uuid`
     expect(row!.reason).toBe('api-uncorroborated')
+  })
+
+  it('Copilot code review spend, which telemetry never sees, does not hide an over-emission on the CLI / IDE surface', async () => {
+    const recon = (category: string, actualUsd: string) =>
+      t.db.insert(schema.reconciliationRecord).values({
+        teammateId, provider: 'github', enterpriseRef: 'ent-oe', licenseOrg: 'org-oe',
+        periodDate: DAY, category, scope: 'teammate', regionId, orgUnitId,
+        actualQty: '100', actualUnitType: 'ai-credits', actualUsd,
+        otelAttributedUsd: '0', deltaUsd: '0', spendClass: 'indicative',
+        indicativeReason: 'copilot-pre-billing', disposition: 'untagged', status: 'proposed',
+      })
+    try {
+      await recon('copilot_interactive', '50.00')
+      await recon('copilot_code_review', '100.00')
+      await otelRecordAt('sess-cop', '200.00', `${DAY}T12:00:00.000Z`, 'copilot-cli')
+      const res = await detectOverEmission(t.db, WINDOW)
+      expect(res.flagged).toBe(1)
+      const [row] = await t.client<{ api: string; over: string }[]>`
+        SELECT api_usd::text AS api, over_usd::text AS over FROM over_emission
+        WHERE teammate_id = ${teammateId}::uuid AND tool = 'copilot-cli'`
+      expect([Number(row!.api), Number(row!.over)]).toEqual([50, 150])
+    } finally {
+      await t.client`DELETE FROM reconciliation_record WHERE teammate_id = ${teammateId}::uuid`
+    }
   })
 
   it('does NOT flag legitimate estimate drift (bill $50, OTel estimate $65 = 1.3x)', async () => {

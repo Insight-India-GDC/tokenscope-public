@@ -1,46 +1,28 @@
 import { defineEventHandler, createError, getHeader } from 'h3'
 import { readValidated } from '../../../../utils/validated-body'
 import { sql } from 'drizzle-orm'
-import { requireRole, requireRegionScope } from '../../../../auth/rbac'
+import { requireRole } from '../../../../auth/rbac'
 import { assertSameOrigin } from '../../../../auth/csrf'
 import { withRequestRls } from '../../../../db/request-rls'
 import { recordAuditEvent } from '../../../../db/audit'
-import { isPlatformAdmin } from '../../../../../shared/auth/roles'
 import { translatePgConstraintError } from '../../../../utils/pg-constraint-error'
 import { RateCardBody, assertNoDuplicateLines } from '../../../../admin/rate-card-draft'
+import { lockBusinessUnit, resolveRateCardTarget } from '../../../../admin/rate-card-target'
 import { rateCard, rateLine } from '../../../../../drizzle/schema'
 import { clientAddress } from '../../../../utils/client-address'
 
-// TODO(#806): the CoU tier is not creatable via the API; resolveRateCard excludes it
 export default defineEventHandler(async (event) => {
   const caller = await requireRole(event, 'admin')
   assertSameOrigin(event)
   const body = await readValidated(event, RateCardBody)
   const ip = clientAddress(event) ?? null
   const ua = getHeader(event, 'user-agent') ?? null
-  const regionId = body.region_id ?? null
-
   assertNoDuplicateLines(body.lines)
-
-  if (regionId === null) {
-    if (!(isPlatformAdmin(caller.role))) {
-      throw createError({
-        statusCode: 403,
-        statusMessage: 'Forbidden',
-        data: {
-          type: 'https://tokenscope.example.com/errors/forbidden',
-          title: 'Forbidden',
-          status: 403,
-          detail: 'A global rate card requires an Admin.',
-        },
-      })
-    }
-  } else {
-    await requireRegionScope(event, regionId)
-  }
+  const { regionId, couId } = await resolveRateCardTarget(event, caller.role, body)
 
   return await withRequestRls(event, async (tx) => {
-    if (regionId) {
+    if (couId && regionId) await lockBusinessUnit(tx, couId, regionId)
+    if (regionId && !couId) {
       const regionRows = await tx.execute<{ id: string }>(sql`
         SELECT id::text AS id FROM region WHERE id = ${regionId}::uuid LIMIT 1
       `)
@@ -63,7 +45,7 @@ export default defineEventHandler(async (event) => {
         FROM rate_card
        WHERE scope_key = ${body.scope_key}
          AND region_id IS NOT DISTINCT FROM ${regionId}::uuid
-         AND cou_id IS NULL
+         AND cou_id IS NOT DISTINCT FROM ${couId}::uuid
     `)
     const version = [...versionRows][0]!.next_version
 
@@ -78,7 +60,7 @@ export default defineEventHandler(async (event) => {
           provenance: body.provenance,
           version,
           regionId,
-          couId: null,
+          couId,
           createdBy: caller.teammateId,
         })
         .returning({ id: rateCard.id })
@@ -103,8 +85,10 @@ export default defineEventHandler(async (event) => {
         },
         '23503': {
           status: 404,
-          title: 'Region not found',
-          detail: 'The region was deleted while creating the rate card.',
+          title: couId ? 'Business Unit not found' : 'Region not found',
+          detail: couId
+            ? 'The Business Unit was deleted while creating the rate card.'
+            : 'The region was deleted while creating the rate card.',
         },
       })
     }
@@ -117,7 +101,7 @@ export default defineEventHandler(async (event) => {
       payload: {
         scope_key: body.scope_key,
         region_id: regionId,
-        cou_id: null,
+        cou_id: couId,
         effective: body.effective,
         basis: body.basis,
         provenance: body.provenance,
@@ -132,6 +116,7 @@ export default defineEventHandler(async (event) => {
       id: created!.id,
       scope_key: body.scope_key,
       region_id: regionId,
+      cou_id: couId,
       version,
       line_count: body.lines.length,
     }

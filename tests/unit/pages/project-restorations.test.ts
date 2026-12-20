@@ -125,7 +125,7 @@ async function mountPage(data: Payload) {
   vi.stubGlobal('useFetch', (_url: unknown, opts?: { query?: { value?: Record<string, unknown> } }) => {
     const snapshot = opts?.query && 'value' in opts.query ? (opts.query.value ?? null) : null
     const u = typeof _url === 'function' ? (_url as () => string)() : String(_url)
-    if (snapshot && !('src' in snapshot) && !u.endsWith('/outlook')) memberQuery = opts!.query!
+    if (snapshot && !('src' in snapshot) && !u.endsWith('/outlook') && !u.endsWith('/work-items') && !u.endsWith('/spend-lines')) memberQuery = opts!.query!
     return { data: ref(data), pending: ref(false), error: ref(null), refresh: vi.fn() }
   })
   const Parent = defineComponent({

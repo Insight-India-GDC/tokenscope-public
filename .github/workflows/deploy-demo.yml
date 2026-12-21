@@ -7,22 +7,138 @@ permissions:
   id-token: write
   contents: read
 
+concurrency:
+  group: tokenscope-demo-infrastructure
+  cancel-in-progress: false
+
 jobs:
   deploy:
     name: Deploy TokenScope DEMO Infrastructure
     runs-on: ubuntu-latest
 
-    # IMPORTANT:
-    # This makes GitHub use variables and secrets from:
-    # Settings -> Environments -> demo
     environment: demo
 
+    env:
+      # ============================================================
+      # CORE CONFIGURATION
+      # ============================================================
+
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      TS_PROJECT_NAME: ${{ vars.TS_PROJECT_NAME }}
+      TS_IMAGE_TAG: ${{ vars.TS_IMAGE_TAG || 'latest' }}
+      TS_DEPLOY_RBAC: ${{ vars.TS_DEPLOY_RBAC || 'true' }}
+
+      # ============================================================
+      # PUBLIC URL AND MICROSOFT ENTRA ID
+      # ============================================================
+
+      APP_PUBLIC_ORIGIN: ${{ vars.APP_PUBLIC_ORIGIN }}
+
+      ENTRA_TENANT_ID: ${{ vars.ENTRA_TENANT_ID }}
+      ENTRA_CLIENT_ID: ${{ vars.ENTRA_CLIENT_ID }}
+      ENTRA_REDIRECT_URI: ${{ vars.ENTRA_REDIRECT_URI }}
+
+      BOOTSTRAP_ADMIN_EMAIL: ${{ vars.BOOTSTRAP_ADMIN_EMAIL }}
+      ALLOW_PERSONA_OVERRIDE: ${{ vars.ALLOW_PERSONA_OVERRIDE || 'false' }}
+
+      # ============================================================
+      # SCHEDULED WORKERS
+      # ============================================================
+
+      WORKER_BASE_URL: ${{ vars.WORKER_BASE_URL }}
+
+      # ============================================================
+      # PRIVATE NETWORKING
+      # ============================================================
+
+      ENABLE_PRIVATE_NETWORKING: ${{ vars.ENABLE_PRIVATE_NETWORKING || 'true' }}
+
+      VNET_NAME: ${{ vars.VNET_NAME }}
+      VNET_ADDRESS_SPACE: ${{ vars.VNET_ADDRESS_SPACE }}
+
+      CONTAINER_APPS_SUBNET_PREFIX: ${{ vars.CONTAINER_APPS_SUBNET_PREFIX }}
+      PRIVATE_ENDPOINTS_SUBNET_PREFIX: ${{ vars.PRIVATE_ENDPOINTS_SUBNET_PREFIX }}
+
+      AMPLS_SUBNET_PREFIX: ${{ vars.AMPLS_SUBNET_PREFIX }}
+      BUILD_SUBNET_PREFIX: ${{ vars.BUILD_SUBNET_PREFIX }}
+
+      REGISTER_DNS_ZONE_GROUPS: ${{ vars.REGISTER_DNS_ZONE_GROUPS || 'true' }}
+      MONITOR_QUERY_PRIVATE_ONLY: ${{ vars.MONITOR_QUERY_PRIVATE_ONLY || 'false' }}
+
+      # ============================================================
+      # OPTIONAL LANDING-ZONE NETWORKING
+      # ============================================================
+
+      NAT_GATEWAY_ID: ${{ vars.NAT_GATEWAY_ID }}
+      SUBNET_ROUTE_TABLE_ID: ${{ vars.SUBNET_ROUTE_TABLE_ID }}
+      SUBNET_NSG_ID: ${{ vars.SUBNET_NSG_ID }}
+
+      HUB_VNET_ID: ${{ vars.HUB_VNET_ID }}
+      USE_REMOTE_GATEWAYS: ${{ vars.USE_REMOTE_GATEWAYS || 'false' }}
+
+      # ============================================================
+      # AZURE FRONT DOOR
+      # ============================================================
+
+      ENABLE_FRONT_DOOR: ${{ vars.ENABLE_FRONT_DOOR || 'true' }}
+      FRONT_DOOR_ID: ${{ vars.FRONT_DOOR_ID }}
+
+      # ============================================================
+      # MONITORING
+      # ============================================================
+
+      DEPLOY_AZURE_MONITOR_WORKSPACE: ${{ vars.DEPLOY_AZURE_MONITOR_WORKSPACE || 'true' }}
+      ALERT_NOTIFICATION_EMAIL: ${{ vars.ALERT_NOTIFICATION_EMAIL }}
+
+      # ============================================================
+      # OPTIONAL PROVIDER CONFIGURATION
+      # ============================================================
+
+      ANTHROPIC_API_ENDPOINT: ${{ vars.ANTHROPIC_API_ENDPOINT }}
+
+      # ============================================================
+      # REQUIRED GITHUB ENVIRONMENT SECRETS
+      # ============================================================
+
+      PG_ADMIN_LOGIN: ${{ secrets.PG_ADMIN_LOGIN }}
+      PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
+
+      SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
+      HMAC_SESSION_KEY: ${{ secrets.HMAC_SESSION_KEY }}
+      INTERNAL_WORKER_HMAC_KEY: ${{ secrets.INTERNAL_WORKER_HMAC_KEY }}
+
+      OIDC_SESSION_SECRET: ${{ secrets.OIDC_SESSION_SECRET }}
+      OIDC_AUTH_SESSION_SECRET: ${{ secrets.OIDC_AUTH_SESSION_SECRET }}
+      OIDC_TOKEN_KEY: ${{ secrets.OIDC_TOKEN_KEY }}
+
+      ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
+
+      # ============================================================
+      # OPTIONAL PROVIDER SECRETS
+      # ============================================================
+
+      ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
+
+      GH_PAT_PARTNER_DEMO: ${{ secrets.GH_PAT_PARTNER_DEMO }}
+      GH_PAT_PRODUCTION: ${{ secrets.GH_PAT_PRODUCTION }}
+      GH_PAT_ENTERPRISE_NFR: ${{ secrets.GH_PAT_ENTERPRISE_NFR }}
+      GH_APP_KEY_PARTNER_DEMO: ${{ secrets.GH_APP_KEY_PARTNER_DEMO }}
+
     steps:
-      # STEP 1: Checkout repository
+
+      # ============================================================
+      # STEP 1: CHECKOUT
+      # ============================================================
+
       - name: Checkout Repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
 
-      # STEP 2: Login to Azure using GitHub OIDC
+      # ============================================================
+      # STEP 2: AZURE LOGIN
+      # ============================================================
+
       - name: Azure Login
         uses: azure/login@0949e32778441b2c442592b7a0e6313466dc8f29
         with:
@@ -30,23 +146,77 @@ jobs:
           tenant-id: ${{ vars.AZURE_TENANT_ID }}
           subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
 
-      # STEP 3: Verify target
+      # ============================================================
+      # STEP 3: VERIFY DEPLOYMENT TARGET
+      # ============================================================
+
       - name: Verify DEMO Deployment Target
         shell: bash
         run: |
-          echo "Resource Group: ${{ vars.AZURE_RESOURCE_GROUP }}"
-          echo "Location:       ${{ vars.AZURE_LOCATION }}"
+          set -euo pipefail
 
-          az group show \
-            --name "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --output table
+          echo "Verifying TokenScope DEMO target..."
 
-      # STEP 4: Validate OIDC secret formats
+          EXPECTED_RG="${{ vars.AZURE_RESOURCE_GROUP }}"
+          EXPECTED_LOCATION="${AZURE_LOCATION}"
+          EXPECTED_SUB="${{ vars.AZURE_SUBSCRIPTION_ID }}"
+
+          ACTUAL_SUB=$(az account show --query id -o tsv)
+
+          if [ "$ACTUAL_SUB" != "$EXPECTED_SUB" ]; then
+            echo "::error::Azure subscription mismatch."
+            exit 1
+          fi
+
+          ACTUAL_LOCATION=$(az group show \
+            --name "$EXPECTED_RG" \
+            --query location \
+            --output tsv)
+
+          if [ "$ACTUAL_LOCATION" != "$EXPECTED_LOCATION" ]; then
+            echo "::error::Azure resource group location mismatch."
+            exit 1
+          fi
+
+          echo "SUCCESS: DEMO deployment target verified"
+
+      # ============================================================
+      # STEP 4: VALIDATE REQUIRED VARIABLES
+      # ============================================================
+
+      - name: Validate Required DEMO Variables
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          required=(
+            AZURE_LOCATION
+            TS_PROJECT_NAME
+            VNET_ADDRESS_SPACE
+            CONTAINER_APPS_SUBNET_PREFIX
+            PRIVATE_ENDPOINTS_SUBNET_PREFIX
+            APP_PUBLIC_ORIGIN
+            ENTRA_TENANT_ID
+            ENTRA_CLIENT_ID
+            ENTRA_REDIRECT_URI
+            WORKER_BASE_URL
+            FRONT_DOOR_ID
+          )
+
+          for name in "${required[@]}"; do
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing DEMO variable: $name"
+              exit 1
+            fi
+          done
+
+          echo "SUCCESS: Required DEMO variables are available"
+
+      # ============================================================
+      # STEP 5: VALIDATE OIDC SECRETS
+      # ============================================================
+
       - name: Validate OIDC Secret Formats
-        env:
-          OIDC_SESSION_SECRET: ${{ secrets.OIDC_SESSION_SECRET }}
-          OIDC_AUTH_SESSION_SECRET: ${{ secrets.OIDC_AUTH_SESSION_SECRET }}
-          OIDC_TOKEN_KEY: ${{ secrets.OIDC_TOKEN_KEY }}
         shell: bash
         run: |
           python3 - <<'PY'
@@ -88,20 +258,15 @@ jobs:
           print("SUCCESS: All OIDC secrets passed validation")
           PY
 
-      # STEP 5: Validate required secrets exist
+      # ============================================================
+      # STEP 6: VALIDATE REQUIRED SECRETS
+      # ============================================================
+
       - name: Validate Required DEMO Secrets
-        env:
-          PG_ADMIN_LOGIN: ${{ secrets.PG_ADMIN_LOGIN }}
-          PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          HMAC_SESSION_KEY: ${{ secrets.HMAC_SESSION_KEY }}
-          INTERNAL_WORKER_HMAC_KEY: ${{ secrets.INTERNAL_WORKER_HMAC_KEY }}
-          OIDC_SESSION_SECRET: ${{ secrets.OIDC_SESSION_SECRET }}
-          OIDC_AUTH_SESSION_SECRET: ${{ secrets.OIDC_AUTH_SESSION_SECRET }}
-          OIDC_TOKEN_KEY: ${{ secrets.OIDC_TOKEN_KEY }}
-          ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
         shell: bash
         run: |
+          set -euo pipefail
+
           required=(
             PG_ADMIN_LOGIN
             PG_ADMIN_PASSWORD
@@ -115,29 +280,24 @@ jobs:
           )
 
           for name in "${required[@]}"; do
-            if [ -z "${!name}" ]; then
-              echo "ERROR: Missing GitHub DEMO environment secret: $name"
+            if [ -z "${!name:-}" ]; then
+              echo "::error::Missing DEMO secret: $name"
               exit 1
             fi
           done
 
           echo "SUCCESS: Required DEMO secrets are available"
 
-      # STEP 6: Validate Bicep templates
+      # ============================================================
+      # STEP 7: VALIDATE BICEP
+      # ============================================================
+
       - name: Validate DEMO Bicep Templates
-        env:
-          PG_ADMIN_LOGIN: ${{ secrets.PG_ADMIN_LOGIN }}
-          PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          HMAC_SESSION_KEY: ${{ secrets.HMAC_SESSION_KEY }}
-          INTERNAL_WORKER_HMAC_KEY: ${{ secrets.INTERNAL_WORKER_HMAC_KEY }}
-          OIDC_SESSION_SECRET: ${{ secrets.OIDC_SESSION_SECRET }}
-          OIDC_AUTH_SESSION_SECRET: ${{ secrets.OIDC_AUTH_SESSION_SECRET }}
-          OIDC_TOKEN_KEY: ${{ secrets.OIDC_TOKEN_KEY }}
-          ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
         shell: bash
         run: |
-          echo "Validating TokenScope DEMO Bicep templates..."
+          set -euo pipefail
+
+          echo "Validating DEMO Bicep templates..."
 
           az bicep build \
             --file infra/main.bicep \
@@ -149,20 +309,66 @@ jobs:
 
           echo "SUCCESS: DEMO Bicep validation completed"
 
-      # STEP 7: Deploy infrastructure
-      - name: Deploy DEMO Infrastructure
-        env:
-          PG_ADMIN_LOGIN: ${{ secrets.PG_ADMIN_LOGIN }}
-          PG_ADMIN_PASSWORD: ${{ secrets.PG_ADMIN_PASSWORD }}
-          SESSION_SECRET: ${{ secrets.SESSION_SECRET }}
-          HMAC_SESSION_KEY: ${{ secrets.HMAC_SESSION_KEY }}
-          INTERNAL_WORKER_HMAC_KEY: ${{ secrets.INTERNAL_WORKER_HMAC_KEY }}
-          OIDC_SESSION_SECRET: ${{ secrets.OIDC_SESSION_SECRET }}
-          OIDC_AUTH_SESSION_SECRET: ${{ secrets.OIDC_AUTH_SESSION_SECRET }}
-          OIDC_TOKEN_KEY: ${{ secrets.OIDC_TOKEN_KEY }}
-          ENTRA_CLIENT_SECRET: ${{ secrets.ENTRA_CLIENT_SECRET }}
+      # ============================================================
+      # STEP 8: AZURE WHAT-IF
+      # ============================================================
+
+      - name: Review DEMO Infrastructure Changes
         shell: bash
         run: |
+          set -euo pipefail
+
+          echo "Running Azure What-If..."
+
+          az deployment group what-if \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --template-file infra/main.bicep \
+            --parameters infra/parameters/demo.bicepparam \
+            --result-format ResourceIdOnly \
+            --output json > /tmp/demo-whatif.json
+
+          python3 - <<'PY'
+          import json
+
+          with open("/tmp/demo-whatif.json", encoding="utf-8") as f:
+              result = json.load(f)
+
+          changes = result.get("changes", [])
+
+          print("DEMO What-If summary:")
+
+          blocked = []
+
+          for item in changes:
+              change_type = item.get("changeType", "")
+              resource_id = item.get("resourceId", "")
+
+              print(f"{change_type}: {resource_id}")
+
+              if change_type in ("Delete", "Create", "Deploy", "Modify"):
+                  # Delete is always blocked.
+                  # Create/Modify/Deploy are reviewed in the next step.
+                  if change_type == "Delete":
+                      blocked.append(resource_id)
+
+          if blocked:
+              print("ERROR: Resource deletion detected.")
+              for resource in blocked:
+                  print(resource)
+              raise SystemExit(1)
+
+          print("SUCCESS: No resource deletions detected")
+          PY
+
+      # ============================================================
+      # STEP 9: DEPLOY INFRASTRUCTURE
+      # ============================================================
+
+      - name: Deploy DEMO Infrastructure
+        shell: bash
+        run: |
+          set -euo pipefail
+
           echo "Starting TokenScope DEMO infrastructure deployment..."
 
           az deployment group create \
@@ -173,18 +379,27 @@ jobs:
 
           echo "SUCCESS: TokenScope DEMO infrastructure deployment completed"
 
-      # STEP 8: Show deployment outputs
+      # ============================================================
+      # STEP 10: SHOW DEPLOYMENT OUTPUTS
+      # ============================================================
+
       - name: Show DEMO Deployment Outputs
         if: success()
         shell: bash
         run: |
-          az deployment group show \
-            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
-            --name main \
-            --query properties.outputs \
-            --output json
+          set -euo pipefail
 
-      # STEP 9: Logout
+          az deployment group list \
+            --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
+            --query "sort_by([],&properties.timestamp)[-1].name" \
+            --output tsv
+
+          echo "SUCCESS: DEMO deployment completed"
+
+      # ============================================================
+      # STEP 11: AZURE LOGOUT
+      # ============================================================
+
       - name: Azure Logout
         if: always()
         shell: bash

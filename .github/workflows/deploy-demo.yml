@@ -399,7 +399,7 @@ jobs:
               print(f"Resource: {resource_id}")
               print("--------------------------------------")
 
-              for delta in item.get("delta", []):
+              for delta in (item.get("delta") or []):
                   property_path = delta.get("path", "")
 
                   if not isinstance(property_path, str):

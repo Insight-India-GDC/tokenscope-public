@@ -312,7 +312,6 @@ jobs:
       # ============================================================
       # STEP 8: AZURE WHAT-IF
       # ============================================================
-
       - name: Review DEMO Infrastructure Changes
         shell: bash
         run: |
@@ -324,18 +323,34 @@ jobs:
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --template-file infra/main.bicep \
             --parameters infra/parameters/demo.bicepparam \
-            --result-format ResourceIdOnly \
-            --output json > /tmp/demo-whatif.json
+            --result-format FullResourcePayloads \
+            --output json \
+            --only-show-errors \
+            > /tmp/demo-whatif.json
+
+          echo "Checking What-If output..."
+
+          if [ ! -s /tmp/demo-whatif.json ]; then
+            echo "::error::Azure What-If returned empty output."
+            exit 1
+          fi
 
           python3 - <<'PY'
           import json
+          import sys
 
-          with open("/tmp/demo-whatif.json", encoding="utf-8") as f:
-              result = json.load(f)
+          path = "/tmp/demo-whatif.json"
+
+          try:
+              with open(path, encoding="utf-8-sig") as f:
+                  result = json.load(f)
+          except (json.JSONDecodeError, UnicodeError) as exc:
+              print(f"ERROR: Invalid What-If JSON: {exc}")
+              sys.exit(1)
 
           changes = result.get("changes", [])
 
-          print("DEMO What-If summary:")
+          print("Azure What-If summary:")
 
           blocked = []
 
@@ -345,21 +360,20 @@ jobs:
 
               print(f"{change_type}: {resource_id}")
 
-              if change_type in ("Delete", "Create", "Deploy", "Modify"):
-                  # Delete is always blocked.
-                  # Create/Modify/Deploy are reviewed in the next step.
-                  if change_type == "Delete":
-                      blocked.append(resource_id)
+              if change_type in ("Delete", "Create", "Modify"):
+                  blocked.append((change_type, resource_id))
 
           if blocked:
-              print("ERROR: Resource deletion detected.")
-              for resource in blocked:
-                  print(resource)
-              raise SystemExit(1)
+              print()
+              print("STOP: Infrastructure changes require review.")
 
-          print("SUCCESS: No resource deletions detected")
+              for change_type, resource_id in blocked:
+                  print(f"{change_type}: {resource_id}")
+
+              sys.exit(1)
+
+          print("SUCCESS: No Create, Modify or Delete operations detected.")
           PY
-
       # ============================================================
       # STEP 9: DEPLOY INFRASTRUCTURE
       # ============================================================

@@ -312,6 +312,7 @@ jobs:
       # ============================================================
       # STEP 8: AZURE WHAT-IF
       # ============================================================
+            # STEP 8: Diagnose Azure What-If output
       - name: Review DEMO Infrastructure Changes
         shell: bash
         run: |
@@ -328,35 +329,46 @@ jobs:
             --only-show-errors \
             > /tmp/demo-whatif.json
 
-          echo "Checking What-If output..."
-
-          if [ ! -s /tmp/demo-whatif.json ]; then
-            echo "::error::Azure What-If returned empty output."
-            exit 1
-          fi
+          echo "Checking output format..."
 
           python3 - <<'PY'
+          from pathlib import Path
           import json
-          import sys
 
-          path = "/tmp/demo-whatif.json"
+          path = Path("/tmp/demo-whatif.json")
+
+          print(f"Output size: {path.stat().st_size} bytes")
+
+          text = path.read_text(encoding="utf-8-sig")
+
+          if not text.strip():
+              raise SystemExit("ERROR: Azure What-If output is empty")
+
+          # Do not print raw output: it may contain deployment
+          # parameters or resource properties.
 
           try:
-              with open(path, encoding="utf-8-sig") as f:
-                  result = json.load(f)
-          except (json.JSONDecodeError, UnicodeError) as exc:
-              print(f"ERROR: Invalid What-If JSON: {exc}")
-              sys.exit(1)
+              result = json.loads(text)
+          except json.JSONDecodeError as exc:
+              print(f"JSON parsing failed: {exc}")
+              print(f"First non-whitespace character: {text.lstrip()[0]!r}")
+              raise SystemExit(1)
 
-          changes = result.get("changes", [])
+          if not isinstance(result, dict):
+              raise SystemExit("ERROR: Unexpected What-If response structure")
 
-          print("Azure What-If summary:")
+          changes = result.get("changes")
+
+          if not isinstance(changes, list):
+              raise SystemExit("ERROR: Missing What-If changes array")
+
+          print(f"Resources in preview: {len(changes)}")
 
           blocked = []
 
-          for item in changes:
-              change_type = item.get("changeType", "")
-              resource_id = item.get("resourceId", "")
+          for change in changes:
+              change_type = change.get("changeType", "")
+              resource_id = change.get("resourceId", "")
 
               print(f"{change_type}: {resource_id}")
 
@@ -364,15 +376,11 @@ jobs:
                   blocked.append((change_type, resource_id))
 
           if blocked:
-              print()
-              print("STOP: Infrastructure changes require review.")
+              raise SystemExit(
+                  "STOP: Infrastructure changes require review"
+              )
 
-              for change_type, resource_id in blocked:
-                  print(f"{change_type}: {resource_id}")
-
-              sys.exit(1)
-
-          print("SUCCESS: No Create, Modify or Delete operations detected.")
+          print("SUCCESS: No Create, Modify or Delete changes")
           PY
       # ============================================================
       # STEP 9: DEPLOY INFRASTRUCTURE

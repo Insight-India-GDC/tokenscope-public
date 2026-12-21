@@ -323,7 +323,7 @@ jobs:
             --resource-group "${{ vars.AZURE_RESOURCE_GROUP }}" \
             --template-file infra/main.bicep \
             --parameters infra/parameters/demo.bicepparam \
-            --result-format ResourceIdOnly \
+            --result-format FullResourcePayloads \
             --no-pretty-print \
             --output json \
             > /tmp/demo-whatif.json

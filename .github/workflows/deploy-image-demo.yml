@@ -1,0 +1,416 @@
+name: Build Push and Deploy TokenScope DEMO
+
+on:
+  workflow_dispatch:
+
+permissions:
+  id-token: write
+  contents: read
+
+concurrency:
+  group: tokenscope-demo-image-deployment
+  cancel-in-progress: false
+
+jobs:
+  build-push-deploy:
+    name: Build Push and Deploy DEMO
+
+    # Runner labels are read before the environment loads,
+    # so they cannot come from environment variables.
+    runs-on:
+      - self-hosted
+      - Linux
+      - X64
+      - tokenscope-demo
+
+    environment: demo
+
+    timeout-minutes: 60
+
+    # All names come from Settings -> Environments -> demo.
+    env:
+      AZURE_RESOURCE_GROUP: ${{ vars.AZURE_RESOURCE_GROUP }}
+      EXPECTED_SUBSCRIPTION: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+      AZURE_LOCATION: ${{ vars.AZURE_LOCATION }}
+      ACR_NAME: ${{ vars.ACR_NAME }}
+      IMAGE_NAME: ${{ vars.IMAGE_NAME }}
+      CONTAINER_APP_NAME: ${{ vars.CONTAINER_APP_NAME }}
+
+    steps:
+
+      # =====================================================
+      # STEP 1: CHECKOUT (no stored Git credentials)
+      # =====================================================
+
+      - name: Checkout selected commit
+        uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+
+      # =====================================================
+      # STEP 2: VALIDATE ENVIRONMENT VARIABLES
+      # =====================================================
+
+      - name: Validate DEMO environment variables
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          for v in \
+            AZURE_RESOURCE_GROUP \
+            EXPECTED_SUBSCRIPTION \
+            AZURE_LOCATION \
+            ACR_NAME \
+            IMAGE_NAME \
+            CONTAINER_APP_NAME
+          do
+            test -n "${!v:-}" || {
+              echo "::error::Missing DEMO environment variable: $v"
+              exit 1
+            }
+          done
+
+          [[ "$ACR_NAME" =~ ^[a-z0-9]{5,50}$ ]] || {
+            echo "::error::ACR_NAME must be 5-50 lowercase letters or digits."
+            exit 1
+          }
+
+          [[ "$IMAGE_NAME" =~ ^[a-z0-9._/-]+$ ]] || {
+            echo "::error::IMAGE_NAME contains invalid characters."
+            exit 1
+          }
+
+          echo "SUCCESS: All DEMO environment variables are set."
+
+      # =====================================================
+      # STEP 3: IMMUTABLE IMAGE TAG
+      # =====================================================
+
+      - name: Set immutable image tag from checked-out commit
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE_TAG="$(git rev-parse HEAD)"
+
+          test "$IMAGE_TAG" = "$GITHUB_SHA" || {
+            echo "::error::Checkout commit does not match the workflow commit."
+            exit 1
+          }
+
+          echo "IMAGE_TAG=$IMAGE_TAG" >> "$GITHUB_ENV"
+          echo "Source branch: $GITHUB_REF_NAME"
+          echo "Source commit: $IMAGE_TAG"
+
+      # =====================================================
+      # STEP 4: AZURE LOGIN (OIDC)
+      # =====================================================
+
+      - name: Azure Login using DEMO OIDC
+        uses: azure/login@0949e32778441b2c442592b7a0e6313466dc8f29
+        with:
+          client-id: ${{ vars.AZURE_CLIENT_ID }}
+          tenant-id: ${{ vars.AZURE_TENANT_ID }}
+          subscription-id: ${{ vars.AZURE_SUBSCRIPTION_ID }}
+
+      # =====================================================
+      # STEP 5: VERIFY TARGET, RESOURCES AND PRIVATE ACR DNS
+      # =====================================================
+
+      - name: Verify DEMO resources and private runner
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          ACTUAL_SUB="$(az account show --query id -o tsv)"
+
+          test "$ACTUAL_SUB" = "$EXPECTED_SUBSCRIPTION" || {
+            echo "::error::Wrong Azure subscription: $ACTUAL_SUB"
+            exit 1
+          }
+
+          ACTUAL_LOCATION="$(az group show \
+            --name "$AZURE_RESOURCE_GROUP" \
+            --query location -o tsv)"
+
+          test "$ACTUAL_LOCATION" = "$AZURE_LOCATION" || {
+            echo "::error::Resource group is in $ACTUAL_LOCATION, expected $AZURE_LOCATION"
+            exit 1
+          }
+
+          echo "Runner:         $RUNNER_NAME"
+          echo "Hostname:       $(hostname)"
+          echo "Resource group: $AZURE_RESOURCE_GROUP"
+          echo "Registry:       $ACR_NAME"
+          echo "Container App:  $CONTAINER_APP_NAME"
+
+          az acr show \
+            --name "$ACR_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            -o none
+
+          az containerapp show \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            -o none
+
+          ACR_IP="$(getent ahostsv4 "${ACR_NAME}.azurecr.io" | awk 'NR==1{print $1}')"
+
+          test -n "$ACR_IP" || {
+            echo "::error::${ACR_NAME}.azurecr.io does not resolve on this runner."
+            exit 1
+          }
+
+          echo "ACR resolves to: $ACR_IP"
+
+          if [[ ! "$ACR_IP" =~ ^(10\.|172\.(1[6-9]|2[0-9]|3[01])\.|192\.168\.) ]]; then
+            echo "::error::ACR resolves to a public IP ($ACR_IP). Check the private DNS zone link for the runner VNet."
+            exit 1
+          fi
+
+          echo "SUCCESS: DEMO resources verified; ACR resolves privately."
+
+      # =====================================================
+      # STEP 6: SAVE CURRENT IMAGE FOR ROLLBACK
+      # =====================================================
+
+      - name: Save current image for rollback
+        id: prev
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          PREV_IMAGE="$(az containerapp show \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --query "properties.template.containers[0].image" \
+            -o tsv 2>/dev/null || true)"
+
+          echo "image=$PREV_IMAGE" >> "$GITHUB_OUTPUT"
+          echo "Previous image: ${PREV_IMAGE:-none}"
+
+      # =====================================================
+      # STEP 7: VERIFY DOCKER
+      # =====================================================
+
+      - name: Verify Docker
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker --version
+          docker info > /dev/null
+
+          echo "SUCCESS: Docker is running."
+
+      # =====================================================
+      # STEP 8: LOGIN TO PRIVATE ACR
+      # =====================================================
+
+      - name: Login to private DEMO ACR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          az acr login --name "$ACR_NAME"
+
+          echo "SUCCESS: Logged in to DEMO ACR."
+
+      # =====================================================
+      # STEP 9: BUILD IMAGE (commit SHA baked in)
+      # =====================================================
+
+      - name: Build DEMO Docker image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          docker build \
+            --pull \
+            --build-arg GIT_COMMIT_SHA="$IMAGE_TAG" \
+            --tag "$IMAGE" \
+            .
+
+          echo "SUCCESS: Built $IMAGE"
+
+      # =====================================================
+      # STEP 10: PUSH COMMIT-TAGGED IMAGE
+      # =====================================================
+
+      - name: Push image to DEMO ACR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          docker push "$IMAGE"
+
+          echo "SUCCESS: Pushed $IMAGE"
+
+      # =====================================================
+      # STEP 11: VERIFY IMAGE IN ACR
+      # =====================================================
+
+      - name: Verify pushed image in DEMO ACR
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          az acr repository show \
+            --name "$ACR_NAME" \
+            --image "${IMAGE_NAME}:${IMAGE_TAG}" \
+            --output none
+
+          echo "SUCCESS: Image exists in DEMO ACR."
+
+      # =====================================================
+      # STEP 12: UPDATE CONTAINER APP
+      # =====================================================
+
+      - name: Update DEMO Container App
+        id: roll
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          az containerapp update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$IMAGE" \
+            --output none
+
+          echo "SUCCESS: DEMO Container App updated to $IMAGE"
+
+      # =====================================================
+      # STEP 13: VERIFY NEW REVISION IS HEALTHY
+      # =====================================================
+
+      - name: Verify DEMO revision is healthy
+        id: verify
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          EXPECTED_IMAGE="${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}"
+
+          for i in $(seq 1 30); do
+            LATEST="$(az containerapp show \
+              --name "$CONTAINER_APP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "properties.latestRevisionName" -o tsv)"
+
+            READY="$(az containerapp show \
+              --name "$CONTAINER_APP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --query "properties.latestReadyRevisionName" -o tsv)"
+
+            REV_IMAGE="$(az containerapp revision show \
+              --name "$CONTAINER_APP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --revision "$LATEST" \
+              --query "properties.template.containers[0].image" -o tsv)"
+
+            HEALTH="$(az containerapp revision show \
+              --name "$CONTAINER_APP_NAME" \
+              --resource-group "$AZURE_RESOURCE_GROUP" \
+              --revision "$LATEST" \
+              --query "properties.healthState" -o tsv)"
+
+            if [ "$REV_IMAGE" = "$EXPECTED_IMAGE" ] \
+              && [ "$HEALTH" = "Healthy" ] \
+              && [ "$LATEST" = "$READY" ]; then
+              echo "SUCCESS: Revision $LATEST runs $IMAGE_TAG and is healthy."
+              az containerapp revision list \
+                --name "$CONTAINER_APP_NAME" \
+                --resource-group "$AZURE_RESOURCE_GROUP" \
+                --output table
+              exit 0
+            fi
+
+            echo "Attempt $i/30: revision=$LATEST health=${HEALTH:-?} ready=${READY:-?}"
+            sleep 20
+          done
+
+          echo "::error::New DEMO revision did not become healthy within 10 minutes."
+          exit 1
+
+      # =====================================================
+      # STEP 14: PROMOTE TO latest (only after healthy)
+      #
+      # Infra deployments use imageTag 'latest'. Moving latest
+      # only after a healthy rollout means a later infra run
+      # cannot roll the app back to an older or broken image.
+      # =====================================================
+
+      - name: Promote image to latest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          az acr import \
+            --name "$ACR_NAME" \
+            --source "${ACR_NAME}.azurecr.io/${IMAGE_NAME}:${IMAGE_TAG}" \
+            --image "${IMAGE_NAME}:latest" \
+            --force
+
+          echo "SUCCESS: ${IMAGE_NAME}:latest now points to $IMAGE_TAG"
+
+      # =====================================================
+      # STEP 15: ROLLBACK ON FAILURE
+      # =====================================================
+
+      - name: Roll back to previous image
+        if: >-
+          failure() &&
+          (steps.roll.outcome == 'failure' || steps.verify.outcome == 'failure') &&
+          steps.prev.outputs.image != '' &&
+          !contains(steps.prev.outputs.image, 'mcr.microsoft.com')
+        shell: bash
+        env:
+          PREV_IMAGE: ${{ steps.prev.outputs.image }}
+        run: |
+          set -euo pipefail
+
+          az containerapp update \
+            --name "$CONTAINER_APP_NAME" \
+            --resource-group "$AZURE_RESOURCE_GROUP" \
+            --image "$PREV_IMAGE" \
+            --output none
+
+          echo "::warning::Rolled back to $PREV_IMAGE. 'latest' was not moved."
+
+      # =====================================================
+      # STEP 16: SUMMARY
+      # =====================================================
+
+      - name: Deployment summary
+        if: always()
+        shell: bash
+        env:
+          PREV_IMAGE: ${{ steps.prev.outputs.image }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          {
+            echo "## TokenScope DEMO image deployment"
+            echo ""
+            echo "- Branch: $GITHUB_REF_NAME"
+            echo "- Commit / image tag: ${IMAGE_TAG:-unknown}"
+            echo "- Registry: ${ACR_NAME}.azurecr.io"
+            echo "- Container App: $CONTAINER_APP_NAME"
+            echo "- Previous image: ${PREV_IMAGE:-none}"
+            echo "- Result: $JOB_STATUS"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      # =====================================================
+      # STEP 17: LOGOUT
+      # =====================================================
+
+      - name: Azure Logout
+        if: always()
+        shell: bash
+        run: az logout || true
